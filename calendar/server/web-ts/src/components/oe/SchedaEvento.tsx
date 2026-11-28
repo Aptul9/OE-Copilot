@@ -1,5 +1,6 @@
 "use client";
 
+import { Check } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { azioniEvento, fmtRange } from "@/lib/oe/logic";
@@ -104,8 +105,11 @@ export function SchedaEvento({ scheda, senzaTeams, onChiudi, onElimina, preparat
           </Button>
         )}
         {puoPreparare && (
-          <Button id="ev-prepara-call" size="sm" variant="outline" aria-pressed={segnata} className={cn(segnata && "bg-accent")} onClick={() => onPreparaCall(p, segnata)}>
-            Prepara call
+          <Button id="ev-prepara-call" size="sm" variant={segnata ? "default" : "outline"} aria-pressed={segnata}
+            title={segnata ? "Everflow prepara la chat prima dell'inizio. Clic per togliere il segno." : "Everflow prepara la chat di questa call prima dell'inizio"}
+            onClick={() => onPreparaCall(p, segnata)}>
+            {segnata && <Check aria-hidden="true" />}
+            {segnata ? "Call segnata" : "Prepara call"}
           </Button>
         )}
         <Button id="ev-elimina" size="sm" variant="outline" className="text-destructive" onClick={() => onElimina(p, a.elimina)}>

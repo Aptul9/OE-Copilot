@@ -96,6 +96,9 @@ type Valori = {
   /** Toglie dalla vista un evento delle caselle o dei link (elimina_evento), con "Annulla" nell'avviso; ripristinaEvento lo rimette. */
   eliminaEvento: (e: Evento) => Promise<void>;
   ripristinaEvento: (chiave: string) => Promise<void>;
+  /** "Prepara call" sulla scheda: segna la riunione per Everflow (prepara_chiamata); annullaChiamata toglie il segno. */
+  preparaChiamata: (e: Evento) => Promise<void>;
+  annullaChiamata: (chiave: string) => Promise<void>;
   // stato della sincronizzazione
   avviso: Avviso | null;
   datiVecchi: string | null;
@@ -432,6 +435,24 @@ export function OeProvider({ children, pubblico }: { children: React.ReactNode; 
     },
     [ripristinaEvento],
   );
+  // come gli eliminati: la lista la cambia solo il server, la pagina tiene quella che riceve
+  const preparaChiamata = useCallback(async (ev: Evento) => {
+    try {
+      const r = await api("prepara_chiamata", ev);
+      if (!r.ok) throw new Error(r.error || "risposta vuota");
+      setConfig((c) => ({ ...c, chiamate_preparate: r.chiamate_preparate }));
+    } catch (e) {
+      mostraAvviso({ testo: `Call non segnata: ${e instanceof Error ? e.message : String(e)}`, tipo: "errore" });
+    }
+  }, []);
+  const annullaChiamata = useCallback(async (chiave: string) => {
+    try {
+      const r = await api("annulla_chiamata", chiave);
+      setConfig((c) => ({ ...c, chiamate_preparate: r.chiamate_preparate }));
+    } catch (e) {
+      mostraAvviso({ testo: `Segno non tolto: ${e instanceof Error ? e.message : String(e)}`, tipo: "errore" });
+    }
+  }, []);
 
   const secondari = useMemo(() => secondariEffettivi(pers.interfaccia.calendari_secondari, config.secondari_scelti), [pers, config.secondari_scelti]);
   const eventiGriglia = useMemo(
@@ -517,7 +538,7 @@ export function OeProvider({ children, pubblico }: { children: React.ReactNode; 
     pronta, pers, ricaricaPers, config, vistaIniziale,
     calendari, gruppi, statoFonti, pallinoInAttesa, aggiornaCalendari, accendiAzienda, accendiCalendario, soloAzienda,
     gruppiCalendari, gruppiAccesi, soloGruppo, salvaGruppi, secondari, impostaSecondario,
-    periodo, impostaPeriodo, eventi, eventiGriglia, infoGiorni, ricerca, impostaRicerca, ricarica, forzaSync, eliminaEvento, ripristinaEvento,
+    periodo, impostaPeriodo, eventi, eventiGriglia, infoGiorni, ricerca, impostaRicerca, ricarica, forzaSync, eliminaEvento, ripristinaEvento, preparaChiamata, annullaChiamata,
     avviso, datiVecchi, sincronizzando: inCorso > 0, etichetta: etichettaSync(ultimaSync, adesso, inCorso),
     salvaConfig, zoom, cambiaZoom, intervalloSync, impostaIntervallo,
     tema, temaScuro: resolvedTheme === "dark", impostaTema, mostraAvviso,

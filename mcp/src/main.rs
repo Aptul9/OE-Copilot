@@ -1,6 +1,7 @@
 //! communication-mcp: the remote MCP server (http.rs). `communication-mcp --health` asks the running server for
 //! /healthz, for the container healthcheck (the image has no shell and no curl).
 
+use communication_mcp::calls::Calls;
 use communication_mcp::communication::Communication;
 use communication_mcp::gateway::Gateway;
 use communication_mcp::http::{App, MIN_TOKEN, hosts_from_env, serve};
@@ -74,8 +75,15 @@ async fn run() {
         }
     };
     let slack = env("SLACK_WORKSPACES").map(|p| Slack::new(&p));
+    let calls = match Calls::new(env("OUTLOOK_MCP_CALENDAR_URL").as_deref(), &key) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("communication-mcp: /everflow/calls off, invalid configuration: {e}");
+            None
+        }
+    };
     let comm = Communication { outlook: Outlook::new(tokens), google: Some(google), teams, slack };
-    let app = Arc::new(App { comm, token, hosts, everflow });
+    let app = Arc::new(App { comm, token, hosts, everflow, calls });
     let bind = env("BIND_HOST").unwrap_or_else(|| "127.0.0.1".into());
     let port = port();
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await.unwrap_or_else(|e| fail(&format!("cannot listen on {bind}:{port}: {e}")));

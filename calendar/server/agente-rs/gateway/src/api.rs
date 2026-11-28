@@ -35,6 +35,8 @@ const METODI: &[&str] = &[
     "delete_local_event",
     "elimina_evento",
     "ripristina_evento",
+    "prepara_chiamata",
+    "annulla_chiamata",
     "get_loghi",
     "preview_logo",
     "set_logo",
@@ -339,6 +341,16 @@ async fn esegui(metodo: &str, args: Vec<Json>) -> Esito<Json> {
             })?;
             Ok(ogg! { "ok": true, "eventi_eliminati": Json::Arr(restano) })
         }
+        "prepara_chiamata" => prepara_chiamata(a(0)),
+        "annulla_chiamata" => {
+            let chiave = a(0).cloned();
+            let restano = modifica_config(|cfg| {
+                let v: Vec<Json> = crate::py::lista(cfg.get("chiamate_preparate")).iter().filter(|v| !uguale(v.get("chiave"), chiave.as_ref())).cloned().collect();
+                cfg.insert("chiamate_preparate", Json::Arr(v.clone()));
+                Ok(v)
+            })?;
+            Ok(ogg! { "ok": true, "chiamate_preparate": Json::Arr(restano) })
+        }
         "get_loghi" => Ok(ogg! { "loghi": Json::Obj(leggi_voci()?) }),
         "preview_logo" => Ok(match anteprima_logo(a(0)).await {
             Ok(m) => unisci(ok(), Json::Obj(m)),
@@ -546,6 +558,54 @@ fn elimina_evento(evento: Option<&Json>) -> Esito<Json> {
     })?;
     println!("elimina_evento: {} eliminati", eliminati.len());
     Ok(ogg! { "ok": true, "chiave": chiave, "eventi_eliminati": Json::Arr(eliminati) })
+}
+
+/// "Prepara call": segna una riunione delle caselle o dei link perché Everflow ne prepari la chat (config chiamate_preparate, letta da
+/// /api/chiamate-preparate). La chiave è l'id dell'evento, che resta lo stesso quando la riunione si sposta.
+fn prepara_chiamata(evento: Option<&Json>) -> Esito<Json> {
+    let e = match evento {
+        Some(Json::Obj(m)) => m.clone(),
+        _ => Mappa::new(),
+    };
+    let chiave = match e.get("id") {
+        Some(Json::Str(s)) if !s.is_empty() => s.clone(),
+        _ => return Ok(no("Evento non riconosciuto")),
+    };
+    if e.get("allDay") == Some(&Json::Bool(true)) {
+        return Ok(no("Un evento di tutto il giorno non è una call"));
+    }
+    if e.get("is_local") == Some(&Json::Bool(true)) {
+        return Ok(no("Un evento personale non è una call"));
+    }
+    let testo = |v: Option<&Json>| match v {
+        Some(Json::Str(s)) => taglia_js(s, 300).to_string(),
+        _ => String::new(),
+    };
+    let alias = if py_bool(e.get("alias")) { e.get("alias") } else { e.get("account") };
+    let voce = ogg! {
+        "chiave": chiave.clone(),
+        "id": chiave.clone(),
+        "title": testo(e.get("title")),
+        "start": testo(e.get("start")),
+        "end": testo(e.get("end")),
+        "account": testo(e.get("account")),
+        "alias": testo(alias),
+        "calendar": testo(e.get("calendar")),
+        "organizer": testo(e.get("organizer")),
+        "organizer_email": testo(e.get("organizer_email")),
+        "online_url": testo(e.get("online_url")),
+        "web_link": testo(e.get("web_link")),
+        "segnata_il": iso_ms(adesso()),
+    };
+    let chiave_json = Json::Str(chiave.clone());
+    let segnate = modifica_config(|cfg| {
+        let mut v: Vec<Json> = crate::py::lista(cfg.get("chiamate_preparate")).iter().filter(|x| !uguale(x.get("chiave"), Some(&chiave_json))).cloned().collect();
+        v.push(voce);
+        cfg.insert("chiamate_preparate", Json::Arr(v.clone()));
+        Ok(v)
+    })?;
+    println!("prepara_chiamata: {} segnate", segnate.len());
+    Ok(ogg! { "ok": true, "chiave": chiave, "chiamate_preparate": Json::Arr(segnate) })
 }
 
 async fn get_stato_caselle() -> Esito<Json> {

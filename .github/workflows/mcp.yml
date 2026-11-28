@@ -55,6 +55,8 @@ jobs:
           OUTLOOK_MCP_TEAMS_TOKEN: ${{ secrets.MCP_TOKEN }}
           # read-only bearer of /everflow/*; without the secret those routes stay off
           EVERFLOW_TOKEN: ${{ secrets.EVERFLOW_TOKEN }}
+          # calendar gateway of /everflow/calls; without the variable the server uses http://gateway:3000
+          OUTLOOK_MCP_CALENDAR_URL: ${{ vars.OUTLOOK_MCP_CALENDAR_URL }}
         run: |
           {
             for k in MCP_HTTP_TOKEN MCP_HTTP_HOSTS OUTLOOK_MCP_BROKER_URL OUTLOOK_MCP_BROKER_KEY OUTLOOK_MCP_TEAMS_URL OUTLOOK_MCP_TEAMS_TOKEN; do
@@ -62,6 +64,7 @@ jobs:
               printf '%s=%s\n' "$k" "${!k}"
             done
             [ -z "$EVERFLOW_TOKEN" ] || printf 'EVERFLOW_TOKEN=%s\n' "$EVERFLOW_TOKEN"
+            [ -z "$OUTLOOK_MCP_CALENDAR_URL" ] || printf 'OUTLOOK_MCP_CALENDAR_URL=%s\n' "$OUTLOOK_MCP_CALENDAR_URL"
           } > /tmp/mcp.env
           ssh "$TARGET" "umask 077; cat > $MCP_DIR/.env.new && mv $MCP_DIR/.env.new $MCP_DIR/.env" < /tmp/mcp.env
           rm -f /tmp/mcp.env

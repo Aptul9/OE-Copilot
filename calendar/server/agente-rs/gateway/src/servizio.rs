@@ -86,6 +86,7 @@ async fn instrada(r: &mut Richiesta<'_>) -> Resp {
             }
             return verifica_sessione::verifica_sessione(&intestazioni, &url);
         }
+        "/api/chiamate-preparate" => return crate::chiamate::get(&metodo, &intestazioni, &url).await,
         "/mcp" => return crate::mcp::gestisci(r).await,
         _ => {}
     }

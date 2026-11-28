@@ -2,6 +2,7 @@
 //! TeamsRelay /mcp): the MCP wire answers recorded from the TypeScript server, and what each backend is asked.
 
 use bytes::Bytes;
+use communication_mcp::calls::Calls;
 use communication_mcp::communication::Communication;
 use communication_mcp::gateway::Gateway;
 use communication_mcp::http::{App, serve};
@@ -80,6 +81,10 @@ fn answer(port: u16, method: &str, pq: &str, body: &str, credentials: &str) -> (
             j(json!({"slots": [{"slot": 3, "snapshot": "{\"state\":{}}"}, {"slot": 7, "error": "store-unavailable"}], "asked": pq}))
         }
         ("GET", "/api/everflow/saved") => (401, "application/json", r#"{"detail":"Missing or wrong token"}"#.into()),
+        ("GET", "/api/chiamate-preparate") if credentials.starts_with("authorization=Bearer key|") => {
+            j(json!({"completo": true, "chiamate": [{"chiave": "e1", "sparita": false, "parziale": false}], "asked": pq}))
+        }
+        ("GET", "/api/chiamate-preparate") => (401, "application/json", r#"{"error":"Missing or invalid Bearer token"}"#.into()),
         ("GET", "/api/token-posta") => j(json!({"account": [{"upn": "a@x.it", "token": jwt("a@x.it")}]})),
         ("GET", "/api/communication/google/accounts") => j(json!({"accounts": [{"provider": "gmail", "account": "g@x.it", "status": "ok"}]})),
         ("POST", "/api/communication/gmail/write") => j(json!({"id": "d1", "message": {"id": "m1", "threadId": "t1"}})),
@@ -197,7 +202,8 @@ fn the_server_end_to_end() {
             teams: Teams::from_env(Some(&format!("http://127.0.0.1:{b}/mcp")), Some("relay-token")).unwrap(),
             slack: Some(Slack::new(store.to_str().unwrap())),
         };
-        let app = Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()) });
+        let calls = Calls::new(Some(&format!("http://127.0.0.1:{b}")), "key").ok();
+        let app = Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()), calls });
         let port = start(app).await;
 
         // the wire, as the TypeScript server answered
@@ -607,6 +613,28 @@ fn the_server_end_to_end() {
         }
         assert!(log.lock().unwrap().is_empty());
 
+        // calls_forwards_the_flagged_calls
+        log.lock().unwrap().clear();
+        let week = "calls?from=2026-10-12T00:00:00Z&to=2026-10-19T00:00:00Z";
+        let (s, body) = everflow(port, "GET", week, "", &[]).await;
+        assert_eq!(s, 200, "{body}");
+        let r: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((r["completo"].clone(), r["chiamate"][0]["chiave"].clone()), (json!(true), json!("e1")));
+        assert_eq!(r["asked"], json!("/api/chiamate-preparate?da=2026-10-12T00%3A00%3A00Z&a=2026-10-19T00%3A00%3A00Z"));
+        let asked = log.lock().unwrap().iter().find(|e| e.1.starts_with("/api/chiamate-preparate")).cloned().unwrap();
+        assert!(asked.3.starts_with("authorization=Bearer key|"), "{}", asked.3);
+        // the guards, and parameters checked before any call
+        log.lock().unwrap().clear();
+        for refused in [vec![("Authorization", "")], vec![("Authorization", mcp_bearer.as_str())]] {
+            assert_eq!(everflow(port, "GET", week, "", &refused).await.0, 401, "{refused:?}");
+        }
+        assert_eq!(everflow(port, "GET", week, "", &[("Origin", "https://x")]).await.0, 403);
+        assert_eq!(everflow(port, "POST", week, "", &[]).await.0, 405);
+        for bad in ["calls", "calls?from=2026-10-12T00:00:00Z", "calls?to=2026-10-19T00:00:00Z", "calls?from=&to=2026-10-19T00:00:00Z"] {
+            assert_eq!(everflow(port, "GET", bad, "", &[]).await.0, 400, "{bad}");
+        }
+        assert!(log.lock().unwrap().is_empty());
+
         // more_than_100_requests_is_refused
         let many: Vec<Value> = (0..101).map(|_| json!({"path": "/api/communication/accounts"})).collect();
         assert_eq!(everflow(port, "POST", "agent", &json!({"requests": many}).to_string(), &[]).await.0, 400);
@@ -620,17 +648,21 @@ fn the_server_end_to_end() {
             teams: Teams::from_env(Some("http://127.0.0.1:9/mcp"), Some("relay-token")).unwrap(),
             slack: None,
         };
-        let off = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: None })).await;
+        let off = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: None, calls: None })).await;
         assert_eq!(everflow(off, "POST", "agent", &accounts, &[]).await.0, 404);
+        assert_eq!(everflow(off, "GET", week, "", &[]).await.0, 404);
         let comm = Communication {
             outlook: Outlook::new(Tokens::new(&broker, "key").unwrap()),
             google: None,
             teams: Teams::from_env(Some("http://127.0.0.1:9/mcp"), Some("relay-token")).unwrap(),
             slack: None,
         };
-        let down = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()) })).await;
+        let calls = Calls::new(Some("http://127.0.0.1:9"), "key").ok();
+        let down = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()), calls })).await;
         let (s, body) = everflow(down, "GET", "teams?since=0&max_rows=10", "", &[]).await;
         assert_eq!((s, serde_json::from_str::<Value>(&body).unwrap()["error"].as_str().map(String::from)), (502, Some("teams relay unreachable".into())));
+        let (s, body) = everflow(down, "GET", week, "", &[]).await;
+        assert_eq!((s, serde_json::from_str::<Value>(&body).unwrap()["error"].as_str().map(String::from)), (502, Some("calendar unreachable".into())));
         let (s, _, body) = attachment(down, "slot=3&chat=a&mid=1&index=1", &[]).await;
         assert_eq!((s, serde_json::from_slice::<Value>(&body).unwrap()["error"].as_str().map(String::from)), (502, Some("teams relay unreachable".into())));
         assert_eq!(everflow(down, "POST", "agent", &accounts, &[]).await.0, 404);
@@ -641,9 +673,12 @@ fn the_server_end_to_end() {
             teams: Teams::from_env(Some(&format!("http://127.0.0.1:{b}/mcp")), Some("not-the-relay-token")).unwrap(),
             slack: None,
         };
-        let refused = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()) })).await;
+        let calls = Calls::new(Some(&format!("http://127.0.0.1:{b}")), "not-the-key").ok();
+        let refused = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()), calls })).await;
         let (s, body) = everflow(refused, "GET", "teams?since=0&max_rows=10", "", &[]).await;
         assert_eq!((s, serde_json::from_str::<Value>(&body).unwrap()["error"].as_str().map(String::from)), (502, Some("teams relay HTTP 401".into())));
+        let (s, body) = everflow(refused, "GET", week, "", &[]).await;
+        assert_eq!((s, serde_json::from_str::<Value>(&body).unwrap()["error"].as_str().map(String::from)), (502, Some("calendar HTTP 401".into())));
         let (s, _, body) = attachment(refused, "slot=3&chat=a&mid=1&index=1", &[]).await;
         assert_eq!((s, serde_json::from_slice::<Value>(&body).unwrap()["error"].as_str().map(String::from)), (502, Some("teams relay HTTP 401".into())));
         let _ = std::fs::remove_dir_all(&dir);

@@ -34,6 +34,8 @@ pub struct App {
     pub hosts: HashSet<String>,
     /// EVERFLOW_TOKEN: the bearer of the read-only /everflow/* routes (everflow.rs); None turns them off
     pub everflow: Option<String>,
+    /// The calendar gateway of /everflow/calls (calls.rs); None turns that route off
+    pub calls: Option<crate::calls::Calls>,
 }
 
 /// MCP_HTTP_HOSTS: comma-separated Host header values.

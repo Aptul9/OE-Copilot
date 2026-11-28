@@ -37,6 +37,7 @@ Skills: the guides in `src/skills/<name>/SKILL.md` (`accounts`, `mail-sweep`, `s
 | `OUTLOOK_MCP_BROKER_URL` | | OE Copilot token broker (`http://agent:8180/api/token-posta`); Gmail and Google Chat go to the same origin |
 | `OUTLOOK_MCP_BROKER_KEY` | | Agent `API_KEY` |
 | `OUTLOOK_MCP_TEAMS_URL`, `OUTLOOK_MCP_TEAMS_TOKEN` | | TeamsRelay `/mcp` and its `MCP_TOKEN`; empty URL = no Teams |
+| `OUTLOOK_MCP_CALENDAR_URL` | `http://gateway:3000` | OE Copilot calendar gateway of `/everflow/calls`, reached with `OUTLOOK_MCP_BROKER_KEY` (the gateway's `AGENTE_CHIAVE`); an invalid address turns that route off |
 | `SLACK_WORKSPACES` | `/slackcli/workspaces.json` (image) | slackcli workspace store; unset = no Slack |
 | `COMMUNICATION_ID_KEY` | | Key of the resource handles; compose sets it to `MCP_HTTP_TOKEN`, so handles survive restarts |
 | `MCP_PUBLIC_URL` | `https://<first non-loopback MCP_HTTP_HOSTS name>/communication` | Public base of the download links |
@@ -69,7 +70,7 @@ Claude Code: `claude mcp add --transport http --scope user communication https:/
 
 ### Everflow
 
-Everflow reads every source it takes from this host through four routes, with one read-only token (`src/everflow.rs`). `EVERFLOW_TOKEN` opens only these routes and `MCP_HTTP_TOKEN` never does; `Host` and `Origin` rules are those of `/mcp`. The routes forward the requests Everflow already speaks, so its parsers see the same bodies as before.
+Everflow reads every source it takes from this host through five routes, with one read-only token (`src/everflow.rs`). `EVERFLOW_TOKEN` opens only these routes and `MCP_HTTP_TOKEN` never does; `Host` and `Origin` rules are those of `/mcp`. The routes forward the requests Everflow already speaks, so its parsers see the same bodies as before.
 
 | Route | Request | Answer |
 |---|---|---|
@@ -77,8 +78,9 @@ Everflow reads every source it takes from this host through four routes, with on
 | `POST /everflow/slack` | `{"workspace": "T...", "requests": [{"method", "params"?}]}`, at most 100, string params, never a `token` param (400). Methods: `auth.test`, `client.counts`, `subscriptions.thread.getView`, `conversations.history`, `conversations.replies`, `conversations.info`, `users.info`. Unknown workspace: 404; a workspace whose stored session cannot be used: 502 `slack session unusable` | The same shape, Slack's status and body; the session comes from the slackcli store, through the Slack limiter, no retry |
 | `GET /everflow/teams?since=<ms>&max_rows=<n>` | `max_rows` 1 to 100000 | TeamsRelay `GET /api/everflow/saved` with its `MCP_TOKEN`, body unchanged on 200; any other status or no answer = 502 `{"error"}` |
 | `GET /everflow/teams/attachment?slot=<n>&chat=<name>&mid=<id>&index=<n>` | `slot` and `mid` digits, `chat` as saved (1 to 400 characters), `index` 1 to 1000: the images of the message first, then its files, as `get_attachment`. Anything else: 400 before any call | TeamsRelay `GET /api/everflow/attachment` with its `MCP_TOKEN`. 200: the bytes, with `content-type` and `content-disposition` (`inline; filename*=UTF-8''<name>`). 404 (no such account, message or index), 409 (cannot be given now: account without a browser, download still queued, image not saved yet) and 413 (over 20 MB): the relay's `{"error"}`. Any other status or no answer = 502 `{"error"}`; above 20 MiB = 507 |
+| `GET /everflow/calls?from=<iso>&to=<iso>` | Both ISO date-times, 1 to 64 characters; missing: 400 before any call. The calendar checks the range (at most 31 days) | The calendar gateway's `GET /api/chiamate-preparate?da=&a=` with `OUTLOOK_MCP_BROKER_KEY`: the calls flagged with "Prepara call", `{"completo", "chiamate": [...]}`, body unchanged on 200; any other status or no answer = 502 `{"error"}` |
 
-An answer above 64 MiB stops the call with 507 `{"error":"answer too large"}` (Everflow: `<source>.result-limit`), never a cut body. A backend that is off (no Teams, no Slack, no agent) answers 404 on its route.
+An answer above 64 MiB stops the call with 507 `{"error":"answer too large"}` (Everflow: `<source>.result-limit`), never a cut body. A backend that is off (no Teams, no Slack, no agent, no calendar address) answers 404 on its route.
 
 ## Unified contract
 

@@ -4,6 +4,7 @@
 //!   POST /everflow/slack   {"workspace", "requests": [{"method", "params"?}]} -> the same, Slack Web API reads
 //!   GET  /everflow/teams?since=<ms>&max_rows=<n>               -> the TeamsRelay answer of /api/everflow/saved
 //!   GET  /everflow/teams/attachment?slot&chat&mid&index        -> the bytes of /api/everflow/attachment
+//!   GET  /everflow/calls?from=<iso>&to=<iso>                   -> the calendar answer of /api/chiamate-preparate
 //! Statuses and bodies of the agent and Slack pass through per request; anything else answers like /mcp: 421 for a
 //! Host outside MCP_HTTP_HOSTS, 403 with Origin, 401 without the token, 404 when EVERFLOW_TOKEN or the backend is off.
 
@@ -61,8 +62,9 @@ pub async fn handle(app: &App, req: Request<Incoming>, path: &str) -> Response<B
         },
         ("/everflow/teams", "GET") => teams(app, req.uri().query().unwrap_or("")).await,
         ("/everflow/teams/attachment", "GET") => teams_attachment(app, req.uri().query().unwrap_or("")).await,
+        ("/everflow/calls", "GET") => calls(app, req.uri().query().unwrap_or("")).await,
         ("/everflow/agent" | "/everflow/slack", _) => empty(405, &[("Allow", "POST")]),
-        ("/everflow/teams" | "/everflow/teams/attachment", _) => empty(405, &[("Allow", "GET")]),
+        ("/everflow/teams" | "/everflow/teams/attachment" | "/everflow/calls", _) => empty(405, &[("Allow", "GET")]),
         _ => empty(404, &[]),
     }
 }
@@ -212,6 +214,25 @@ async fn teams(app: &App, query: &str) -> Response<Body> {
         Err(crate::Error::Comm { code: "TOO_LARGE", .. }) => too_large(),
         Err(crate::Error::Comm { code: "INTERRUPTED", .. }) => error(502, "teams relay answer interrupted"),
         Err(_) => error(502, "teams relay unreachable"),
+    }
+}
+
+/// The calls flagged on the calendar between two ISO date-times: the gateway's JSON unchanged on 200, any other
+/// status or no answer 502. The gateway checks the range.
+async fn calls(app: &App, query: &str) -> Response<Body> {
+    let Some(calls) = app.calls.as_ref() else { return empty(404, &[]) };
+    let param = |name: &str| form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned()).filter(|v| !v.is_empty() && v.len() <= 64);
+    let (Some(from), Some(to)) = (param("from"), param("to")) else { return error(400, "from and to (ISO date-times) are required") };
+    match calls.prepared(&from, &to, MAX_ANSWER).await {
+        Ok((200, body)) => Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(body)).boxed_unsync())
+            .expect("response"),
+        Ok((status, _)) => error(502, &format!("calendar HTTP {status}")),
+        Err(crate::Error::Comm { code: "TOO_LARGE", .. }) => too_large(),
+        Err(crate::Error::Comm { code: "INTERRUPTED", .. }) => error(502, "calendar answer interrupted"),
+        Err(_) => error(502, "calendar unreachable"),
     }
 }
 

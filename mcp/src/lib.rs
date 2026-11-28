@@ -2,6 +2,7 @@
 //! Rust rewrite of the TypeScript server in ts/, same tools, schemas, handles and answers.
 
 pub mod calendar;
+pub mod calls;
 pub mod communication;
 pub mod everflow;
 pub mod files;

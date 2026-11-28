@@ -89,11 +89,30 @@ export type Config = {
   disabled_calendars?: string[];
   /** Eventi delle caselle e dei link eliminati dalla pagina (elimina_evento): il server non li manda più, finché non si ripristinano. */
   eventi_eliminati?: EventoEliminato[];
+  /** Riunioni segnate con "Prepara call" (prepara_chiamata): Everflow le legge da /api/chiamate-preparate. */
+  chiamate_preparate?: ChiamataPreparata[];
   [chiave: string]: unknown;
 };
 
 /** `eliminato_il` manca nelle voci di prima del 2026-11-07. */
 export type EventoEliminato = { chiave: string; title: string; start: string; end: string; allDay: boolean; alias: string; eliminato_il?: string };
+
+/** `chiave` è l'id dell'evento: resta lo stesso quando la riunione si sposta. */
+export type ChiamataPreparata = {
+  chiave: string;
+  id: string;
+  title: string;
+  start: string;
+  end: string;
+  account: string;
+  alias: string;
+  calendar: string;
+  organizer: string;
+  organizer_email: string;
+  online_url: string;
+  web_link: string;
+  segnata_il: string;
+};
 
 export type SchedaTimesheet = {
   nome: string;
@@ -191,6 +210,8 @@ export type Metodi = {
   delete_local_event: [[string], Esito];
   elimina_evento: [[Evento], Esito & { chiave?: string; eventi_eliminati?: EventoEliminato[] }];
   ripristina_evento: [[string], Esito & { eventi_eliminati?: EventoEliminato[] }];
+  prepara_chiamata: [[Evento], Esito & { chiave?: string; chiamate_preparate?: ChiamataPreparata[] }];
+  annulla_chiamata: [[string], Esito & { chiamate_preparate?: ChiamataPreparata[] }];
   get_promemoria: [[], PromemoriaRisposta];
   set_promemoria: [[Partial<ImpostazioniPromemoria>], Esito & { promemoria?: ImpostazioniPromemoria }];
   prova_promemoria: [[string], Esito];

@@ -14,10 +14,14 @@ type Props = {
   onChiudi: () => void;
   /** `uid` c'è per un evento personale, che si cancella davvero; gli altri si tolgono dalla vista (elimina_evento). */
   onElimina: (evento: Evento, uid: string | null) => void;
+  /** Gli id delle riunioni segnate con "Prepara call" (config chiamate_preparate). */
+  preparate: ReadonlySet<string>;
+  /** "Prepara call": segna la riunione per Everflow, o toglie il segno se c'è già. */
+  onPreparaCall: (evento: Evento, segnata: boolean) => void;
 };
 
 /** I dettagli di una riunione, vicino al clic; su uno schermo stretto è un riquadro in basso. */
-export function SchedaEvento({ scheda, senzaTeams, onChiudi, onElimina }: Props) {
+export function SchedaEvento({ scheda, senzaTeams, onChiudi, onElimina, preparate, onPreparaCall }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
@@ -50,6 +54,9 @@ export function SchedaEvento({ scheda, senzaTeams, onChiudi, onElimina }: Props)
   const p = scheda.evento;
   const a = azioniEvento(p, senzaTeams);
   const apri = (url: string) => window.open(url, "_blank", "noopener");
+  // una call è una riunione con un orario: non un giorno intero, non un evento personale
+  const puoPreparare = !!p.id && !p.allDay && !p.is_local;
+  const segnata = preparate.has(p.id);
 
   return (
     <div
@@ -94,6 +101,11 @@ export function SchedaEvento({ scheda, senzaTeams, onChiudi, onElimina }: Props)
         {a.apriInTeams && (
           <Button size="sm" variant="outline" onClick={() => { apri(a.apriInTeams!.url); onChiudi(); }}>
             Apri in Teams
+          </Button>
+        )}
+        {puoPreparare && (
+          <Button id="ev-prepara-call" size="sm" variant="outline" aria-pressed={segnata} className={cn(segnata && "bg-accent")} onClick={() => onPreparaCall(p, segnata)}>
+            Prepara call
           </Button>
         )}
         <Button id="ev-elimina" size="sm" variant="outline" className="text-destructive" onClick={() => onElimina(p, a.elimina)}>

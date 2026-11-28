@@ -292,6 +292,36 @@ export const apiTs = {
     return { ok: true, eventi_eliminati };
   },
 
+  /**
+   * "Prepara call": segna una riunione delle caselle o dei link perché Everflow ne prepari la chat (config chiamate_preparate, letta da
+   * /api/chiamate-preparate). La chiave è l'id dell'evento, che resta lo stesso quando la riunione si sposta.
+   */
+  async prepara_chiamata(evento: unknown) {
+    const e = isDict(evento) ? evento : {};
+    const chiave = typeof e.id === "string" ? e.id : "";
+    if (!chiave) return { ok: false, error: "Evento non riconosciuto" };
+    if (e.allDay === true) return { ok: false, error: "Un evento di tutto il giorno non è una call" };
+    if (e.is_local === true) return { ok: false, error: "Un evento personale non è una call" };
+    const testo = (v: unknown) => (typeof v === "string" ? v.slice(0, 300) : "");
+    const voce = {
+      chiave, id: chiave, title: testo(e.title), start: testo(e.start), end: testo(e.end), account: testo(e.account), alias: testo(e.alias || e.account),
+      calendar: testo(e.calendar), organizer: testo(e.organizer), organizer_email: testo(e.organizer_email), online_url: testo(e.online_url), web_link: testo(e.web_link),
+      segnata_il: new Date(adesso()).toISOString(),
+    };
+    const chiamate_preparate = modificaConfig((cfg) => {
+      const prima = Array.isArray(cfg.chiamate_preparate) ? cfg.chiamate_preparate.filter((v) => v?.chiave !== chiave) : [];
+      return (cfg.chiamate_preparate = [...prima, voce]);
+    });
+    console.info(`prepara_chiamata: ${chiamate_preparate.length} segnate`);
+    return { ok: true, chiave, chiamate_preparate };
+  },
+
+  /** Toglie il segno messo con prepara_chiamata. */
+  async annulla_chiamata(chiave: unknown) {
+    const chiamate_preparate = modificaConfig((cfg) => (cfg.chiamate_preparate = Array.isArray(cfg.chiamate_preparate) ? cfg.chiamate_preparate.filter((v) => v?.chiave !== chiave) : []));
+    return { ok: true, chiamate_preparate };
+  },
+
   // ---- Loghi delle aziende (loghi.ts) --------------------------------------------------------------------------------------
   /** I loghi scelti dalla finestra Calendari: nome mostrato -> indirizzo di partenza e data. Quelli di personalizzazione.json non ci sono. */
   async get_loghi() {

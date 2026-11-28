@@ -8,6 +8,7 @@ pub mod archivio;
 pub mod auth;
 pub mod b64;
 pub mod caselle;
+pub mod chiamate;
 pub mod condividi;
 pub mod condivisione;
 pub mod condivisione_eventi;

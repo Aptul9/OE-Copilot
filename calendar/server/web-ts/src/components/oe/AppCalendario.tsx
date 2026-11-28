@@ -149,6 +149,7 @@ function Guscio({ accesso2fa }: { accesso2fa: Modo2fa }) {
   };
 
   const senzaTeams = new Set(oe.pers.interfaccia.calendari_senza_teams ?? []);
+  const preparate = new Set((oe.config.chiamate_preparate ?? []).map((v) => v.chiave));
   const pub = oe.pubblico;
   const contenutoPannello = (
     <div className="flex flex-col gap-4">
@@ -300,7 +301,16 @@ function Guscio({ accesso2fa }: { accesso2fa: Modo2fa }) {
         </main>
       </div>
 
-      {!pub && <SchedaEvento scheda={scheda} senzaTeams={senzaTeams} onChiudi={chiudiScheda} onElimina={(evento, uid) => void elimina(evento, uid)} />}
+      {!pub && (
+        <SchedaEvento
+          scheda={scheda}
+          senzaTeams={senzaTeams}
+          onChiudi={chiudiScheda}
+          onElimina={(evento, uid) => void elimina(evento, uid)}
+          preparate={preparate}
+          onPreparaCall={(evento, segnata) => void (segnata ? oe.annullaChiamata(evento.id) : oe.preparaChiamata(evento))}
+        />
+      )}
       {pub ? (
         <Prenotazione selezione={selezione} onChiudi={chiudiSelezione} onCambia={cambiaSelezione} />
       ) : (

@@ -381,6 +381,88 @@ fn i_link_di_condivisione() {
     });
 }
 
+// ---- Prepara call: le riunioni segnate, lette da Everflow con la chiave dell'agente ----------------------------------------------
+/// Una riunione che l'agente finto restituisce (golden/agente.json, finestra 19 ottobre - 9 novembre): Review del 20 ottobre, 11:00-12:00 a Roma.
+const REVIEW: &str = "android::mario@alfa.example|a80|2026-10-20T11:00:00";
+
+/// Come la manda la pagina: orari già passati all'ora del dispositivo.
+fn riunione(id: &str, titolo: &str, inizio: &str, fine: &str) -> Json {
+    ogg! { "id": id, "title": titolo, "start": inizio, "end": fine, "allDay": false, "account": "mario@alfa.example", "alias": "Alfa", "online_url": Json::Null }
+}
+
+#[test]
+fn le_chiamate_preparate() {
+    con_gateway(|p| async move {
+        let u = |q: &str| format!("{}/api/chiamate-preparate?{q}", p.base);
+        // si legge da un giorno prima di da: la finestra registrata dell'agente e delle festività
+        let settimana = u("da=2026-10-20T00:00:00&a=2026-11-09T00:00:00");
+        let bearer = format!("Bearer {CHIAVE}");
+        let auth = [("authorization", bearer.as_str())];
+        assert_eq!(get(&settimana).await.stato, 401);
+        let sbagliata = chiedi("GET", &settimana, &[("authorization", "Bearer sbagliata")], None).await;
+        assert_eq!((sbagliata.stato, sbagliata.h("www-authenticate").is_some_and(|h| h.starts_with("Bearer"))), (401, true));
+        // il token del server MCP non apre questa strada: vale solo AGENTE_CHIAVE
+        assert_eq!(chiedi("GET", &settimana, &[("authorization", &format!("Bearer {MCP}"))], None).await.stato, 401);
+        assert_eq!(chiedi("GET", &settimana, &[auth[0], ("origin", APP)], None).await.stato, 403);
+        assert_eq!(chiedi("POST", &settimana, &auth, None).await.stato, 405);
+        for q in ["", "da=2026-10-12T00:00:00Z", "da=ieri&a=oggi", "da=2026-10-19T00:00:00Z&a=2026-10-12T00:00:00Z", "da=2026-10-01T00:00:00Z&a=2026-11-02T00:00:00Z"] {
+            assert_eq!(chiedi("GET", &u(q), &auth, None).await.stato, 400, "{q}");
+        }
+
+        p.agente.qualunque_finestra.set(true);
+        // la casella che non si legge risponde bene: la lettura è completa
+        *p.agente.stati.borrow_mut() = ogg! { "assente@alfa.example": ogg! { "stato": "ok", "eventi": 0 } };
+        let c = accedi(&p.base).await;
+        let tutto_il_giorno = api(&p.base, &c, "prepara_chiamata", &Json::Arr(vec![unisci(riunione("g", "Ferie", "2026-10-20", "2026-10-21"), ogg! { "allDay": true })])).await;
+        assert_eq!(tutto_il_giorno.json()["ok"].as_bool(), Some(false), "{}", tutto_il_giorno.testo);
+        let senza_id = api(&p.base, &c, "prepara_chiamata", &Json::Arr(vec![ogg! { "title": "x" }])).await;
+        assert_eq!(senza_id.json()["ok"].as_bool(), Some(false));
+        let r = api(&p.base, &c, "prepara_chiamata", &Json::Arr(vec![riunione(REVIEW, "Titolo vecchio", "2026-10-20T09:00:00.000Z", "2026-10-20T10:00:00.000Z")])).await;
+        assert_eq!((r.json()["ok"].as_bool(), r.json()["chiave"].as_str()), (Some(true), Some(REVIEW)), "{}", r.testo);
+        // lo stesso evento due volte resta una voce sola
+        let di_nuovo = api(&p.base, &c, "prepara_chiamata", &Json::Arr(vec![riunione(REVIEW, "Titolo vecchio", "2026-10-20T09:00:00.000Z", "2026-10-20T10:00:00.000Z")])).await;
+        assert_eq!(di_nuovo.json()["chiamate_preparate"].as_arr().map(|v| v.len()), Some(1), "{}", di_nuovo.testo);
+        api(&p.base, &c, "prepara_chiamata", &Json::Arr(vec![riunione("non-esiste", "Sparita", "2026-10-20T07:00:00.000Z", "2026-10-20T08:00:00.000Z")])).await;
+        api(&p.base, &c, "prepara_chiamata", &Json::Arr(vec![riunione("lontana", "Lontana", "2026-12-01T09:00:00Z", "2026-12-01T10:00:00Z")])).await;
+
+        let l = chiedi("GET", &settimana, &auth, None).await;
+        assert_eq!((l.stato, l.h("cache-control")), (200, Some("no-store")), "{}", l.testo);
+        let j = l.json();
+        assert_eq!(j["completo"].as_bool(), Some(true), "{}", l.testo);
+        let voci = j["chiamate"].as_arr().expect("chiamate");
+        assert_eq!(voci.len(), 2, "{}", l.testo);
+        // il titolo e l'orario sono quelli dell'evento di adesso
+        let v = &voci[0];
+        assert_eq!((v["chiave"].as_str(), v["title"].as_str(), v["start"].as_str()), (Some(REVIEW), Some("Review"), Some("2026-10-20T11:00:00")));
+        assert_eq!((v["inizio_utc"].as_str(), v["fine_utc"].as_str()), (Some("2026-10-20T09:00:00Z"), Some("2026-10-20T10:00:00Z")));
+        assert_eq!((v["sparita"].as_bool(), v["parziale"].as_bool()), (Some(false), Some(false)));
+        let s = &voci[1];
+        assert_eq!((s["chiave"].as_str(), s["inizio_utc"].as_str(), s["sparita"].as_bool(), s["parziale"].as_bool()), (Some("non-esiste"), Some("2026-10-20T07:00:00Z"), Some(true), Some(false)));
+
+        // l'agente non risponde: niente è dato per sparito
+        *p.agente.modo.borrow_mut() = "irraggiungibile".into();
+        oe_gateway::agente::azzera_memoria();
+        let g = chiedi("GET", &settimana, &auth, None).await.json();
+        assert_eq!(g["completo"].as_bool(), Some(false), "{}", g.in_js());
+        for v in g["chiamate"].as_arr().expect("chiamate") {
+            assert_eq!((v["sparita"].as_bool(), v["parziale"].as_bool()), (Some(false), Some(true)), "{}", g.in_js());
+        }
+        assert!(g.in_js().contains("non-esiste"), "{}", g.in_js());
+
+        let a = api(&p.base, &c, "annulla_chiamata", &Json::Arr(vec![Json::Str(REVIEW.into())])).await;
+        assert_eq!(a.json()["chiamate_preparate"].as_arr().map(|v| v.len()), Some(2), "{}", a.testo);
+    });
+}
+
+fn unisci(mut a: Json, b: Json) -> Json {
+    if let (Some(m), Json::Obj(b)) = (a.as_obj_mut(), b) {
+        for (k, v) in b.iter() {
+            m.insert(k.as_str(), v.clone());
+        }
+    }
+    a
+}
+
 // ---- MCP con un Outlook finto ---------------------------------------------------------------------------------------------------
 struct Outlook {
     viste: RefCell<Vec<(String, String, String)>>,

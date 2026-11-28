@@ -308,7 +308,7 @@ function Guscio({ accesso2fa }: { accesso2fa: Modo2fa }) {
           onChiudi={chiudiScheda}
           onElimina={(evento, uid) => void elimina(evento, uid)}
           preparate={preparate}
-          onPreparaCall={(evento, segnata) => void (segnata ? oe.annullaChiamata(evento.id) : oe.preparaChiamata(evento))}
+          onPreparaCall={(evento, segnata) => void (segnata ? oe.annullaChiamata(evento.id, evento) : oe.preparaChiamata(evento))}
         />
       )}
       {pub ? (

@@ -98,7 +98,7 @@ type Valori = {
   ripristinaEvento: (chiave: string) => Promise<void>;
   /** "Prepara call" sulla scheda: segna la riunione per Everflow (prepara_chiamata); annullaChiamata toglie il segno. */
   preparaChiamata: (e: Evento) => Promise<void>;
-  annullaChiamata: (chiave: string) => Promise<void>;
+  annullaChiamata: (chiave: string, evento?: Evento) => Promise<void>;
   // stato della sincronizzazione
   avviso: Avviso | null;
   datiVecchi: string | null;
@@ -436,23 +436,30 @@ export function OeProvider({ children, pubblico }: { children: React.ReactNode; 
     [ripristinaEvento],
   );
   // come gli eliminati: la lista la cambia solo il server, la pagina tiene quella che riceve
-  const preparaChiamata = useCallback(async (ev: Evento) => {
-    try {
-      const r = await api("prepara_chiamata", ev);
-      if (!r.ok) throw new Error(r.error || "risposta vuota");
-      setConfig((c) => ({ ...c, chiamate_preparate: r.chiamate_preparate }));
-    } catch (e) {
-      mostraAvviso({ testo: `Call non segnata: ${e instanceof Error ? e.message : String(e)}`, tipo: "errore" });
-    }
-  }, []);
-  const annullaChiamata = useCallback(async (chiave: string) => {
+  // l'esito si dice sempre nell'avviso, con l'azione opposta: il segno da solo sulla scheda non basta a capire che è andata
+  const preparaChiamataRef = useRef<(ev: Evento) => Promise<void>>(async () => {});
+  const annullaChiamata = useCallback(async (chiave: string, ev?: Evento) => {
     try {
       const r = await api("annulla_chiamata", chiave);
+      if (!r.ok) throw new Error("risposta vuota");
       setConfig((c) => ({ ...c, chiamate_preparate: r.chiamate_preparate }));
+      mostraAvviso({ testo: `“${ev?.title ?? "Riunione"}” non è più da preparare.`, tipo: "info", ...(ev ? { azione: { testo: "Annulla", fai: () => void preparaChiamataRef.current(ev) } } : {}) });
     } catch (e) {
       mostraAvviso({ testo: `Segno non tolto: ${e instanceof Error ? e.message : String(e)}`, tipo: "errore" });
     }
   }, []);
+  const preparaChiamata = useCallback(async (ev: Evento) => {
+    try {
+      const r = await api("prepara_chiamata", ev);
+      if (!r.ok || !r.chiave) throw new Error(r.error || "risposta vuota");
+      const chiave = r.chiave;
+      setConfig((c) => ({ ...c, chiamate_preparate: r.chiamate_preparate }));
+      mostraAvviso({ testo: `Call segnata: Everflow prepara la chat di “${ev.title}” prima dell'inizio.`, tipo: "info", azione: { testo: "Annulla", fai: () => void annullaChiamata(chiave) } });
+    } catch (e) {
+      mostraAvviso({ testo: `Call non segnata: ${e instanceof Error ? e.message : String(e)}`, tipo: "errore" });
+    }
+  }, [annullaChiamata]);
+  preparaChiamataRef.current = preparaChiamata;
 
   const secondari = useMemo(() => secondariEffettivi(pers.interfaccia.calendari_secondari, config.secondari_scelti), [pers, config.secondari_scelti]);
   const eventiGriglia = useMemo(

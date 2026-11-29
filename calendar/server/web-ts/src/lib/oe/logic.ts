@@ -359,7 +359,7 @@ export type EventoGriglia = {
 };
 
 /** L'evento come lo vuole FullCalendar: riempimento tenue e barretta piena, più tenue per i calendari secondari; una call segnata con
- *  "Prepara call" ha la classe preparata (bordo e simbolo in calendario.css e Calendario.tsx). */
+ *  "Prepara call" ha la classe preparata (righe e simbolo in calendario.css e Calendario.tsx). */
 export function eventoPerGriglia(e: Evento, secondari: Set<string>, preparata = false): EventoGriglia {
   const sec = secondari.has(e.alias ?? "");
   return {

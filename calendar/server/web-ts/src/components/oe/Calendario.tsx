@@ -7,6 +7,7 @@ import interactionPlugin from "@fullcalendar/interaction";
 import listPlugin from "@fullcalendar/list";
 import timeGridPlugin from "@fullcalendar/timegrid";
 import FullCalendar from "@fullcalendar/react";
+import { PhoneCall } from "lucide-react";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { VISTA_3G, chiaveGiorno, dataEvento, inAlto, iniziali, mappaLoghi, orariInCima, spezzaAl, spostaGiorni } from "@/lib/oe/logic";
 import type { Evento } from "@/lib/oe/types";
@@ -317,6 +318,7 @@ export const Calendario = forwardRef<ComandiCalendario, Props>(function Calendar
     (arg: EventContentArg) => {
       const p = arg.event.extendedProps as Evento;
       const tipo = daFc(arg.view.type);
+      const call = arg.event.classNames.includes("preparata") && <PhoneCall className="ev-call" aria-label="Call da preparare" />;
       if (tipo === "dayGridMonth" || tipo.startsWith("list") || arg.event.allDay) {
         // mese, agenda e la riga in cima alle colonne: una riga sola, orario e titolo
         const logoRiga = loghi[p.alias || p.account || ""];
@@ -325,6 +327,7 @@ export const Calendario = forwardRef<ComandiCalendario, Props>(function Calendar
           <div className="ev-line">
             {logoRiga && <ImgLogo key={logoRiga} src={logoRiga} className="ev-logo" alternativa={null} />}
             {orario && <span className="ev-time">{orario} </span>}
+            {call}
             {arg.event.title}
           </div>
         );
@@ -357,7 +360,10 @@ export const Calendario = forwardRef<ComandiCalendario, Props>(function Calendar
               {angolo}
             </div>
           )}
-          <div className="ev-title">{arg.event.title}</div>
+          <div className="ev-title">
+            {call}
+            {arg.event.title}
+          </div>
         </div>
       );
     },

@@ -209,6 +209,16 @@ describe("eventi per la griglia", () => {
     expect(s.borderColor).toContain("55%");
     expect(s.classNames).toEqual(["secondario"]);
   });
+
+  it("una call segnata con Prepara call ha la sua classe, anche su un calendario secondario", () => {
+    const segnata = new Set([ev().id]);
+    const [p] = eventiPerGriglia([ev()], { secondari: new Set(), ricerca: "", preparate: segnata });
+    expect(p.classNames).toEqual(["preparata"]);
+    const [ps] = eventiPerGriglia([ev()], { secondari: new Set(["ROAR"]), ricerca: "", preparate: segnata });
+    expect(ps.classNames).toEqual(["secondario", "preparata"]);
+    const [n] = eventiPerGriglia([ev()], { secondari: new Set(), ricerca: "", preparate: new Set(["altro"]) });
+    expect(n.classNames).toEqual([]);
+  });
   it("tiene fuori i nascosti e le festività, e filtra con la ricerca", () => {
     const eventi = [ev({ id: "1" }), ev({ id: "2", nascosto: true }), ev({ id: "3", account: "Festività" }), ev({ id: "4", title: "Daily Bandpey", alias: "Bandpey" })];
     expect(eventiPerGriglia(eventi, { secondari: new Set(), ricerca: "" }).map((e) => e.id)).toEqual(["1", "4"]);

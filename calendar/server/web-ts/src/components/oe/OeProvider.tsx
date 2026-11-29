@@ -462,9 +462,10 @@ export function OeProvider({ children, pubblico }: { children: React.ReactNode; 
   preparaChiamataRef.current = preparaChiamata;
 
   const secondari = useMemo(() => secondariEffettivi(pers.interfaccia.calendari_secondari, config.secondari_scelti), [pers, config.secondari_scelti]);
+  const preparate = useMemo(() => new Set((config.chiamate_preparate ?? []).map((v) => v.chiave)), [config.chiamate_preparate]);
   const eventiGriglia = useMemo(
-    () => eventiPerGriglia(eventi, { secondari, ricerca, senzaTuttoIlGiorno: config.nascondi_tutto_il_giorno === true }),
-    [eventi, secondari, ricerca, config.nascondi_tutto_il_giorno],
+    () => eventiPerGriglia(eventi, { secondari, ricerca, senzaTuttoIlGiorno: config.nascondi_tutto_il_giorno === true, preparate }),
+    [eventi, secondari, ricerca, config.nascondi_tutto_il_giorno, preparate],
   );
   const infoGiorni = useMemo(() => raccogliFestivi(eventi), [eventi]);
 

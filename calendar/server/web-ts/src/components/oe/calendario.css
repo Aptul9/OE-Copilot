@@ -70,6 +70,10 @@
 .calendario .fc-event.secondario { border-left-style: dashed; }
 .calendario .fc-event.secondario .fc-event-main,
 .calendario .fc-event.secondario .ev-meta { color: var(--muted-ink); }
+/* una call segnata con "Prepara call": barretta più larga, contorno nel colore principale, titolo più marcato e il telefono davanti */
+.calendario .fc .fc-event.preparata { border-left-width: 5px; box-shadow: inset 0 0 0 2px var(--primary); }
+.calendario .fc-event.preparata .ev-title, .calendario .fc-event.preparata .ev-line { font-weight: 800; }
+.calendario .fc-event .ev-call { display: inline-block; width: 12px; height: 12px; vertical-align: -2px; margin-right: 3px; color: var(--primary); }
 
 /* azienda dell'evento: cerchio con le iniziali, o il logo intero, a destra della riga dell'orario (dentro l'evento) */
 .ev-corner {

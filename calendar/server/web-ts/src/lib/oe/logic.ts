@@ -333,7 +333,8 @@ export function gruppiAttivi(gruppi: GruppiCalendari, aziende: GruppoAzienda[]):
 }
 
 // ---- Eventi per la griglia ---------------------------------------------------
-export type OpzioniEventi = { secondari: Set<string>; ricerca: string; senzaTuttoIlGiorno?: boolean };
+// preparate: gli id delle riunioni segnate con "Prepara call" (config chiamate_preparate)
+export type OpzioniEventi = { secondari: Set<string>; ricerca: string; senzaTuttoIlGiorno?: boolean; preparate?: ReadonlySet<string> };
 
 export const eventoVisibile = (e: Evento) => !e.nascosto && e.account !== "Festività";
 
@@ -357,8 +358,9 @@ export type EventoGriglia = {
   extendedProps: Evento;
 };
 
-/** L'evento come lo vuole FullCalendar: riempimento tenue e barretta piena, più tenue per i calendari secondari. */
-export function eventoPerGriglia(e: Evento, secondari: Set<string>): EventoGriglia {
+/** L'evento come lo vuole FullCalendar: riempimento tenue e barretta piena, più tenue per i calendari secondari; una call segnata con
+ *  "Prepara call" ha la classe preparata (bordo e simbolo in calendario.css e Calendario.tsx). */
+export function eventoPerGriglia(e: Evento, secondari: Set<string>, preparata = false): EventoGriglia {
   const sec = secondari.has(e.alias ?? "");
   return {
     id: e.id,
@@ -368,7 +370,7 @@ export function eventoPerGriglia(e: Evento, secondari: Set<string>): EventoGrigl
     allDay: e.allDay,
     backgroundColor: tintaOpaca(e.color, sec ? 7 : 14),
     borderColor: sec ? tintaOpaca(e.color, 55) : e.color,
-    classNames: sec ? ["secondario"] : [],
+    classNames: [...(sec ? ["secondario"] : []), ...(preparata ? ["preparata"] : [])],
     display: "block",
     extendedProps: e,
   };
@@ -381,8 +383,9 @@ export function eventoPerGriglia(e: Evento, secondari: Set<string>): EventoGrigl
  */
 const daTogliere = (e: Evento) => e.allDay || new Date(e.end).getTime() - new Date(e.start).getTime() >= 86400000;
 
-export function eventiPerGriglia(eventi: Evento[], { secondari, ricerca, senzaTuttoIlGiorno }: OpzioniEventi): EventoGriglia[] {
-  return eventi.filter((e) => eventoVisibile(e) && !(senzaTuttoIlGiorno && daTogliere(e)) && corrisponde(e, ricerca)).map((e) => eventoPerGriglia(e, secondari));
+export function eventiPerGriglia(eventi: Evento[], { secondari, ricerca, senzaTuttoIlGiorno, preparate }: OpzioniEventi): EventoGriglia[] {
+  return eventi.filter((e) => eventoVisibile(e) && !(senzaTuttoIlGiorno && daTogliere(e)) && corrisponde(e, ricerca))
+    .map((e) => eventoPerGriglia(e, secondari, !!preparate?.has(e.id)));
 }
 
 // ---- Colori dinamici ------------------------------------------------------------

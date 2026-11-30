@@ -164,6 +164,7 @@ async fn un_accesso_chat_rifiutato_si_segna_senza_cancellare_la_sessione() {
         user_agent: "test".into(),
         cookies: vec![CookieGoogle { name: "SID".into(), value: "expired".into(), domain: ".google.com".into(), path: "/".into(), expires: 0.0 }],
         self_id: Some("123".into()),
+        authuser: 0,
         salvata: 0.0,
         errore: None,
     };
@@ -175,5 +176,41 @@ async fn un_accesso_chat_rifiutato_si_segna_senza_cancellare_la_sessione() {
         r#"[{"account":"me@example.com","provider":"gchat","self_id":"123","status":"errore","message":"Google Chat session import required"}]"#
     );
     assert_eq!(service.sessions.sessione("me@example.com").unwrap().unwrap().borrow().cookies.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn la_seconda_casella_del_browser_si_legge_da_u_1_anche_dopo_il_riavvio() {
+    let dir = cartella("oe-google-authuser");
+    let visti = Rc::new(RefCell::new(Vec::<String>::new()));
+    let v = visti.clone();
+    let finto: Rc<dyn Trasporto> = TrasportoFinto::con_funzione(move |r| {
+        let p = url::Url::parse(&r.url).unwrap().path().to_string();
+        v.borrow_mut().push(p.clone());
+        if p.ends_with("/mole/world") {
+            return Ok(Risposta::nuova(200, r#"<script>window.WIZ_global_data = {"qwAQke":"ChatUi","SMqcke":"xsrf"};</script>"#));
+        }
+        let (tipo, valore) = if p.ends_with("/get_self_user_status") {
+            ("GetSelfUserStatusResponse", r#"{"user_status":{"user_id":{"id":"456"}}}"#)
+        } else if p.ends_with("/get_members") {
+            ("GetMembersResponse", r#"{"members":[{"user":{"user_id":{"id":"456"},"email":"second@example.com"}}]}"#)
+        } else {
+            ("PaginatedWorldResponse", r#"{"world_items":[]}"#)
+        };
+        Ok(Risposta::nuova(200, codifica_chat(tipo, &j(valore)).unwrap()))
+    });
+    let sessione = r#"{"user_agent":"test","cookies":[{"name":"SID","value":"c","domain":".google.com","path":"/","expires":0}]}"#;
+    let service = GoogleCommunication::nuovo(&dir, finto.clone(), None);
+    for sbagliato in ["-1", "1.5", "10", "\"1\""] {
+        let input = j(&format!(r#"{{"account":"second@example.com","authuser":{sbagliato},"sessione":{sessione}}}"#));
+        assert_eq!(service.import_chat(input.as_obj().unwrap()).await.unwrap_err().status(), 400, "{sbagliato}");
+    }
+    assert!(visti.borrow().is_empty());
+    let input = j(&format!(r#"{{"account":"second@example.com","authuser":1,"sessione":{sessione}}}"#));
+    assert_eq!(service.import_chat(input.as_obj().unwrap()).await.unwrap(), "second@example.com");
+    let riavviato = GoogleCommunication::nuovo(&dir, finto, None);
+    assert_eq!(riavviato.sessions.sessione("second@example.com").unwrap().unwrap().borrow().authuser, 1);
+    assert_eq!(riavviato.read_chat(j(r#"{"account":"second@example.com","action":"list"}"#).as_obj().unwrap()).await.unwrap()["self_id"], Json::from("456"));
+    assert!(!visti.borrow().is_empty() && visti.borrow().iter().all(|p| p.starts_with("/u/1/")), "{:?}", visti.borrow());
     let _ = std::fs::remove_dir_all(&dir);
 }

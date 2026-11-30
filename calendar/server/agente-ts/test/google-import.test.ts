@@ -42,3 +42,26 @@ it("captures through existing Playwriter profile, closes owned tab/session, remo
   expect(fs.existsSync(output)).toBe(false);
   expect(() => captureGoogleSession("invalid & command", () => "")).toThrow(/browser/);
 });
+
+it("second signed-in account: captures from /u/N/ and sends authuser with the Chat session only", async () => {
+  let script = "";
+  captureGoogleSession("install:Chrome:profile", args => {
+    if (args[0] === "session" && args[1] === "new") return "Session 78 created";
+    if (args.includes("-f")) {
+      script = fs.readFileSync(args[args.indexOf("-f") + 1]!, "utf8");
+      fs.writeFileSync(JSON.parse(/const out = (.+);/.exec(script)![1]!), '{"user_agent":"test","cookies":[]}');
+    }
+    return "";
+  }, 1);
+  expect(script).toContain('"https://chat.google.com/u/1/"');
+  const bodies: unknown[] = [];
+  const options = { url: "http://127.0.0.1:3180", key: "k", account: "me@example.com", provider: "gchat" as const, data: {}, fetchFn: (async (_: unknown, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response('{"ok":true,"account":"me@example.com","provider":"gchat"}');
+  }) as typeof fetch };
+  await importGoogle({ ...options, authuser: 1 });
+  await importGoogle(options);
+  expect(bodies).toEqual([{ provider: "gchat", account: "me@example.com", sessione: {}, authuser: 1 }, { provider: "gchat", account: "me@example.com", sessione: {} }]);
+  for (const bad of [{ authuser: 10 }, { authuser: 1.5 }, { authuser: 1, provider: "gmail" as const }]) await expect(importGoogle({ ...options, ...bad })).rejects.toThrow(/authuser/);
+  expect(bodies).toHaveLength(2);
+});

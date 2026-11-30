@@ -64,7 +64,12 @@ impl GoogleCommunication {
         let account = email(input.get("account").filter(|v| !v.is_null()).or_else(|| input.get("email")))?;
         let ora_s = (self.now.as_ref().map_or_else(adesso_vero, |n| n()) as f64 / 1000.0).floor();
         let (user_agent, cookies) = leggi_sessione_importata(input.get("sessione").unwrap_or(&Json::Null), ora_s)?;
-        let session = Rc::new(RefCell::new(SessioneGoogleWeb { account: account.clone(), user_agent, cookies, self_id: None, salvata: ora_s, errore: None }));
+        let authuser = match input.get("authuser") {
+            None | Some(Json::Null) => 0,
+            Some(Json::Num(n)) if n.fract() == 0.0 && (0.0..10.0).contains(n) => *n as u32,
+            Some(_) => return Err(errore("authuser must be an integer from 0 to 9", 400)),
+        };
+        let session = Rc::new(RefCell::new(SessioneGoogleWeb { account: account.clone(), user_agent, cookies, self_id: None, authuser, salvata: ora_s, errore: None }));
         let client = GoogleChat::nuovo(session.clone(), self.trasporto.clone(), OpzioniChat { now: self.now.clone(), changed: None, guardia: None })?;
         let (_, io) = client.identity().await?;
         session.borrow_mut().self_id = Some(io);

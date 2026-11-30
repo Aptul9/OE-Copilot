@@ -58,6 +58,8 @@ pub struct SessioneGoogleWeb {
     pub cookies: Vec<CookieGoogle>,
     /// L'id utente di Chat (gaia) di chi ha la sessione.
     pub self_id: Option<String>,
+    /// La posizione della casella fra gli account entrati nel browser (chat.google.com/u/N): 0 se era la prima.
+    pub authuser: u32,
     pub salvata: f64,
     pub errore: Option<String>,
 }
@@ -73,6 +75,9 @@ impl SessioneGoogleWeb {
         if let Some(id) = &self.self_id {
             m.insert("self_id", id.as_str());
         }
+        if self.authuser > 0 {
+            m.insert("authuser", self.authuser);
+        }
         if let Some(e) = &self.errore {
             m.insert("errore", e.as_str());
         }
@@ -86,6 +91,7 @@ impl SessioneGoogleWeb {
             user_agent: s("user_agent").unwrap_or_default(),
             cookies: v.get("cookies").and_then(Json::as_arr).map(|c| c.iter().filter_map(CookieGoogle::da_json).collect()).unwrap_or_default(),
             self_id: s("self_id"),
+            authuser: v.get("authuser").and_then(Json::as_f64).filter(|n| n.fract() == 0.0 && (0.0..10.0).contains(n)).map_or(0, |n| n as u32),
             salvata: v.get("salvata").and_then(Json::as_f64).unwrap_or(0.0),
             errore: s("errore"),
         }

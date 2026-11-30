@@ -18,6 +18,7 @@ fn sessione() -> SessioneGoogleWeb {
         user_agent: "test-browser".into(),
         cookies: vec![cookie("SID", "domain", ".google.com", "/", NOW + 3600.0), cookie("OSID", "chat-only", "chat.google.com", "/", 0.0)],
         self_id: None,
+        authuser: 0,
         salvata: NOW,
         errore: None,
     }

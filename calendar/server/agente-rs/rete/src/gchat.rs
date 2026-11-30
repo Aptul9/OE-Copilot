@@ -18,7 +18,6 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-const BASE: &str = "https://chat.google.com/u/0";
 const API_KEY: &str = "AIzaSyD7InnYR3VKdb4j2rMUEbTCIr2VyEazl6k";
 pub const CHAT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const ATTACHMENT_MAX_BYTES: usize = 5 * 1024 * 1024;
@@ -238,6 +237,10 @@ impl GoogleChat {
         ((self.now)() as f64 / 1000.0).floor()
     }
 
+    fn base(&self) -> String {
+        format!("https://chat.google.com/u/{}", self.session.borrow().authuser)
+    }
+
     async fn fetch(&self, indirizzo: &str, metodo: &str, intestazioni: Intestazioni<'_>, corpo: Option<Vec<u8>>, max: usize) -> Esito<Risposta> {
         let u = trusted_url(indirizzo)?;
         let trasporto_fallito = || errore("Google Chat transport failed; write outcome may be unknown", 502);
@@ -276,7 +279,7 @@ impl GoogleChat {
     async fn xsrf_once(&self) -> Esito<()> {
         let hs = r#"["h_hs",null,null,[1,0],null,null,"gmail.pinto-server_20230730.06_p0",1,null,[15,38,36,35,26,30,41,18,24,11,21,14,6],null,null,"3Mu86PSulM4.en..es5",0,null,null,[0]]"#;
         let q = modulo(&[("origin", "https://mail.google.com"), ("shell", "9"), ("hl", "en"), ("wfi", "gtn-roster-iframe-id"), ("hs", hs)]);
-        let r = self.fetch(&format!("{BASE}/mole/world?{q}"), "GET", Intestazioni(vec![("refer", "https://mail.google.com/".to_string())]), None, CHAT_MAX_BYTES).await?;
+        let r = self.fetch(&format!("{}/mole/world?{q}", self.base()), "GET", Intestazioni(vec![("refer", "https://mail.google.com/".to_string())]), None, CHAT_MAX_BYTES).await?;
         if [401, 302, 303].contains(&r.stato) {
             return Err(errore("Google session expired: import session again", 409));
         }
@@ -358,7 +361,7 @@ impl GoogleChat {
                 ("X-Goog-Encode-Response-If-Executable", "base64".to_string()),
                 ("x-framework-xsrf-token", self.xsrf.borrow().clone()),
             ]);
-            let r = self.fetch(&format!("{BASE}/api/{endpoint}?{q}"), "POST", intestazioni, Some(corpo.clone()), CHAT_MAX_BYTES).await?;
+            let r = self.fetch(&format!("{}/api/{endpoint}?{q}", self.base()), "POST", intestazioni, Some(corpo.clone()), CHAT_MAX_BYTES).await?;
             if r.stato == 401 {
                 if riprova {
                     return Err(errore("Google session rejected: import session again", 409));

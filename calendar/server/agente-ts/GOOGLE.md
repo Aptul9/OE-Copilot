@@ -34,6 +34,8 @@ node scripts/import-google.ts --url http://127.0.0.1:13180 --provider gchat --ac
 
 This TypeScript helper opens its own tab, allows up to five minutes for sign-in, captures only Google cookies, closes its tab/session and removes the temporary cookie file. The selected profile and extension must already be available. No headless/cloud browser or package is installed. `--file FILE` also accepts a raw `user_agent`/`cookies` JSON export for Chat.
 
+When the account is not the first one signed in to the profile, add `--authuser N` with its index (`chat.google.com/u/N/`). The import sends `authuser` with the session; the Rust agent keeps it in `google-web.json` and reads that account's Chat from `/u/N` (attachment downloads and uploads still go to the default account). The session is the browser's own, so cookie rotation by the agent can sign the profile out.
+
 ## HTTP contract
 
 Every endpoint requires the agent's `Authorization: Bearer <API_KEY>`. POST bodies are JSON objects, not arrays. Native pagination tokens, MIME payloads and attachment data remain available for clients to interpret. Errors use `{"errore":"..."}` with HTTP `400`, `401`, `403`, `404`, `409`, `429` or `502`. A network timeout after a write can have an unknown outcome; never blindly replay it.

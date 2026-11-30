@@ -15,7 +15,7 @@ function runPlaywriter(args: string[]): string {
   return result.stdout ?? "";
 }
 
-export function captureGoogleSession(browserKey: string, run: (args: string[]) => string = runPlaywriter): unknown {
+export function captureGoogleSession(browserKey: string, run: (args: string[]) => string = runPlaywriter, authuser = 0): unknown {
   if (!/^install:[A-Za-z0-9:._-]{1,150}$/.test(browserKey)) throw new Error("browser must be an installed profile key from Playwriter");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "oe-google-login-"));
   const output = path.join(directory, "session.json");
@@ -28,7 +28,7 @@ export function captureGoogleSession(browserKey: string, run: (args: string[]) =
     fs.writeFileSync(script, `const out = ${JSON.stringify(output)};
 state.page = await context.newPage();
 try {
-  await state.page.goto('https://chat.google.com/', { waitUntil: 'domcontentloaded' });
+  await state.page.goto(${JSON.stringify(authuser ? `https://chat.google.com/u/${authuser}/` : "https://chat.google.com/")}, { waitUntil: 'domcontentloaded' });
   await state.page.waitForURL(u => u.hostname === 'chat.google.com', { timeout: 300000 });
   console.log(await snapshot({ page: state.page, search: /Google Account:/ }));
   console.log(await getLatestLogs({ page: state.page, sinceLastCall: true }));
@@ -60,13 +60,14 @@ export function readGoogleInput(file: string, encryptedGweb = false): unknown {
   finally { raw.fill(0); }
 }
 
-export async function importGoogle(options: { url: string; key: string; provider: "gmail" | "gchat"; account: string; data: unknown; fetchFn?: typeof fetch }): Promise<{ account: string; provider: string }> {
+export async function importGoogle(options: { url: string; key: string; provider: "gmail" | "gchat"; account: string; data: unknown; authuser?: number; fetchFn?: typeof fetch }): Promise<{ account: string; provider: string }> {
   const base = new URL(options.url);
   if (base.protocol !== "https:" && !(base.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(base.hostname)) || base.username || base.password || base.search || base.hash || base.pathname !== "/") throw new Error("agent URL must be HTTPS or loopback HTTP origin");
   if (!options.key) throw new Error("API_KEY or --key-file required");
   if (!["gmail", "gchat"].includes(options.provider)) throw new Error("provider must be gmail or gchat");
   if (!/^[^\s@]+@[^\s@]+$/.test(options.account)) throw new Error("exact account email required");
-  const body = { provider: options.provider, account: options.account, ...(options.provider === "gmail" ? { credentials: options.data } : { sessione: options.data }) };
+  if (options.authuser !== undefined && (options.provider !== "gchat" || !Number.isInteger(options.authuser) || options.authuser < 0 || options.authuser > 9)) throw new Error("authuser is a gchat index from 0 to 9");
+  const body = { provider: options.provider, account: options.account, ...(options.provider === "gmail" ? { credentials: options.data } : { sessione: options.data }), ...(options.authuser ? { authuser: options.authuser } : {}) };
   let response: Response;
   try { response = await (options.fetchFn ?? fetch)(new URL("/api/auth/completa", base).href, { method: "POST", headers: { Authorization: `Bearer ${options.key}`, "Content-Type": "application/json" }, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(90_000) }); }
   catch { throw new Error("Google import transport failed"); }
@@ -77,14 +78,16 @@ export async function importGoogle(options: { url: string; key: string; provider
 }
 
 async function main(): Promise<void> {
-  const { values } = parseArgs({ options: { url: { type: "string" }, provider: { type: "string" }, account: { type: "string" }, file: { type: "string" }, browser: { type: "string" }, "gweb-session": { type: "boolean" }, "key-file": { type: "string" } } });
-  if (!values.url || !values.account || !["gmail", "gchat"].includes(values.provider ?? "")) throw new Error("usage: node scripts/import-google.ts --url ORIGIN --provider gmail|gchat --account EMAIL --file FILE [--gweb-session] [--key-file FILE]");
+  const { values } = parseArgs({ options: { url: { type: "string" }, provider: { type: "string" }, account: { type: "string" }, file: { type: "string" }, browser: { type: "string" }, "gweb-session": { type: "boolean" }, "key-file": { type: "string" }, authuser: { type: "string" } } });
+  if (!values.url || !values.account || !["gmail", "gchat"].includes(values.provider ?? "")) throw new Error("usage: node scripts/import-google.ts --url ORIGIN --provider gmail|gchat --account EMAIL --file FILE [--gweb-session] [--key-file FILE] [--authuser N]");
+  const authuser = values.authuser === undefined ? undefined : /^\d$/.test(values.authuser) ? Number(values.authuser) : NaN;
+  if (authuser !== undefined && (Number.isNaN(authuser) || values.provider !== "gchat")) throw new Error("--authuser is a gchat index from 0 to 9");
   const file = values.file ?? (values["gweb-session"] && process.env.APPDATA ? path.join(process.env.APPDATA, "gweb", "session.bin") : "");
   if (values.browser && (values.file || values["gweb-session"] || values.provider !== "gchat")) throw new Error("--browser is for gchat, without --file or --gweb-session");
   if (!file && !values.browser) throw new Error("--file required (use - for stdin), or --browser PROFILE for Chat capture");
-  const data = values.browser ? captureGoogleSession(values.browser) : readGoogleInput(file, values["gweb-session"]);
+  const data = values.browser ? captureGoogleSession(values.browser, undefined, authuser) : readGoogleInput(file, values["gweb-session"]);
   const key = values["key-file"] ? fs.readFileSync(values["key-file"], "utf8").trim() : process.env.API_KEY ?? "";
-  process.stdout.write(JSON.stringify(await importGoogle({ url: values.url, provider: values.provider as "gmail" | "gchat", account: values.account, data, key })) + "\n");
+  process.stdout.write(JSON.stringify(await importGoogle({ url: values.url, provider: values.provider as "gmail" | "gchat", account: values.account, data, key, authuser })) + "\n");
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch(error => { process.stderr.write((error instanceof Error ? error.message : "Google import failed") + "\n"); process.exitCode = 1; });

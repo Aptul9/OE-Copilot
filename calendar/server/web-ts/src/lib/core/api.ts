@@ -500,6 +500,29 @@ export const apiTs = {
     }
   },
 
+  /** Le caselle Google dell'agente (Gmail e Chat) con i loro nuovi accessi chiesti, e i nomi e i loghi del calendario. */
+  async get_google_accounts() {
+    try {
+      const r = await chiedi("/api/communication/google/accounts");
+      return {
+        ok: true,
+        labels: etichetteAccount(indirizziElenco(r)),
+        accounts: Array.isArray(r.accounts) ? r.accounts : [],
+        renewals: Array.isArray(r.renewals) ? r.renewals : [],
+      };
+    } catch (e) {
+      return { ok: false, accounts: [], renewals: [], error: messaggio(e) };
+    }
+  },
+  /** Chiede un nuovo accesso per una casella Google: lo fa il programma sull'host, la pagina ne segue le fasi da get_google_accounts. */
+  async renew_google(account: unknown, provider: unknown) {
+    try {
+      if (typeof account !== "string" || !["gmail", "gchat"].includes(String(provider))) throw new ErroreValore("Invalid account");
+      const r = await invia("/api/communication/google/renew", { account, provider });
+      return r.ok ? { ok: true, renewal: r.renewal ?? null } : { ok: false, error: String(r.errore || "Sign-in could not start") };
+    } catch (e) { return { ok: false, error: messaggio(e) }; }
+  },
+
   /**
    * Attiva o cambia l'account condiviso di una casella Microsoft con le capacità scelte (mail, calendar, chat), o lo spegne con null.
    * Tenant e object id li legge l'agente dal token della casella: la pagina manda solo indirizzo e capacità.

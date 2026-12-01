@@ -190,6 +190,11 @@ export type StatoTeams = { slot: number; state: string; detail: string; calls?: 
 export type SoloTeams = StatoTeams & { email: string };
 /** Una casella Microsoft nell'elenco unico degli account: capacità, accesso, account Teams. */
 export type AccountCondiviso = { account: string; shared: Condivisione; status: "ok" | "errore"; message: string; teams: StatoTeams | null };
+/** Una casella Google dell'agente: Gmail (accesso OAuth) o Chat (sessione web), ciascuna con il suo stato. */
+export type ServizioGoogle = "gmail" | "gchat";
+export type AccountGoogle = { account: string; provider: ServizioGoogle; status: "ok" | "errore"; message: string; self_id?: string };
+/** Un nuovo accesso chiesto dalla pagina: lo fa il programma sull'host, che scrive qui a che punto è. */
+export type RinnovoGoogle = { id: string; account: string; provider: ServizioGoogle; phase: "queued" | "running" | "done" | "failed"; message: string; created: number; updated: number };
 
 /** I metodi dell'API che il gateway serve (apiTs in lib/core/api.ts): argomenti e risposta. */
 export type Metodi = {
@@ -250,6 +255,8 @@ export type Metodi = {
   ];
   controlla_accesso_casella: [[string], Esito & { stato?: "in_attesa" | "completato"; account?: string; provider?: string }];
   completa_accesso_casella: [[Record<string, unknown>], Esito & { account?: string; provider?: string }];
+  get_google_accounts: [[], Esito & { labels?: import("@/shared/accounts/model").AccountLabels; accounts: AccountGoogle[]; renewals: RinnovoGoogle[] }];
+  renew_google: [[string, ServizioGoogle], Esito & { renewal?: RinnovoGoogle }];
 };
 
 export type NomeMetodo = keyof Metodi;

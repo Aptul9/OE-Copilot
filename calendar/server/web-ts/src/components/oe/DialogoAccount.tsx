@@ -47,6 +47,7 @@ import type { Calendario, CasellaAccesso, TemaConfig, VoceLogo } from "@/lib/oe/
 import { cn } from "@/lib/utils";
 
 import { MicrosoftAccounts } from "./MicrosoftAccounts";
+import { GoogleAccounts } from "./GoogleAccounts";
 import { AvatarLogo, CerchioLogo } from "./ControlloLogo";
 import { ImpostazioniCondivisione } from "./ImpostazioniCondivisione";
 import { ImpostazioniPromemoria } from "./ImpostazioniPromemoria";
@@ -265,7 +266,13 @@ export function DialogoAccount({ modo, aperto, onChiudi, accesso2fa = "off" }: P
         }}
       />
     );
-  else if (attiva === "microsoft") pannello = <MicrosoftAccounts key={guidedAccount} initialAccount={guidedAccount} onAdd={() => scegli("aggiungi")} />;
+  else if (attiva === "microsoft")
+    pannello = (
+      <div className="flex flex-col gap-4">
+        <MicrosoftAccounts key={guidedAccount} initialAccount={guidedAccount} onAdd={() => scegli("aggiungi")} />
+        <GoogleAccounts />
+      </div>
+    );
   else if (attiva === "gruppi") pannello = <PannelloGruppi />;
   else if (attiva === "eliminati") pannello = <PannelloEliminati />;
   else if (attiva === "aspetto") pannello = <PannelloAspetto />;
@@ -294,7 +301,7 @@ export function DialogoAccount({ modo, aperto, onChiudi, accesso2fa = "off" }: P
           <div role="tablist" aria-label="Sezioni dell'account" className="flex gap-1 border-b bg-muted/40 px-3 py-2">
             {(
               [
-                ["microsoft", "Microsoft accounts", UsersIcon],
+                ["microsoft", "Accounts", UsersIcon],
                 ["calendari", "Calendars", CalendarDaysIcon],
               ] as const
             ).map(([vista, testo, Icona]) => {

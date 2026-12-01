@@ -64,6 +64,8 @@ const METODI: &[&str] = &[
     "inizia_accesso_microsoft",
     "controlla_accesso_casella",
     "completa_accesso_casella",
+    "get_google_accounts",
+    "renew_google",
 ];
 
 /// I metodi che il gateway serve da sé.
@@ -393,6 +395,8 @@ async fn esegui(metodo: &str, args: Vec<Json>) -> Esito<Json> {
         "inizia_accesso_microsoft" => Ok(inizia_accesso(a(0), a(1), a(2)).await.unwrap_or_else(|e| rifiuto("inizia_accesso_microsoft", &e))),
         "controlla_accesso_casella" => Ok(controlla_accesso(a(0)).await.unwrap_or_else(|e| rifiuto("controlla_accesso_casella", &e))),
         "completa_accesso_casella" => Ok(completa_accesso(a(0)).await.unwrap_or_else(|e| rifiuto("completa_accesso_casella", &e))),
+        "get_google_accounts" => Ok(get_google_accounts().await.unwrap_or_else(|e| ogg! { "ok": false, "accounts": Json::Arr(vec![]), "renewals": Json::Arr(vec![]), "error": e.messaggio() })),
+        "renew_google" => Ok(renew_google(a(0), a(1)).await.unwrap_or_else(|e| no(e.messaggio()))),
         _ => Err(Errore::tipo(format!("apiTs[metodo] is not a function: {metodo}"))),
     }
 }
@@ -694,6 +698,27 @@ async fn get_condivisione_microsoft() -> Esito<Json> {
         "signins": lista_o_vuota(r.get("signins")),
         "teamsAt": match r.get("teamsAt") { Some(Json::Num(n)) => *n, _ => 0.0 },
     })
+}
+
+/// Le caselle Google dell'agente (Gmail e Chat) con i loro nuovi accessi chiesti, e i nomi e i loghi del calendario.
+async fn get_google_accounts() -> Esito<Json> {
+    let r = chiedi("/api/communication/google/accounts", &[]).await?;
+    let etichette = etichette_account(&indirizzi_elenco(&r));
+    Ok(ogg! {
+        "ok": true,
+        "labels": etichette.json(),
+        "accounts": lista_o_vuota(r.get("accounts")),
+        "renewals": lista_o_vuota(r.get("renewals")),
+    })
+}
+
+/// Chiede un nuovo accesso per una casella Google: lo fa il programma sull'host, la pagina ne segue le fasi da get_google_accounts.
+async fn renew_google(account: Option<&Json>, provider: Option<&Json>) -> Esito<Json> {
+    if !matches!(account, Some(Json::Str(_))) || !matches!(provider.and_then(Json::as_str), Some("gmail" | "gchat")) {
+        return Err(Errore::valore("Invalid account"));
+    }
+    let r = invia("/api/communication/google/renew", &corpo(&[("account", account), ("provider", provider)])).await?;
+    Ok(if py_bool(r.get("ok")) { ogg! { "ok": true, "renewal": r.get("renewal").cloned().unwrap_or(Json::Null) } } else { no(testo_o(r.get("errore"), "Sign-in could not start")) })
 }
 
 /// `x.trim().toLowerCase()` di un campo che deve essere un testo, o il TypeError di JavaScript.

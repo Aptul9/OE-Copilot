@@ -716,7 +716,7 @@ impl Agente {
         if !self.autorizzato(r)? && !self.autorizzato_teams(r, "POST", &percorso, &query)? {
             return self.invia(r, 401, &ogg! { "errore": "non autorizzato" }, false);
         }
-        const NOTI: [&str; 13] = [
+        const NOTI: [&str; 15] = [
             "/api/ics",
             "/api/auth/inizio",
             "/api/auth/completa",
@@ -730,6 +730,8 @@ impl Agente {
             "/api/communication/gmail/write",
             "/api/communication/gchat/read",
             "/api/communication/gchat/write",
+            "/api/communication/google/renew",
+            "/api/communication/google/renewal",
         ];
         if !NOTI.contains(&percorso.as_str()) {
             return self.invia(r, 404, &ogg! { "errore": "sconosciuto" }, false);
@@ -745,6 +747,9 @@ impl Agente {
         let Some(corpo) = r.leggi_corpo().await else { return Ok(http::Esito::Chiudi) };
         if percorso.starts_with("/api/communication/gmail/") || percorso.starts_with("/api/communication/gchat/") {
             return self.google_request(r, &percorso, &corpo).await;
+        }
+        if percorso.starts_with("/api/communication/google/") {
+            return self.google_renewal(r, &percorso, &corpo);
         }
         if ["/api/auth/inizio", "/api/auth/completa", "/api/auth/rimuovi"].contains(&percorso.as_str()) {
             let Ok(dati) = leggi_json(&corpo) else { return self.invia(r, 400, &ogg! { "errore": "invalid JSON" }, false) };
@@ -1270,6 +1275,22 @@ impl Agente {
         }
     }
 
+    /// POST /api/communication/google/renew (la pagina degli account chiede un nuovo accesso) e /renewal (il programma sull'host che
+    /// lo fa dice a che punto è). Un rifiuto è un 200 con ok false, che il gateway mostra com'è.
+    fn google_renewal(&self, r: &Richiesta<'_>, percorso: &str, corpo: &[u8]) -> Uscita {
+        let esito = (|| {
+            let g = self.google()?;
+            let dati = leggi_json(corpo).map_err(|_| ErroreGoogle::http("invalid JSON", 400))?;
+            let Json::Obj(input) = &dati else { return Err(ErroreGoogle::http("JSON object required", 400)) };
+            if percorso == "/api/communication/google/renew" { g.renew(input) } else { g.renewal_progress(input) }
+        })();
+        match esito {
+            Ok(v) => self.invia(r, 200, &ogg! { "ok": true, "renewal": v }, false),
+            Err(ErroreGoogle::Http { messaggio, .. } | ErroreGoogle::Sessione(messaggio)) => self.invia(r, 200, &ogg! { "ok": false, "errore": messaggio }, false),
+            Err(e) => self.google_failure(r, e),
+        }
+    }
+
     /// /api/auth/inizio, /completa e /rimuovi con provider gmail, gchat o google-web: Gmail ha il suo PKCE e l'importazione delle
     /// credenziali, Chat solo l'importazione di una sessione del PC.
     async fn google_auth(&self, r: &Richiesta<'_>, percorso: &str, dati: &Mappa) -> Uscita {
@@ -1324,11 +1345,11 @@ impl Agente {
                 self.invia(r, 200, &ogg! { "accounts": caselle }, false)
             }
             "/api/communication/google/accounts" => {
-                let accounts = match &self.o.google {
-                    Some(g) => g.accounts().map_err(|e| Errore::Altro(e.to_string()))?,
-                    None => Vec::new(),
+                let (accounts, renewals) = match &self.o.google {
+                    Some(g) => (g.accounts().map_err(|e| Errore::Altro(e.to_string()))?, g.renewals().map_err(|e| Errore::Altro(e.to_string()))?),
+                    None => (Vec::new(), Vec::new()),
                 };
-                self.invia(r, 200, &ogg! { "accounts": accounts }, false)
+                self.invia(r, 200, &ogg! { "accounts": accounts, "renewals": renewals }, false)
             }
             "/api/auth/shared" => {
                 let rapporto = self.rapporto_teams.borrow().clone();

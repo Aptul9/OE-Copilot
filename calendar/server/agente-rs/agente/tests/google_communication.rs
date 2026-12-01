@@ -179,6 +179,39 @@ async fn un_accesso_chat_rifiutato_si_segna_senza_cancellare_la_sessione() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn un_nuovo_accesso_chiesto_si_mette_in_coda_avanza_e_scade() {
+    let dir = cartella("oe-google-renew");
+    let ora = Rc::new(std::cell::Cell::new(1_000_000i64));
+    let o = ora.clone();
+    let finto: Rc<dyn Trasporto> = TrasportoFinto::con_funzione(|_| panic!("no Google call"));
+    let service = GoogleCommunication::nuovo(&dir, finto, Some(Rc::new(move || o.get())));
+    let chiedi = |t: &str| service.renew(j(t).as_obj().unwrap());
+    let avanza = |t: &str| service.renewal_progress(j(t).as_obj().unwrap());
+    for sbagliato in [r#"{"provider":"outlook","account":"me@example.com"}"#, r#"{"provider":"gchat","account":"not-an-address"}"#] {
+        assert_eq!(chiedi(sbagliato).unwrap_err().status(), 400, "{sbagliato}");
+    }
+    let primo = chiedi(r#"{"provider":"gchat","account":"Me@Example.com"}"#).unwrap();
+    assert_eq!((primo["phase"].clone(), primo["account"].clone(), primo["created"].clone()), (Json::from("queued"), Json::from("me@example.com"), Json::from(1000)));
+    let id = primo["id"].as_str().unwrap().to_string();
+    assert_eq!(chiedi(r#"{"provider":"gchat","account":"me@example.com"}"#).unwrap()["id"], Json::from(id.as_str()));
+    assert_ne!(chiedi(r#"{"provider":"gmail","account":"me@example.com"}"#).unwrap()["id"], Json::from(id.as_str()));
+    assert_eq!(avanza(r#"{"id":"x","phase":"running"}"#).unwrap_err().status(), 404);
+    assert_eq!(avanza(&format!(r#"{{"id":"{id}","phase":"queued"}}"#)).unwrap_err().status(), 400);
+    let attesa = avanza(&format!(r#"{{"id":"{id}","phase":"running","message":"waiting for Yes on the phone"}}"#)).unwrap();
+    assert_eq!((attesa["phase"].clone(), attesa["message"].clone()), (Json::from("running"), Json::from("waiting for Yes on the phone")));
+    assert_eq!(avanza(&format!(r#"{{"id":"{id}","phase":"done","message":"ok"}}"#)).unwrap()["phase"], Json::from("done"));
+    assert_eq!(avanza(&format!(r#"{{"id":"{id}","phase":"failed"}}"#)).unwrap_err().status(), 409);
+    let nuovo = chiedi(r#"{"provider":"gchat","account":"me@example.com"}"#).unwrap();
+    assert_ne!(nuovo["id"], Json::from(id.as_str()));
+    ora.set(1_000_000 + 301_000);
+    let elenco = service.renewals().unwrap();
+    assert_eq!(elenco.len(), 2, "one per account and service");
+    let scaduto = elenco.iter().find(|r| r["id"] == nuovo["id"]).unwrap();
+    assert_eq!((scaduto["phase"].clone(), scaduto["message"].clone()), (Json::from("failed"), Json::from("Sign-in timed out")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn la_seconda_casella_del_browser_si_legge_da_u_1_anche_dopo_il_riavvio() {
     let dir = cartella("oe-google-authuser");

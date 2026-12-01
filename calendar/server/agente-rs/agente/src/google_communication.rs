@@ -9,7 +9,7 @@ use oe_rete::google_web::{ArchivioGoogleWeb, ErroreGoogle, SessioneCondivisa, Se
 use oe_rete::trasporto::Trasporto;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 const DA_REIMPORTARE: &str = "Google Chat session import required";
@@ -30,7 +30,12 @@ pub struct GoogleCommunication {
     trasporto: Rc<dyn Trasporto>,
     now: Option<Adesso>,
     clients: RefCell<HashMap<String, Rc<GoogleChat>>>,
+    rinnovi: PathBuf,
 }
+
+/// Un nuovo accesso chiesto dalla pagina degli account e non finito in questo tempo si ferma.
+pub const RINNOVO_SCADENZA_S: f64 = 300.0;
+const FASI_APERTE: [&str; 2] = ["queued", "running"];
 
 impl GoogleCommunication {
     pub fn nuovo(cartella: &Path, trasporto: Rc<dyn Trasporto>, now: Option<Adesso>) -> Self {
@@ -40,7 +45,96 @@ impl GoogleCommunication {
             trasporto,
             now,
             clients: RefCell::default(),
+            rinnovi: cartella.join("google-renewals.json"),
         }
+    }
+
+    fn ora_s(&self) -> f64 {
+        (self.now.as_ref().map_or_else(adesso_vero, |n| n()) as f64 / 1000.0).floor()
+    }
+
+    fn leggi_rinnovi(&self) -> Result<Vec<Mappa>, ErroreGoogle> {
+        if !self.rinnovi.exists() {
+            return Ok(Vec::new());
+        }
+        let testo = oe_rete::file::leggi_utf8(&self.rinnovi).map_err(|e| ErroreGoogle::Altro(e.to_string()))?;
+        Ok(match Json::analizza(&testo) {
+            Ok(Json::Arr(v)) => v.into_iter().filter_map(|j| if let Json::Obj(m) = j { Some(m) } else { None }).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    fn salva_rinnovi(&self, v: &[Mappa]) -> Result<(), ErroreGoogle> {
+        let testo = Json::Arr(v.iter().cloned().map(Json::Obj).collect()).in_js();
+        oe_rete::file::scrivi_atomico(&self.rinnovi, &testo, Some(0o600)).map_err(|e| ErroreGoogle::Altro(e.to_string()))
+    }
+
+    /// Le richieste di nuovo accesso, una per casella e servizio: queued finché il programma sull'host la prende, running con il suo
+    /// messaggio (come "approva sul telefono"), poi done o failed. Una aperta da più di RINNOVO_SCADENZA_S è failed.
+    pub fn renewals(&self) -> Result<Vec<Json>, ErroreGoogle> {
+        let ora = self.ora_s();
+        Ok(self
+            .leggi_rinnovi()?
+            .into_iter()
+            .map(|mut j| {
+                let fase = j.get("phase").and_then(Json::as_str).unwrap_or_default();
+                let creato = j.get("created").and_then(Json::as_f64).unwrap_or(0.0);
+                if FASI_APERTE.contains(&fase) && ora - creato > RINNOVO_SCADENZA_S {
+                    j.insert("phase", "failed");
+                    j.insert("message", "Sign-in timed out");
+                    j.insert("updated", creato + RINNOVO_SCADENZA_S);
+                }
+                Json::Obj(j)
+            })
+            .collect())
+    }
+
+    /// Chiede un nuovo accesso per una casella: una richiesta ancora aperta per la stessa casella e lo stesso servizio torna com'è.
+    pub fn renew(&self, input: &Mappa) -> Result<Json, ErroreGoogle> {
+        let provider = match input.get("provider").and_then(Json::as_str) {
+            Some(p @ ("gmail" | "gchat")) => p,
+            _ => return Err(errore("provider must be gmail or gchat", 400)),
+        };
+        let account = email(input.get("account"))?;
+        let stessa = |j: &Json| j.get("provider").and_then(Json::as_str) == Some(provider) && j.get("account").and_then(Json::as_str) == Some(account.as_str());
+        let tutte = self.renewals()?;
+        if let Some(aperta) = tutte.iter().find(|j| stessa(j) && FASI_APERTE.contains(&j.get("phase").and_then(Json::as_str).unwrap_or_default())) {
+            return Ok(aperta.clone());
+        }
+        let ora = self.ora_s();
+        let mut job = Mappa::new();
+        job.insert("id", oe_rete::signin::uuid());
+        job.insert("provider", provider);
+        job.insert("account", account.as_str());
+        job.insert("phase", "queued");
+        job.insert("message", "");
+        job.insert("created", ora);
+        job.insert("updated", ora);
+        let mut altre: Vec<Mappa> = tutte.into_iter().filter(|j| !stessa(j)).filter_map(|j| if let Json::Obj(m) = j { Some(m) } else { None }).collect();
+        altre.push(job.clone());
+        self.salva_rinnovi(&altre)?;
+        Ok(Json::Obj(job))
+    }
+
+    /// Il programma sull'host dice a che punto è: running con un messaggio, poi done o failed. Una richiesta già chiusa non cambia più.
+    pub fn renewal_progress(&self, input: &Mappa) -> Result<Json, ErroreGoogle> {
+        let id = input.get("id").and_then(Json::as_str).filter(|s| !s.is_empty()).ok_or_else(|| errore("id required", 400))?;
+        let fase = match input.get("phase").and_then(Json::as_str) {
+            Some(f @ ("running" | "done" | "failed")) => f,
+            _ => return Err(errore("phase must be running, done or failed", 400)),
+        };
+        let messaggio: String = input.get("message").and_then(Json::as_str).unwrap_or_default().chars().take(300).collect();
+        let mut tutte: Vec<Mappa> = self.renewals()?.into_iter().filter_map(|j| if let Json::Obj(m) = j { Some(m) } else { None }).collect();
+        let Some(j) = tutte.iter_mut().find(|j| j.get("id").and_then(Json::as_str) == Some(id)) else { return Err(errore("renewal not found", 404)) };
+        if !FASI_APERTE.contains(&j.get("phase").and_then(Json::as_str).unwrap_or_default()) {
+            return Err(errore("renewal already finished", 409));
+        }
+        j.insert("phase", fase);
+        j.insert("message", messaggio);
+        j.insert("updated", self.ora_s());
+        let fatto = j.clone();
+        self.salva_rinnovi(&tutte)?;
+        Ok(Json::Obj(fatto))
     }
 
     pub fn accounts(&self) -> Result<Vec<Json>, ErroreGoogle> {

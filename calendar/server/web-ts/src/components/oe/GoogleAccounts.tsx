@@ -15,6 +15,18 @@ const APERTO = new Set(["queued", "running"]);
 // a finished sign-in stays on the row this long, so its outcome is seen
 const RESTA_S = 120;
 
+// Google's number matching: the phone offers a few numbers, the right one is on the sign-in page, which the server reports
+function Telefono({ messaggio }: { messaggio: string }) {
+  const numero = /then (\d{1,3})\b/.exec(messaggio)?.[1];
+  return numero ? (
+    <span>
+      On your phone tap Yes, then <span className="rounded bg-primary px-1.5 py-0.5 text-sm font-bold text-primary-foreground">{numero}</span>
+    </span>
+  ) : (
+    <span>Approve the sign-in on your phone</span>
+  );
+}
+
 function Avanzamento({ r }: { r: RinnovoGoogle }) {
   const telefono = /phone/i.test(r.message);
   if (r.phase === "failed")
@@ -38,7 +50,7 @@ function Avanzamento({ r }: { r: RinnovoGoogle }) {
       ) : (
         <LoaderCircleIcon aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
       )}
-      {telefono ? "Approve the sign-in on your phone" : r.phase === "queued" ? "Waiting for the server to start the sign-in..." : r.message || "Signing in..."}
+      {telefono ? <Telefono messaggio={r.message} /> : r.phase === "queued" ? "Waiting for the server to start the sign-in..." : r.message || "Signing in..."}
     </p>
   );
 }

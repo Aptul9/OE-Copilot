@@ -3,7 +3,7 @@
 //! changes mode.
 
 use super::api::{CsaChat, Person, PersonPresence};
-use super::chatsvc::parse_teams_message_html;
+use super::chatsvc::{is_system_message, parse_teams_message_html};
 use super::store::{CHAT_LIMIT, ChatEntry};
 use super::{cut, js_trim, local_zone, parse_date};
 use indexmap::IndexMap;
@@ -152,8 +152,30 @@ fn first_line(content: &str) -> String {
     js_trim(parse_teams_message_html(content, None).text.split('\n').next().unwrap_or("")).to_string()
 }
 
+/// The last message is one Teams posted on its own.
+fn system_last(c: &CsaChat) -> bool {
+    is_system_message(s(c, &["lastMessage", "messageType"]))
+}
+
+/// What the list says for a message Teams posted on its own, in place of its markup.
+fn system_preview(c: &CsaChat) -> &'static str {
+    let content = s(c, &["lastMessage", "content"]);
+    match s(c, &["lastMessage", "messageType"]) {
+        "Event/Call" if content.contains("callEnded") || content.contains("type=\"ended\"") => "Call ended",
+        "Event/Call" => "Call started",
+        "RichText/Media_CallRecording" => "Recording",
+        "RichText/Media_CallTranscript" => "Transcript",
+        "ThreadActivity/AddMember" => "Member added",
+        "ThreadActivity/DeleteMember" => "Member removed",
+        _ => "Chat updated",
+    }
+}
+
 /// The text of the last message as the list previews it: first line, "You: " for your own.
 pub fn preview_of(c: &CsaChat) -> String {
+    if system_last(c) {
+        return system_preview(c).to_string();
+    }
     let text = first_line(s(c, &["lastMessage", "content"]));
     if text.is_empty() {
         return String::new();
@@ -198,6 +220,7 @@ pub fn light_list(chats: &[CsaChat], o: &ListInput) -> (Vec<ChatEntry>, IndexMap
                 av: String::new(),
                 presence: other.map_or("", |m| presence_word(o.presence.get(&m))).to_string(),
                 kind: chat_kind(&c).to_string(),
+                system: system_last(&c),
             },
         ));
     }
@@ -311,6 +334,19 @@ mod tests {
         assert_eq!(rows[3].time, "11/1");
         assert_eq!((ids["New"].as_str(), ids["Me Myself (You)"].as_str()), ("19:new@thread.v2", "48:notes"));
         unsafe { std::env::remove_var("TZ") };
+    }
+
+    #[test]
+    fn a_message_teams_posted_on_its_own() {
+        let last = |t: &str, content: &str| chat(json!({ "lastMessage": { "id": "9", "messageType": t, "content": content } }));
+        let added = last("ThreadActivity/AddMember", "<addmember><eventtime>1796296756989</eventtime><initiator>8:orgid:x</initiator></addmember>");
+        assert_eq!((preview_of(&added), system_last(&added)), ("Member added".to_string(), true));
+        assert_eq!(preview_of(&last("Event/Call", "<partlist type=\"ended\" alt=\"\"></partlist>")), "Call ended");
+        assert_eq!(preview_of(&last("Event/Call", "<partlist type=\"started\" alt=\"\"></partlist>")), "Call started");
+        assert_eq!(preview_of(&last("RichText/Media_CallRecording", "<URIObject>Weekly<a>Play</a></URIObject>")), "Recording");
+        let text = last("RichText/Html", "<p>hi</p>");
+        assert_eq!((preview_of(&text), system_last(&text)), ("hi".to_string(), false));
+        assert!(!system_last(&chat(json!({}))));
     }
 
     #[test]

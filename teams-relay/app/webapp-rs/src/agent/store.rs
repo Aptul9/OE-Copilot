@@ -23,6 +23,8 @@ pub struct ChatEntry {
     pub av: String,
     pub presence: String,
     pub kind: String,
+    /// the last message is one Teams posted on its own (is_system_message): never notified, not saved
+    pub system: bool,
 }
 
 /// A message as the agent saves it; extra: the rich fields with a value.
@@ -137,7 +139,18 @@ impl Store {
         let rows = st.query_map([], |r| {
             let s = |i: usize| r.get::<_, Option<String>>(i).map(Option::unwrap_or_default);
             let b = |i: usize| r.get::<_, Option<i64>>(i).map(|v| v.unwrap_or(0) != 0);
-            Ok(ChatEntry { name: s(0)?, preview: s(1)?, time: s(2)?, unread: b(3)?, mention: b(4)?, muted: b(5)?, av: s(6)?, presence: s(7)?, kind: s(8)? })
+            Ok(ChatEntry {
+                name: s(0)?,
+                preview: s(1)?,
+                time: s(2)?,
+                unread: b(3)?,
+                mention: b(4)?,
+                muted: b(5)?,
+                av: s(6)?,
+                presence: s(7)?,
+                kind: s(8)?,
+                system: false,
+            })
         });
         rows.map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
     }

@@ -380,6 +380,7 @@ pub async fn read_list(a: &Agent) -> R<Vec<ListRow>> {
                     av: String::new(),
                     presence: presence_of(&s("presence")).into(),
                     kind: s("kind"),
+                    system: false,
                 },
                 avsrc: s("avsrc"),
             }

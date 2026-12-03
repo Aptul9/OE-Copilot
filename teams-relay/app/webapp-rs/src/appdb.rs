@@ -67,9 +67,10 @@ pub struct Slot {
     pub notify_desktop: i64,
     pub shared_account: String,
     pub shared_region: String,
+    pub refresh_failures: i64,
 }
 
-const SLOT_COLUMNS: &str = "slot, owner_id, added, stopped, started, check_every, check_due, checked, check_result, checking, (relay_token <> '') AS relay, browser_off, light, refreshing, refreshed, refresh_result, calls, notify_mobile, notify_desktop, shared_account, shared_region";
+const SLOT_COLUMNS: &str = "slot, owner_id, added, stopped, started, check_every, check_due, checked, check_result, checking, (relay_token <> '') AS relay, browser_off, light, refreshing, refreshed, refresh_result, calls, notify_mobile, notify_desktop, shared_account, shared_region, refresh_failures";
 
 impl Slot {
     fn from(r: &Row) -> rusqlite::Result<Self> {
@@ -95,6 +96,7 @@ impl Slot {
             notify_desktop: r.get(18)?,
             shared_account: r.get(19)?,
             shared_region: r.get(20)?,
+            refresh_failures: r.get(21)?,
         })
     }
 
@@ -106,7 +108,7 @@ impl Slot {
             "checking": self.checking, "relay": self.relay, "browser_off": self.browser_off, "light": self.light,
             "refreshing": self.refreshing, "refreshed": self.refreshed, "refresh_result": self.refresh_result, "calls": self.calls,
             "notify_mobile": self.notify_mobile, "notify_desktop": self.notify_desktop, "shared_account": self.shared_account,
-            "shared_region": self.shared_region,
+            "shared_region": self.shared_region, "refresh_failures": self.refresh_failures,
         })
     }
 }
@@ -138,6 +140,7 @@ pub fn migrate(c: &Connection) -> rusqlite::Result<()> {
         ("notify_desktop", "INTEGER NOT NULL DEFAULT 1"),
         ("shared_account", "TEXT NOT NULL DEFAULT ''"),
         ("shared_region", "TEXT NOT NULL DEFAULT ''"),
+        ("refresh_failures", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !columns.iter().any(|x| x == column) {
             c.execute_batch(&format!("ALTER TABLE teams_accounts ADD COLUMN {column} {decl}"))?;
@@ -260,9 +263,15 @@ pub fn begin_refresh(slot: i64, now: i64) -> Res<()> {
 }
 
 pub const REFRESH_ASKED: &str = "asked";
+/// No automatic sign-in run until the owner asks for one
+pub const REFRESH_HALTED: &str = "halted";
 
 pub fn ask_refresh(slot: i64) -> Res<()> {
-    run("UPDATE teams_accounts SET refresh_result=? WHERE slot=?", params![REFRESH_ASKED, slot]).map(drop)
+    run("UPDATE teams_accounts SET refresh_result=?, refresh_failures=0 WHERE slot=?", params![REFRESH_ASKED, slot]).map(drop)
+}
+
+pub fn halt_refresh(slot: i64, now: i64) -> Res<()> {
+    run("UPDATE teams_accounts SET refreshed=?, refresh_result=? WHERE slot=?", params![now, REFRESH_HALTED, slot]).map(drop)
 }
 
 pub fn end_refresh(slot: i64, now: i64, result: Option<&str>) -> Res<()> {
@@ -271,7 +280,10 @@ pub fn end_refresh(slot: i64, now: i64, result: Option<&str>) -> Res<()> {
             "UPDATE teams_accounts SET refreshing=0, refresh_result=CASE WHEN refresh_result=? THEN '' ELSE refresh_result END WHERE slot=?",
             params![REFRESH_ASKED, slot],
         ),
-        Some(r) => run("UPDATE teams_accounts SET refreshing=0, refreshed=?, refresh_result=? WHERE slot=?", params![now, r, slot]),
+        Some(r) => run(
+            "UPDATE teams_accounts SET refreshing=0, refreshed=?1, refresh_result=?2, refresh_failures=CASE WHEN ?2='ok' THEN 0 ELSE refresh_failures + 1 END WHERE slot=?3",
+            params![now, r, slot],
+        ),
     }
     .map(drop)
 }

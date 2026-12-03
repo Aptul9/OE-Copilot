@@ -1,7 +1,7 @@
 //! Light accounts (src/lib/light.ts): direct Microsoft sessions renew over HTTP in the light agent; refused sessions,
 //! MCAS, and sign-ins asked by the owner get a bounded browser run with the existing profile, one account at a time.
 
-use crate::appdb::{self, REFRESH_ASKED, Slot};
+use crate::appdb::{self, REFRESH_ASKED, REFRESH_HALTED, Slot};
 use crate::checks::{SIGN_IN_WAIT, SIGNED_OUT, busy, health, light_sign_in};
 use crate::control;
 use crate::slots::{exclusive, slot_up};
@@ -14,6 +14,10 @@ pub const MIN_LIFE: f64 = 600.0;
 const AFTER_OK: i64 = 600;
 const AFTER_FAILED: i64 = 1800;
 pub const BROWSER_WAIT: i64 = 90;
+/// Automatic runs in a row without a sign-in, after which the slot waits for its owner
+pub const MAX_FAILED_RUNS: i64 = 3;
+/// A sign-in lost this soon after it was captured: the next ones would go the same way
+pub const SHORT_SIGN_IN: f64 = 1200.0;
 
 fn now() -> i64 {
     now_ms().div_euclid(1000)
@@ -30,6 +34,9 @@ pub fn refresh_due(s: &Slot, sign: Option<&LightSignIn>, now: i64) -> bool {
     if s.refresh_result == REFRESH_ASKED {
         return true;
     }
+    if s.refresh_result == REFRESH_HALTED && sign.map_or(0.0, |x| x.at) <= s.refreshed as f64 {
+        return false;
+    }
     if !s.shared_account.is_empty() || sign.is_some_and(|x| x.broker == Some(true)) {
         return false;
     }
@@ -44,6 +51,22 @@ pub fn refresh_due(s: &Slot, sign: Option<&LightSignIn>, now: i64) -> bool {
     }
     let Some(sign) = sign.filter(|x| x.at != 0.0 && !x.refused) else { return true };
     sign.expires_on - (now as f64) < 60.0
+}
+
+/// Why a due automatic run must not start: the last ones found no sign-in, or the last sign-in ended within
+/// SHORT_SIGN_IN of its capture. A sign-in the owner asks for always runs.
+pub fn halt_reason(s: &Slot, sign: Option<&LightSignIn>, now: i64) -> Option<String> {
+    if s.refresh_result == REFRESH_ASKED {
+        return None;
+    }
+    let at = sign.map_or(0.0, |x| x.at);
+    if s.refresh_failures >= MAX_FAILED_RUNS && at <= s.refreshed as f64 {
+        return Some(format!("{} sign-in runs in a row ended without a sign-in", s.refresh_failures));
+    }
+    if at != 0.0 && (now as f64) - at < SHORT_SIGN_IN {
+        return Some(format!("signed out within {} min of the last sign-in", (SHORT_SIGN_IN / 60.0) as i64));
+    }
+    None
 }
 
 fn usable(sign: Option<&LightSignIn>, now: i64) -> bool {
@@ -175,8 +198,71 @@ pub async fn run_due_refreshes() {
     let now = now();
     let Ok(slots) = appdb::list_slots() else { return };
     for s in slots {
-        if refresh_due(&s, light_sign_in(s.slot).as_ref(), now) {
-            run_refresh(s.slot).await;
+        let sign = light_sign_in(s.slot);
+        if !refresh_due(&s, sign.as_ref(), now) {
+            continue;
         }
+        if let Some(why) = halt_reason(&s, sign.as_ref(), now) {
+            eprintln!("sign-in runs of account {} stopped: {why}; the next one waits for its owner", s.slot);
+            if let Err(e) = appdb::halt_refresh(s.slot, now) {
+                report(s.slot, &e);
+            }
+            continue;
+        }
+        run_refresh(s.slot).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(result: &str, failures: i64) -> Slot {
+        Slot {
+            slot: 11,
+            owner_id: "u".into(),
+            added: 0,
+            stopped: 0,
+            started: 0,
+            check_every: 0,
+            check_due: 0,
+            checked: 0,
+            check_result: String::new(),
+            checking: 0,
+            relay: 0,
+            browser_off: 0,
+            light: 1,
+            refreshing: 0,
+            refreshed: 0,
+            refresh_result: result.into(),
+            calls: 1,
+            notify_mobile: 1,
+            notify_desktop: 1,
+            shared_account: String::new(),
+            shared_region: String::new(),
+            refresh_failures: failures,
+        }
+    }
+
+    fn signed(at: f64) -> LightSignIn {
+        LightSignIn { at, refused: true, ..LightSignIn::default() }
+    }
+
+    #[test]
+    fn runs_stop_after_a_short_sign_in_or_too_many_failures_until_the_owner_asks() {
+        let now = 1_000_000;
+        assert_eq!(halt_reason(&slot("ok", 0), Some(&signed((now - 1199) as f64)), now).as_deref(), Some("signed out within 20 min of the last sign-in"));
+        assert_eq!(halt_reason(&slot("ok", 0), Some(&signed((now - 1200) as f64)), now), None);
+        assert_eq!(halt_reason(&slot("failed", 2), None, now), None);
+        assert_eq!(halt_reason(&slot("failed", 3), None, now).as_deref(), Some("3 sign-in runs in a row ended without a sign-in"));
+        assert_eq!(halt_reason(&slot(REFRESH_ASKED, 3), Some(&signed((now - 60) as f64)), now), None);
+        assert!(!refresh_due(&slot(REFRESH_HALTED, 3), None, now));
+        assert!(refresh_due(&slot(REFRESH_ASKED, 3), None, now));
+        // the owner signed in by hand after the halt: renewals of that sign-in go on
+        let mut halted = slot(REFRESH_HALTED, 3);
+        halted.refreshed = now - 90_000;
+        let later = signed((now - 86_400) as f64);
+        assert!(refresh_due(&halted, Some(&later), now));
+        assert_eq!(halt_reason(&halted, Some(&later), now), None);
     }
 }

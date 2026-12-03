@@ -1,6 +1,6 @@
 import { daIstante, istante, isoSecondi, leggiIso } from "../core/fuso";
 import { comeLoLegge, portaFuori } from "../valore-logo";
-import type { Calendario, Config, Evento, EventoEliminato, FonteStato, GruppiCalendari, SchedaTimesheet } from "./types";
+import type { Calendario, ChiamataPreparata, Config, Evento, EventoEliminato, FonteStato, GruppiCalendari, SchedaTimesheet } from "./types";
 
 // Funzioni pure della pagina, portate dalla vecchia pagina (app.js, nella storia di git fino a 2d57a83^): niente DOM, niente rete, provabili da sole.
 
@@ -333,8 +333,35 @@ export function gruppiAttivi(gruppi: GruppiCalendari, aziende: GruppoAzienda[]):
 }
 
 // ---- Eventi per la griglia ---------------------------------------------------
-// preparate: gli id delle riunioni segnate con "Prepara call" (config chiamate_preparate)
-export type OpzioniEventi = { secondari: Set<string>; ricerca: string; senzaTuttoIlGiorno?: boolean; preparate?: ReadonlySet<string> };
+// preparate: id evento -> chiave della voce, per le riunioni segnate con "Prepara call" (chiamateSegnate)
+export type OpzioniEventi = { secondari: Set<string>; ricerca: string; senzaTuttoIlGiorno?: boolean; preparate?: ReadonlyMap<string, string> };
+
+// come PREFISSO_RE in lib/core/caselle.ts, che qui non si importa (legge il disco)
+const PREFISSO_COPIA = /^\s*(?:(?:fwd?|i|wg|tr|rv|re|r|aw)\s*:\s*)+/i;
+const titoloCopia = (t: string | undefined) => {
+  const s = String(t || "").trim();
+  return (s.replace(PREFISSO_COPIA, "") || s).toLowerCase();
+};
+
+/** Le riunioni segnate con "Prepara call", id evento -> chiave della voce. Una voce il cui id non è fra gli eventi segna un'altra copia
+ *  della stessa riunione (stesso titolo senza FW/RE, stessi orari), purché nessuna copia sia segnata da sé, come fa il gateway in
+ *  chiamate.rs. */
+export function chiamateSegnate(eventi: Evento[], voci: ChiamataPreparata[] = []): Map<string, string> {
+  const presenti = new Set(eventi.map((e) => e.id));
+  const segnati = new Set(voci.map((v) => v.id));
+  const out = new Map<string, string>();
+  for (const v of voci) {
+    if (presenti.has(v.id)) {
+      out.set(v.id, v.chiave);
+      continue;
+    }
+    const [titolo, inizio, fine] = [titoloCopia(v.title), Date.parse(v.start), Date.parse(v.end)];
+    if (!Number.isFinite(inizio)) continue;
+    const copie = eventi.filter((e) => titoloCopia(e.title) === titolo && Date.parse(e.start) === inizio && Date.parse(e.end) === fine);
+    if (copie.length && !copie.some((e) => segnati.has(e.id))) out.set(copie[0].id, v.chiave);
+  }
+  return out;
+}
 
 export const eventoVisibile = (e: Evento) => !e.nascosto && e.account !== "Festività";
 

@@ -424,13 +424,16 @@ fn le_chiamate_preparate() {
         assert_eq!(di_nuovo.json()["chiamate_preparate"].as_arr().map(|v| v.len()), Some(1), "{}", di_nuovo.testo);
         api(&p.base, &c, "prepara_chiamata", &Json::Arr(vec![riunione("non-esiste", "Sparita", "2026-10-20T07:00:00.000Z", "2026-10-20T08:00:00.000Z")])).await;
         api(&p.base, &c, "prepara_chiamata", &Json::Arr(vec![riunione("lontana", "Lontana", "2026-12-01T09:00:00Z", "2026-12-01T10:00:00Z")])).await;
+        // un'altra copia della Review, il cui id la lettura non ha: la Review è già segnata da sé, quindi questa non la segue
+        api(&p.base, &c, "prepara_chiamata", &Json::Arr(vec![riunione("copia", "FW: Review", "2026-10-20T09:00:00.000Z", "2026-10-20T10:00:00.000Z")])).await;
 
         let l = chiedi("GET", &settimana, &auth, None).await;
         assert_eq!((l.stato, l.h("cache-control")), (200, Some("no-store")), "{}", l.testo);
         let j = l.json();
         assert_eq!(j["completo"].as_bool(), Some(true), "{}", l.testo);
         let voci = j["chiamate"].as_arr().expect("chiamate");
-        assert_eq!(voci.len(), 2, "{}", l.testo);
+        assert_eq!(voci.len(), 3, "{}", l.testo);
+        assert_eq!((voci[2]["chiave"].as_str(), voci[2]["sparita"].as_bool()), (Some("copia"), Some(true)), "{}", l.testo);
         // il titolo e l'orario sono quelli dell'evento di adesso
         let v = &voci[0];
         assert_eq!((v["chiave"].as_str(), v["title"].as_str(), v["start"].as_str()), (Some(REVIEW), Some("Review"), Some("2026-10-20T11:00:00")));
@@ -450,7 +453,15 @@ fn le_chiamate_preparate() {
         assert!(g.in_js().contains("non-esiste"), "{}", g.in_js());
 
         let a = api(&p.base, &c, "annulla_chiamata", &Json::Arr(vec![Json::Str(REVIEW.into())])).await;
-        assert_eq!(a.json()["chiamate_preparate"].as_arr().map(|v| v.len()), Some(2), "{}", a.testo);
+        assert_eq!(a.json()["chiamate_preparate"].as_arr().map(|v| v.len()), Some(3), "{}", a.testo);
+
+        // la Review non è più segnata da sé: la copia segue lei, con il titolo e gli orari di adesso
+        *p.agente.modo.borrow_mut() = "normale".into();
+        oe_gateway::agente::azzera_memoria();
+        let s = chiedi("GET", &settimana, &auth, None).await.json();
+        let copia = s["chiamate"].as_arr().expect("chiamate").iter().find(|v| v["chiave"].as_str() == Some("copia")).cloned().expect("copia");
+        assert_eq!((copia["title"].as_str(), copia["start"].as_str(), copia["sparita"].as_bool()), (Some("Review"), Some("2026-10-20T11:00:00"), Some(false)), "{}", s.in_js());
+        assert_eq!(copia["inizio_utc"].as_str(), Some("2026-10-20T09:00:00Z"));
     });
 }
 

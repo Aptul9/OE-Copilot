@@ -115,6 +115,18 @@ describe("GET /api/chiamate-preparate", () => {
     ]);
   });
 
+  it("una voce il cui id non c'è più segue un'altra copia della stessa riunione, se nessuna copia è segnata da sé", async () => {
+    const [eventi] = await raccogli(loadConfig(), "2026-10-13T00:00:00", "2026-10-14T00:00:00");
+    const id = eventi[0].id as string;
+    await chiama("prepara_chiamata", [evento("copia", { title: "FW: Riunione di team" })]);
+    await chiama("prepara_chiamata", [evento(id)]);
+    const prima = (await (await chiedi(SETTIMANA)).json()) as { chiamate: Record<string, unknown>[] };
+    expect(prima.chiamate).toMatchObject([{ chiave: "copia", sparita: true }, { chiave: id, sparita: false }]);
+    await chiama("annulla_chiamata", [id]);
+    const dopo = (await (await chiedi(SETTIMANA)).json()) as { chiamate: Record<string, unknown>[] };
+    expect(dopo.chiamate).toMatchObject([{ chiave: "copia", title: "Riunione di team", start: "2026-10-13T09:00:00", inizio_utc: "2026-10-13T07:00:00Z", sparita: false }]);
+  });
+
   it("l'agente non risponde: parziale, e niente è dato per sparito", async () => {
     await chiama("prepara_chiamata", [evento("non-esiste")]);
     agente.giu = true;

@@ -1,6 +1,7 @@
 //! Le prove di `agente-ts/test/mcas-outlook.test.ts`.
 
 use oe_nucleo::json::Json;
+use oe_rete::errori::ErroreAccesso;
 use oe_rete::mcas_auth_forms::mcas_moved;
 use oe_rete::mcas_outlook::{ProxySession, authorize_proxy};
 use oe_rete::sessione_web::nuovo_cookie;
@@ -71,4 +72,21 @@ async fn la_sessione_del_proxy_rinnova_il_contesto_e_ruota_i_cookie() {
     assert_eq!(esito.get("access_token"), Some(&Json::from("access")));
     assert!(chiamate.borrow().iter().any(|h| h == "tenant.access.mcas.ms"));
     assert!(s.bootstrap_url.contains("fixture=2"), "{}", s.bootstrap_url);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn la_pagina_di_login_chiede_il_browser() {
+    let finto = TrasportoFinto::con_funzione(|r| {
+        if Url::parse(&r.url).unwrap().path() == "/js-bootstrap.js" {
+            return Ok(Risposta::nuova(
+                200,
+                r#"__JSWRAPPER.initWrapperFixer({"urlIntegrityEnforcementEnabled":false,"suffixDomainName":"mcas.ms","niptuckSubDomainName":"mcas-proxyweb","authUserData":"context","topFrameSaasId":1});"#,
+            ));
+        }
+        Ok(Risposta::nuova(200, r#"<script>$Config={"sErrorCode":"","arrSessions":[]};</script>"#))
+    });
+    let t: Rc<dyn Trasporto> = finto;
+    let mut s = ProxySession { bootstrap_url: "https://mcas-proxyweb.mcas.ms/js-bootstrap.js".to_string(), cookies: vec![] };
+    let e = authorize_proxy(&mut s, "user@example.com", "Chrome", &t).await.unwrap_err();
+    assert!(matches!(e, ErroreAccesso::SessioneScaduta(_)), "{e:?}");
 }

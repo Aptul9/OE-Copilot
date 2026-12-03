@@ -64,7 +64,7 @@ fn adesso_s() -> i64 {
 pub async fn authorize_proxy(session: &mut ProxySession, account: &str, user_agent: &str, trasporto: &Rc<dyn Trasporto>) -> EsitoAccesso<Mappa> {
     match proxy_flow(session, account, user_agent, trasporto).await {
         Ok(m) => Ok(m),
-        Err(e @ ErroreAccesso::ProxyBrowser(_)) => Err(e),
+        Err(e @ (ErroreAccesso::ProxyBrowser(_) | ErroreAccesso::SessioneScaduta(_))) => Err(e),
         Err(ErroreAccesso::Altro(m)) if m.starts_with("Microsoft security proxy") || m.starts_with("Unsupported Microsoft") => Err(ErroreAccesso::Altro(m)),
         Err(_) => Err(ErroreAccesso::altro("Microsoft security proxy returned an unsupported response")),
     }
@@ -346,7 +346,7 @@ async fn proxy_flow(session: &mut ProxySession, account: &str, user_agent: &str,
                     return Err(altro("Microsoft security proxy callback mismatch"));
                 }
                 if prendi("error").is_some() {
-                    return Err(altro("Microsoft security proxy session requires sign-in"));
+                    return Err(ErroreAccesso::SessioneScaduta("Microsoft security proxy session requires sign-in".to_string()));
                 }
                 code = prendi("code").unwrap_or_default();
                 break;
@@ -415,7 +415,7 @@ async fn proxy_flow(session: &mut ProxySession, account: &str, user_agent: &str,
                 continue;
             }
         }
-        return Err(altro("Microsoft security proxy requires interactive sign-in"));
+        return Err(ErroreAccesso::SessioneScaduta("Microsoft security proxy requires interactive sign-in".to_string()));
     }
     if code.is_empty() {
         return Err(altro("Microsoft security proxy continuation limit reached"));

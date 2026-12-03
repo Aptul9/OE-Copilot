@@ -85,6 +85,12 @@ fn round(v: &str) -> i64 {
     v.parse::<f64>().map(|f| (f + 0.5).floor() as i64).unwrap_or(0)
 }
 
+/// A message Teams posts on its own: a member added or removed, a call or meeting started or ended, its recording or
+/// transcript. Its content is markup, not text: not saved, never notified.
+pub fn is_system_message(message_type: &str) -> bool {
+    message_type.starts_with("ThreadActivity") || message_type.starts_with("Event/") || message_type.starts_with("RichText/Media_Call")
+}
+
 /// A message of Teams as the app shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Parsed {
@@ -264,17 +270,7 @@ impl ChatSvc {
             return Ok(None);
         }
         let data = json(&r)?;
-        let mut raw: Vec<Value> = data
-            .get("messages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|m| {
-                let mt = crate::js::string(Some(m.get("messagetype").filter(|v| crate::js::truthy(v)).unwrap_or(&json!(""))));
-                !mt.starts_with("ThreadActivity") && mt != "RichText/Media_CallTranscript"
-            })
-            .collect();
+        let mut raw: Vec<Value> = data.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
         let order = |m: &Value| {
             let id = crate::js::number(m.get("id"));
             if id != 0.0 && !id.is_nan() {
@@ -287,12 +283,14 @@ impl ChatSvc {
             super::parse_date(&t).unwrap_or(0.0)
         };
         raw.sort_by(|a, b| order(a).partial_cmp(&order(b)).unwrap_or(std::cmp::Ordering::Equal));
-        let recent: Vec<Value> = raw[raw.len().saturating_sub(40)..].to_vec();
-        if let Some(last) = recent.last().filter(|m| m.get("id").is_some_and(crate::js::truthy)) {
+        // the read mark goes on the newest message of any kind: one before a member added leaves the chat unread on Teams
+        if let Some(last) = raw.last().filter(|m| m.get("id").is_some_and(crate::js::truthy)) {
             let id = crate::js::string(last.get("id"));
             let cmid = last.get("clientmessageid").filter(|v| crate::js::truthy(v)).map_or(id.clone(), |v| crate::js::string(Some(v)));
             self.last.borrow_mut().insert(conv.to_string(), (id, cmid));
         }
+        raw.retain(|m| !is_system_message(&crate::js::string(Some(m.get("messagetype").filter(|v| crate::js::truthy(v)).unwrap_or(&json!(""))))));
+        let recent: Vec<Value> = raw[raw.len().saturating_sub(40)..].to_vec();
         let mid_of = |m: &Value| crate::js::string(Some(crate::js::or(&[m.get("id"), m.get("clientmessageid"), Some(&json!(""))]).unwrap_or(&json!(""))));
         let from_of = |m: &Value| crate::js::string(Some(m.get("from").filter(|v| crate::js::truthy(v)).unwrap_or(&json!(""))));
         let my_mids: Vec<String> = recent.iter().filter(|m| Self::mine(auth, conv, &from_of(m))).map(mid_of).filter(|m| !m.is_empty()).collect();
@@ -769,11 +767,17 @@ mod tests {
             },
             { "id": "1001", "messagetype": "RichText/Html", "imdisplayname": "Samuele Maritato", "from": "https://teams.microsoft.com/api/chatsvc/emea/v1/users/ME/contacts/8:orgid:my-oid", "content": "<p>Ciao!</p>", "properties": {} },
             { "id": "1003", "messagetype": "RichText/Html", "imdisplayname": "Samuele Maritato", "from": "https://teams.microsoft.com/api/chatsvc/emea/v1/users/ME/contacts/8:orgid:my-oid", "content": "", "properties": { "deletetime": 1793000009000u64 } },
-            { "id": "1004", "messagetype": "ThreadActivity/AddMember", "content": "x" },
+            { "id": "1004", "messagetype": "Event/Call", "content": "<partlist type=\"ended\" alt=\"\"></partlist>" },
+            { "id": "1005", "messagetype": "RichText/Media_CallRecording", "content": "<URIObject>Weekly<a>Play</a></URIObject>" },
+            { "id": "1006", "messagetype": "RichText/Media_CallTranscript", "content": "x" },
+            { "id": "1007", "messagetype": "ThreadActivity/AddMember", "content": "<addmember><eventtime>1</eventtime></addmember>" },
         ]});
-        net.answer(move |_| (200, messages.to_string()));
+        net.answer(move |s| if s.url.contains("consumptionhorizon") { (200, String::new()) } else { (200, messages.to_string()) });
         let a = TeamsAuth { oid: Some("my-oid".into()), ..auth() };
-        let msgs = run(ChatSvc::default().fetch_chat_messages(&net.http(), &a, "19:daniele_1on1@unq.gbl.spaces", &none)).expect("messages");
+        let svc = ChatSvc::default();
+        let msgs = run(svc.fetch_chat_messages(&net.http(), &a, "19:daniele_1on1@unq.gbl.spaces", &none)).expect("messages");
+        assert!(run(svc.mark_read(&net.http(), &a, "19:daniele_1on1@unq.gbl.spaces", None)));
+        assert!(net.requests().last().expect("put").text().contains("\"1007;"));
         assert_eq!(msgs.len(), 3);
         assert_eq!((msgs[0].mid.as_str(), msgs[0].mine, msgs[0].author.as_str(), msgs[0].text.as_str()), ("1001", true, "", "Ciao!"));
         let m = &msgs[1];

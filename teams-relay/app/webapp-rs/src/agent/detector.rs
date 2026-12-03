@@ -38,7 +38,7 @@ impl Detector {
             }
             let preview = js_trim(&ch.preview).to_string();
             let sig = format!("{preview}|{}", ch.time);
-            if self.primed && !is_self_chat(&ch.name) {
+            if self.primed && !is_self_chat(&ch.name) && !ch.system {
                 let inbound = !preview.is_empty() && !outbound.is_match(&preview);
                 let changed = inbound && self.last.contains_key(&ch.name) && !self.shown(&ch.name, &preview, &ch.time);
                 // a message of yours sent from another Teams client: no notice, but the saved chat must take it
@@ -149,6 +149,15 @@ mod tests {
         assert!(d.take_muted().is_empty());
         d.scan(&[row("Release notes", "build 1.4.2", "9:06", true, true)]);
         assert!(d.take_muted().is_empty());
+    }
+
+    #[test]
+    fn a_message_teams_posted_on_its_own_never_notifies() {
+        let mut d = primed(&[r("Weekly", "ciao", "10:30")]);
+        let system = |preview: &str, time: &str| ChatEntry { system: true, ..row("Weekly", preview, time, true, false) };
+        assert!(d.scan(&[system("Call ended", "11:00")]).is_empty());
+        assert!(d.scan(&[system("Recording", "11:01")]).is_empty());
+        assert_eq!(d.scan(&[row("Weekly", "thanks all", "11:05", true, false)]), [new("Weekly", "thanks all")]);
     }
 
     #[test]

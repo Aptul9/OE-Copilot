@@ -189,7 +189,7 @@ async fn token(req: Req) -> Res {
 const WINDOW_WAIT: usize = 45;
 const NOT_STARTED: &str = "The browser of this account did not start: open it again in a minute";
 
-async fn own_account(user_id: &str, slot: &str) -> Res<(i64, bool)> {
+fn browser_account(user_id: &str, slot: &str) -> Res<crate::appdb::Slot> {
     let row = owned_slot(user_id, slot)?;
     if row.relay != 0 {
         return Err(err(409, crate::relay::ON_ANOTHER_COMPUTER));
@@ -197,6 +197,11 @@ async fn own_account(user_id: &str, slot: &str) -> Res<(i64, bool)> {
     if !shared_account_of(row.slot)?.is_empty() {
         return Err(err(409, SHARED_NO_BROWSER));
     }
+    Ok(row)
+}
+
+async fn own_account(user_id: &str, slot: &str) -> Res<(i64, bool)> {
+    let row = browser_account(user_id, slot)?;
     if !crate::light::browser_on_demand(row.slot).await? {
         return Err(err(503, NOT_STARTED));
     }
@@ -217,8 +222,45 @@ async fn to_front(n: i64, wait_window: bool) -> bool {
     }
 }
 
+/// The page shown while the browser of a light account starts: it asks for the window (POST) and opens the desktop
+/// once it is there, so the tab never sits blank.
+fn starting_page(n: i64) -> String {
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Starting the browser</title><style>
+body{{margin:0;min-height:100vh;display:grid;place-items:center;font:15px system-ui,sans-serif;background:#0b0f17;color:#e6e8ee}}
+main{{text-align:center;max-width:26rem;padding:1.5rem}}p{{color:#9aa3b2}}#e{{color:#f87171}}
+.s{{width:2.25rem;height:2.25rem;margin:0 auto 1rem;border:3px solid #2a3242;border-top-color:#60a5fa;border-radius:50%;animation:r 1s linear infinite}}
+@keyframes r{{to{{transform:rotate(360deg)}}}}@media (prefers-reduced-motion:reduce){{.s{{animation:none}}}}
+button{{font:inherit;padding:.5rem 1rem;border-radius:.5rem;border:1px solid #2a3242;background:#151b26;color:inherit;cursor:pointer}}
+</style></head><body><main aria-live="polite"><div class="s" id="s"></div><h1 style="font-size:1.1rem">Starting the sign-in browser</h1>
+<p id="t">Usually ready in under 30 seconds. <span id="c">0</span> s</p><p id="e" role="alert" hidden></p><button id="b" hidden>Try again</button></main>
+<script>
+const url={url};let t0=Date.now(),tick=setInterval(()=>{{document.getElementById("c").textContent=Math.round((Date.now()-t0)/1000)}},1000);
+const fail=(m)=>{{clearInterval(tick);document.getElementById("s").hidden=true;document.getElementById("t").hidden=true;const e=document.getElementById("e");e.textContent=m;e.hidden=false;document.getElementById("b").hidden=false}};
+async function go(){{
+  try{{const r=await fetch(url,{{method:"POST",credentials:"same-origin"}});const j=await r.json().catch(()=>({{}}));
+    if(r.ok&&j.shown){{location.replace("/desktop/");return}}
+    fail(j.detail||{not_started});
+  }}catch(x){{fail("The server did not answer: "+x.message)}}
+}}
+document.getElementById("b").onclick=()=>location.reload();go();
+</script></body></html>"#,
+        url = crate::js::stringify(&json!(format!("/api/desktop/{n}"))),
+        not_started = crate::js::stringify(&json!(NOT_STARTED)),
+    )
+}
+
 async fn desktop_get(req: Req) -> Res {
     let Some(u) = current_user(&req)? else { return redirect(&login_url(&req.path)) };
+    let row = browser_account(&u.id, &req.param("slot"))?;
+    if row.light != 0 {
+        return Ok(crate::web::bytes(
+            200,
+            &[("content-type", "text/html; charset=utf-8".into()), ("cache-control", "no-store".into())],
+            starting_page(row.slot).into_bytes(),
+        ));
+    }
     let (n, light) = own_account(&u.id, &req.param("slot")).await?;
     if !to_front(n, light).await && light {
         return Err(err(503, NOT_STARTED));
@@ -246,4 +288,17 @@ async fn health(req: Req) -> Res {
     let (u, slot) = require_slot(&req)?;
     let _ = now_ms();
     json(crate::accounts::health_for(&u.id, slot)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_starting_page_asks_for_the_window_of_its_slot_and_opens_the_desktop() {
+        let page = starting_page(7);
+        assert!(page.contains(r#"const url="/api/desktop/7""#));
+        assert!(page.contains(r#"method:"POST""#) && page.contains(r#"location.replace("/desktop/")"#));
+        assert!(page.contains(&crate::js::stringify(&json!(NOT_STARTED))));
+    }
 }

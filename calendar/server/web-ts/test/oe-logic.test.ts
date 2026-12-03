@@ -3,6 +3,7 @@ import { ApiError, creaApi } from "@/lib/oe/api";
 import {
   azioniEvento,
   cambiaSpenti,
+  chiamateSegnate,
   chiaveGiorno,
   coloriDinamici,
   corrisponde,
@@ -46,7 +47,7 @@ import {
   vicinoAlBordo,
   vistaPerSchermo,
 } from "@/lib/oe/logic";
-import type { Calendario, Evento } from "@/lib/oe/types";
+import type { Calendario, ChiamataPreparata, Evento } from "@/lib/oe/types";
 
 const ev = (extra: Partial<Evento> = {}): Evento => ({
   id: "android::a@x.it|1|2026-10-12T09:30:00",
@@ -211,13 +212,25 @@ describe("eventi per la griglia", () => {
   });
 
   it("una call segnata con Prepara call ha la sua classe, anche su un calendario secondario", () => {
-    const segnata = new Set([ev().id]);
+    const segnata = new Map([[ev().id, ev().id]]);
     const [p] = eventiPerGriglia([ev()], { secondari: new Set(), ricerca: "", preparate: segnata });
     expect(p.classNames).toEqual(["preparata"]);
     const [ps] = eventiPerGriglia([ev()], { secondari: new Set(["ROAR"]), ricerca: "", preparate: segnata });
     expect(ps.classNames).toEqual(["secondario", "preparata"]);
-    const [n] = eventiPerGriglia([ev()], { secondari: new Set(), ricerca: "", preparate: new Set(["altro"]) });
+    const [n] = eventiPerGriglia([ev()], { secondari: new Set(), ricerca: "", preparate: new Map([["altro", "altro"]]) });
     expect(n.classNames).toEqual([]);
+  });
+
+  it("una voce il cui id non è fra gli eventi segna un'altra copia della stessa riunione, se nessuna copia è segnata da sé", () => {
+    const voce = (id: string, extra: Partial<ChiamataPreparata> = {}) =>
+      ({ chiave: id, id, title: "FW: riunione", start: "2026-10-12T09:30:00", end: "2026-10-12T10:00:00", ...extra }) as ChiamataPreparata;
+    const copia = ev({ id: "copia" });
+    expect([...chiamateSegnate([ev(), copia], [voce("sparita")])]).toEqual([[ev().id, "sparita"]]);
+    // la copia è segnata da sé: la voce sparita non segna nient'altro
+    expect([...chiamateSegnate([ev(), copia], [voce("sparita"), voce("copia")])]).toEqual([["copia", "copia"]]);
+    expect([...chiamateSegnate([ev()], [voce("sparita", { end: "2026-10-12T10:30:00" })])]).toEqual([]);
+    expect([...chiamateSegnate([ev()], [voce(ev().id, { title: "Altro" })])]).toEqual([[ev().id, ev().id]]);
+    expect([...chiamateSegnate([ev()])]).toEqual([]);
   });
   it("tiene fuori i nascosti e le festività, e filtra con la ricerca", () => {
     const eventi = [ev({ id: "1" }), ev({ id: "2", nascosto: true }), ev({ id: "3", account: "Festività" }), ev({ id: "4", title: "Daily Bandpey", alias: "Bandpey" })];

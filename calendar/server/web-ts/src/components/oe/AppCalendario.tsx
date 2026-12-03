@@ -7,7 +7,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import type { Modo2fa } from "@/lib/config";
 import { esci } from "@/lib/esci";
 import { api } from "@/lib/oe/api";
-import { vistaPerSchermo } from "@/lib/oe/logic";
+import { chiamateSegnate, vistaPerSchermo } from "@/lib/oe/logic";
 import type { Evento } from "@/lib/oe/types";
 import { cn } from "@/lib/utils";
 import { BarraComandi } from "./BarraComandi";
@@ -149,7 +149,7 @@ function Guscio({ accesso2fa }: { accesso2fa: Modo2fa }) {
   };
 
   const senzaTeams = new Set(oe.pers.interfaccia.calendari_senza_teams ?? []);
-  const preparate = new Set((oe.config.chiamate_preparate ?? []).map((v) => v.chiave));
+  const preparate = chiamateSegnate(oe.eventi, oe.config.chiamate_preparate);
   const pub = oe.pubblico;
   const contenutoPannello = (
     <div className="flex flex-col gap-4">
@@ -308,7 +308,7 @@ function Guscio({ accesso2fa }: { accesso2fa: Modo2fa }) {
           onChiudi={chiudiScheda}
           onElimina={(evento, uid) => void elimina(evento, uid)}
           preparate={preparate}
-          onPreparaCall={(evento, segnata) => void (segnata ? oe.annullaChiamata(evento.id, evento) : oe.preparaChiamata(evento))}
+          onPreparaCall={(evento, segnata) => void (segnata ? oe.annullaChiamata(preparate.get(evento.id) ?? evento.id, evento) : oe.preparaChiamata(evento))}
         />
       )}
       {pub ? (

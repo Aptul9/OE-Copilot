@@ -15,8 +15,8 @@ type Props = {
   onChiudi: () => void;
   /** `uid` c'è per un evento personale, che si cancella davvero; gli altri si tolgono dalla vista (elimina_evento). */
   onElimina: (evento: Evento, uid: string | null) => void;
-  /** Gli id delle riunioni segnate con "Prepara call" (config chiamate_preparate). */
-  preparate: ReadonlySet<string>;
+  /** Le riunioni segnate con "Prepara call", id evento -> chiave della voce (chiamateSegnate). */
+  preparate: ReadonlyMap<string, string>;
   /** "Prepara call": segna la riunione per Everflow, o toglie il segno se c'è già. */
   onPreparaCall: (evento: Evento, segnata: boolean) => void;
 };

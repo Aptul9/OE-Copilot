@@ -3,16 +3,16 @@
 //! pagina web (una richiesta con Origin si rifiuta). Parametri: da e a, date e ore ISO, al più 31 giorni.
 
 use crate::auth::rotte::intestazione;
-use crate::caselle::{Ev, ANNULLATO_RE};
+use crate::caselle::{titolo_base, Ev, ANNULLATO_RE};
 use crate::eventi::{raccogli, tutti_accesi};
 use crate::fuso::{iso, istante, naive_locale, parse_bound, pezzi_utc, piu_giorni, Naive};
-use crate::py::{py_bool, string_js, Esito};
+use crate::py::{js_trim, py_bool, string_js, Esito};
 use crate::stato::load_config;
 use crate::web::Resp;
 use oe_nucleo::json::Json;
 use oe_nucleo::ogg;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 const GIORNO: i64 = 86_400_000;
@@ -64,9 +64,17 @@ fn utc(ms: Option<i64>) -> Json {
     }
 }
 
+/// Il titolo con cui si riconoscono due copie della stessa riunione, come in senza_doppioni: senza FW/RE, in minuscolo.
+fn titolo_copia(v: Option<&Json>) -> String {
+    let t = if py_bool(v) { string_js(v) } else { String::new() };
+    titolo_base(js_trim(&t)).to_lowercase()
+}
+
 /// Le voci segnate dell'intervallo: quelle con l'inizio segnato da un giorno prima di `da` fino ad `a`, o il cui evento comincia adesso fra
-/// `da` e `a`. Si legge da un giorno prima, così si ritrova anche la riunione appena prima di `da`. `sparita` solo se tutte le sorgenti
-/// hanno risposto: l'evento non c'è più, o è annullato; altrimenti `parziale`.
+/// `da` e `a`. Si legge da un giorno prima, così si ritrova anche la riunione appena prima di `da`. Una voce il cui id non c'è più segue
+/// un'altra copia della stessa riunione (stesso titolo, stessi orari), purché nessuna copia sia segnata da sé: la stessa riunione arriva da
+/// più caselle, e la lettura può tenerne una diversa da quella segnata. `sparita` solo se tutte le sorgenti hanno risposto: l'evento non
+/// c'è più, o è annullato; altrimenti `parziale`.
 pub async fn chiamate_preparate(i: &Intervallo) -> Esito<Json> {
     let cfg = load_config()?;
     let primo = piu_giorni(&i.da, -1);
@@ -81,10 +89,22 @@ pub async fn chiamate_preparate(i: &Intervallo) -> Esito<Json> {
     }
     let (primo_ms, da_ms, a_ms) = (istante(&primo), istante(&i.da), istante(&i.a));
     let dentro = |ms: Option<i64>, da: i64| ms.is_some_and(|m| m >= da && m <= a_ms);
+    let voci = crate::py::lista(cfg.get("chiamate_preparate"));
+    let segnati: HashSet<&str> = voci.iter().filter_map(|v| v.get("id").and_then(Json::as_str)).collect();
     let mut chiamate = Vec::new();
-    for v in crate::py::lista(cfg.get("chiamate_preparate")) {
+    for v in voci {
         let Json::Obj(v) = v else { continue };
-        let ev = v.get("id").and_then(Json::as_str).and_then(|id| per_id.get(id)).copied();
+        let copia = || {
+            let (titolo, inizio, fine) = (titolo_copia(v.get("title")), ms_di(v.get("start")), ms_di(v.get("end")));
+            inizio?;
+            let copie: Vec<&Ev> = eventi.iter().filter(|e| titolo_copia(e.get("title")) == titolo && ms_di(e.get("start")) == inizio && ms_di(e.get("end")) == fine).collect();
+            let segnata = |e: &&Ev| e.get("id").and_then(Json::as_str).is_some_and(|id| segnati.contains(id));
+            if copie.iter().any(segnata) {
+                return None;
+            }
+            copie.first().copied()
+        };
+        let ev = v.get("id").and_then(Json::as_str).and_then(|id| per_id.get(id)).copied().or_else(copia);
         if !dentro(ms_di(v.get("start")), primo_ms) && !dentro(ev.and_then(|e| ms_di(e.get("start"))), da_ms) {
             continue;
         }

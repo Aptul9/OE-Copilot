@@ -127,10 +127,14 @@ impl Desktop {
             (self.o.run)(s6rc.clone(), args).await?;
         }
         self.wait_for_socket().await?;
-        if let Some(mic) = &self.o.microphone
-            && let Err(e) = (self.o.run)(mic.clone(), vec![]).await
-        {
-            (self.o.log)(&format!("desktop microphone: {}", crate::push::notify::error_text(&e)));
+        // the microphone waits up to 30 s for a sink of Selkies: a browser opened for a sign-in does not wait with it
+        if let Some(mic) = self.o.microphone.clone() {
+            let (run, log) = (self.o.run.clone(), self.o.log.clone());
+            tokio::task::spawn_local(async move {
+                if let Err(e) = run(mic, vec![]).await {
+                    log(&format!("desktop microphone: {}", crate::push::notify::error_text(&e)));
+                }
+            });
         }
         self.up.set(true);
         (self.o.log)("desktop up");
@@ -258,12 +262,35 @@ mod tests {
         run(async {
             let (d, ctx) = setup(|o| o.microphone = Some("/usr/local/bin/desktop-microphone".into()));
             d.ensure().await.expect("up");
+            crate::supervisor::testing::until(|| calls(&ctx).len() == 2, 2000).await;
             assert_eq!(calls(&ctx), [START_LINE, "/usr/local/bin/desktop-microphone"]);
             let (d, ctx) = setup(|o| o.microphone = Some("/m".into()));
             *ctx.fail_file.borrow_mut() = "/m".into();
             d.ensure().await.expect("up");
+            crate::supervisor::testing::until(|| ctx.log.borrow().iter().any(|l| l.starts_with("desktop microphone")), 2000).await;
             assert!(ctx.log.borrow().contains(&"desktop microphone: no pactl".to_string()));
             assert!(d.running());
+        });
+    }
+
+    #[test]
+    fn the_desktop_is_up_without_waiting_for_the_microphone() {
+        run(async {
+            let (d, ctx) = setup(|o| {
+                o.microphone = Some("/slow".into());
+                let inner = o.run.clone();
+                o.run = Rc::new(move |file: String, args: Vec<String>| {
+                    let inner = inner.clone();
+                    Box::pin(async move {
+                        if file == "/slow" {
+                            std::future::pending::<()>().await;
+                        }
+                        inner(file, args).await
+                    })
+                });
+            });
+            tokio::time::timeout(Duration::from_secs(2), d.ensure()).await.expect("not held by the microphone").expect("up");
+            assert!(d.running() && ctx.log.borrow().contains(&"desktop up".to_string()));
         });
     }
 

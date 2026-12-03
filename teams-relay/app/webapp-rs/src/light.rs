@@ -69,6 +69,11 @@ pub fn halt_reason(s: &Slot, sign: Option<&LightSignIn>, now: i64) -> Option<Str
     None
 }
 
+/// The owner asked for the sign-in of another light account: an automatic run gives it the browser.
+pub fn asked_elsewhere(n: i64, slots: &[Slot]) -> bool {
+    slots.iter().any(|s| s.slot != n && s.light != 0 && s.stopped == 0 && s.refresh_result == REFRESH_ASKED)
+}
+
 fn usable(sign: Option<&LightSignIn>, now: i64) -> bool {
     sign.is_some_and(|s| s.at != 0.0 && !s.refused && ((s.session == Some(true) && s.browser != Some(true)) || s.expires_on - now as f64 >= MIN_LIFE))
 }
@@ -134,6 +139,10 @@ pub async fn run_refresh(n: i64) -> Option<&'static str> {
             owner_seen = now();
         }
         let wait_sign_in = asked();
+        if !wait_sign_in && appdb::list_slots().is_ok_and(|v| asked_elsewhere(n, &v)) {
+            result = None;
+            break;
+        }
         if !wait_sign_in && signed_out_since != 0 && now() - signed_out_since >= SIGNED_OUT {
             result = Some("login");
             break;
@@ -196,7 +205,8 @@ pub async fn browser_on_demand(n: i64) -> Res<bool> {
 
 pub async fn run_due_refreshes() {
     let now = now();
-    let Ok(slots) = appdb::list_slots() else { return };
+    let Ok(mut slots) = appdb::list_slots() else { return };
+    slots.sort_by_key(|s| s.refresh_result != REFRESH_ASKED);
     for s in slots {
         let sign = light_sign_in(s.slot);
         if !refresh_due(&s, sign.as_ref(), now) {
@@ -264,5 +274,16 @@ mod tests {
         let later = signed((now - 86_400) as f64);
         assert!(refresh_due(&halted, Some(&later), now));
         assert_eq!(halt_reason(&halted, Some(&later), now), None);
+    }
+
+    #[test]
+    fn an_automatic_run_gives_the_browser_to_a_sign_in_the_owner_asked_for() {
+        let mut npo = slot(REFRESH_ASKED, 0);
+        npo.slot = 1;
+        let serco = slot("failed", 1);
+        assert!(asked_elsewhere(11, &[npo.clone(), serco.clone()]));
+        assert!(!asked_elsewhere(1, &[npo.clone(), serco.clone()]));
+        npo.stopped = 1;
+        assert!(!asked_elsewhere(11, &[npo, serco]));
     }
 }

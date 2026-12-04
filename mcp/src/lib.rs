@@ -15,6 +15,7 @@ pub mod js;
 pub mod mail;
 pub mod mcp;
 pub mod outlook;
+pub mod pacing;
 pub mod schema;
 pub mod send;
 pub mod skills;

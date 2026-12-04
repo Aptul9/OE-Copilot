@@ -6,6 +6,7 @@ use crate::gmail::{Compose, Gmail, GmailFile, GmailResult};
 use crate::identity::{Resource, handle, resource, resource_id};
 use crate::js::{Obj, obj, or, set, string, truthy, truthy_opt};
 use crate::outlook::Outlook;
+use crate::pacing::Pacing;
 use crate::send::{DraftUpdate, InlineFile, SendOptions, SendResult};
 use crate::slack::Slack;
 use crate::teams::{Teams, unpack};
@@ -17,6 +18,7 @@ pub struct Communication {
     pub google: Option<Gateway>,
     pub teams: Option<Teams>,
     pub slack: Option<Slack>,
+    pub pacing: Pacing,
 }
 
 /// An account as an operation sees it: the exact id, its provider and the native account behind it.
@@ -497,6 +499,41 @@ impl Communication {
         }
     }
 
+    /// chat_send: one message, or a burst in `messages` sent in order, each paced after the previous send to the same
+    /// conversation. A burst stops at the first message that failed or that Teams has not run yet.
+    pub async fn chat_send(&self, a: &Account, x: &Args) -> Result<Value> {
+        let key = format!("{}\0{}", a.account_id, s(x, "conversation_id").unwrap_or(""));
+        let Some(list) = strings(x, "messages") else {
+            return self.pacing.send(key, s(x, "text").unwrap_or(""), self.chat_send_one(a, x)).await;
+        };
+        if ["text", "files", "message_id", "mentions"].iter().any(|k| x.contains_key(*k)) {
+            return Err(Error::comm("INVALID_INPUT", "messages goes alone: no text, files, message_id or mentions with it"));
+        }
+        let mut sent = vec![];
+        for (i, text) in list.iter().enumerate() {
+            let mut one = x.clone();
+            one.remove("messages");
+            one.insert("text".into(), json!(text));
+            match self.pacing.send(key.clone(), text, self.chat_send_one(a, &one)).await {
+                Ok(v) => sent.push(v),
+                Err(e) => {
+                    let (code, message) = error_parts(e);
+                    let not_sent: Vec<usize> = (i + 1..list.len()).collect();
+                    return Ok(json!({"sent": sent, "failed": {"index": i, "code": code, "message": message}, "not_sent": not_sent}));
+                }
+            }
+        }
+        Ok(json!({"sent": sent}))
+    }
+
+    async fn chat_send_one(&self, a: &Account, x: &Args) -> Result<Value> {
+        let r = self.chat(a, "send", x).await?;
+        if a.provider == "teams" && r.get("status").and_then(Value::as_str) == Some("pending") {
+            return Err(Error::comm("PENDING", "Teams has not run it yet and may still send it within 2 minutes: read the chat before sending anything else here"));
+        }
+        Ok(r)
+    }
+
     pub async fn chat(&self, a: &Account, op: &str, x: &Args) -> Result<Value> {
         let acct = a.account_id.as_str();
         if ["edit", "delete", "react"].contains(&op) && !x.get("message_id").is_some_and(truthy) {
@@ -890,6 +927,7 @@ pub async fn run(c: &Communication, name: &str, x: &Args) -> Result<Value> {
     let a = c.account(s(x, "account_id").unwrap_or(""), family).await?;
     let data = match family {
         "email" => c.email(&a, op, x).await?,
+        "chat" if op == "send" => c.chat_send(&a, x).await?,
         "chat" => c.chat(&a, op, x).await?,
         _ => return Err(Error::provider("tool")),
     };
@@ -901,11 +939,16 @@ pub async fn call_tool(c: &Communication, name: &str, x: &Args) -> Value {
     match run(c, name, x).await {
         Ok(data) => json!({"content": [{"type": "text", "text": crate::js::stringify(&data)}], "structuredContent": data}),
         Err(e) => {
-            let (code, message) = match e {
-                Error::Comm { code, message } => (code.to_string(), message),
-                Error::Provider(_) => ("PROVIDER_ERROR".into(), "Provider request failed; write outcome may be unknown".into()),
-            };
+            let (code, message) = error_parts(e);
             json!({"content": [{"type": "text", "text": crate::js::stringify(&json!({"code": code, "message": message}))}], "isError": true})
         }
+    }
+}
+
+/// The code and message a client sees for a failure; provider text stays out.
+fn error_parts(e: Error) -> (String, String) {
+    match e {
+        Error::Comm { code, message } => (code.to_string(), message),
+        Error::Provider(_) => ("PROVIDER_ERROR".into(), "Provider request failed; write outcome may be unknown".into()),
     }
 }

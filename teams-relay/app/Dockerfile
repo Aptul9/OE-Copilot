@@ -27,7 +27,7 @@ RUN cp -r node_modules/@roamhq /agent/node_modules/ \
 
 # The web app, the light host, the supervisor and the browser agent in Rust (webapp-rs): static binaries. jiff carries the time zone database and reqwest the
 # certificate roots, so they need no system file. Pinned by digest as calendar/server/agente-rs/Dockerfile.
-FROM rust:1-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS webrs
+FROM rust:1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS webrs
 # cmake builds libopus for the calling worker (audiopus_sys static); its CMakeLists predates CMake 4
 RUN apk add --no-cache musl-dev cmake make
 ENV CMAKE_POLICY_VERSION_MINIMUM=3.5

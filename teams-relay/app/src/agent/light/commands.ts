@@ -1,6 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ImageArgs, LIGHT_UNSUPPORTED, MentionArgs, MessageArgs, parseArgs, ReactArgs, TextArgs, type CommandType, type OpenReason, type OpenResult } from "@/shared/slot-db/commands";
+import {
+  ImageArgs,
+  LIGHT_UNSUPPORTED,
+  MentionArgs,
+  MessageArgs,
+  parseArgs,
+  ReactArgs,
+  TextArgs,
+  type CommandType,
+  type OpenReason,
+  type OpenResult,
+  type SentResult,
+} from "@/shared/slot-db/commands";
 import { IMAGE_TYPES, MEDIA_NAME, type ImageExt } from "@/shared/slot-db/rows";
 import { cmdResultKey, membersKey, STATE, type Members } from "@/shared/slot-db/state";
 import type { Outcome } from "../commands";
@@ -100,10 +112,11 @@ const open: Handler = async (l, { id, ts, arg1: chat }) => {
   return "done";
 };
 
-const send: Handler = async (l, { ts, arg1: chat, arg2: text }) => {
+const send: Handler = async (l, { id, ts, arg1: chat, arg2: text }) => {
   const t = await target(l, chat);
-  const ok = !!t && !!text.trim() && (await sendTextMessage(t.auth, t.id, text.trim())).ok;
-  return after(l, chat, ok, ts ?? 0);
+  const res = t && text.trim() ? await sendTextMessage(t.auth, t.id, text.trim()) : null;
+  if (res?.ok && res.id) l.store.setState(cmdResultKey(id), JSON.stringify({ mid: res.id } satisfies SentResult));
+  return after(l, chat, !!res?.ok, ts ?? 0);
 };
 
 const reply: Handler = async (l, { ts, arg1: chat, arg2 }) => {

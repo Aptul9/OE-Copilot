@@ -212,7 +212,7 @@ describe("command handlers", () => {
 
   it("send: done once Teams shows the message, failed when it does not, the conversation saved either way", async () => {
     expect(await runCommand(agent(), cmd("send", "Anna Rossi", "hello"))).toBe("done");
-    expect(actions.sendText).toHaveBeenCalledWith(expect.anything(), "Anna Rossi", "hello", expect.any(Function));
+    expect(actions.sendText).toHaveBeenCalledWith(expect.anything(), "Anna Rossi", "hello", expect.any(Function), expect.any(Function));
     vi.mocked(actions.sendText).mockResolvedValueOnce("failed");
     evaluated = [];
     expect(await runCommand(agent(), cmd("send", "Anna Rossi", "hello again"))).toBe("failed");

@@ -96,6 +96,10 @@ export type MuteArgs = z.infer<typeof MuteArgs>;
 export const DownloadResult = z.object({ f: z.string() });
 export type DownloadResult = z.infer<typeof DownloadResult>;
 
+// Result of a send, in the state row cmd_result:<id>: the id Teams gave the message
+export const SentResult = z.object({ mid: z.string() });
+export type SentResult = z.infer<typeof SentResult>;
+
 // Why Teams did not show the chat an open asked for: no row of that name in its list, or a row clicked that showed
 // another chat
 export const OPEN_PROBLEMS = ["not-listed", "not-shown"] as const;

@@ -56,8 +56,8 @@ async function afterFailedPress(tp: TeamsPage, text: string, before: string[]): 
 // The text typed in the compose box and sent, as a person does. Refused when Teams shows another chat or the
 // compose box holds a draft, which would go out with it; whatever goes wrong before the send leaves the box empty.
 // Sent once Teams shows the new message as sent (15 s at most), unconfirmed when it went and Teams does not show it.
-// `sent` runs as soon as the message went.
-export async function sendText(tp: TeamsPage, chat: string, raw: string, sent?: AfterPress): Promise<SendResult> {
+// `sent` runs as soon as the message went; `sentId` gets the id Teams gave it, when the send knows it.
+export async function sendText(tp: TeamsPage, chat: string, raw: string, sent?: AfterPress, sentId?: (mid: string) => void): Promise<SendResult> {
   const text = raw.trim();
   if (!text) return "failed";
 
@@ -70,6 +70,7 @@ export async function sendText(tp: TeamsPage, chat: string, raw: string, sent?: 
         const res = await sendTextMessage(auth, convId, text);
         if (res.ok) {
           log.info("send", "sent via chatsvc API", { chat, convId });
+          if (res.id) sentId?.(res.id);
           return "sent";
         }
       }

@@ -191,4 +191,17 @@ mod tests {
         assert_eq!(validate(tool("email_list").unwrap(), Some(&json!([1]))).unwrap_err(), "Invalid input: expected object, received array");
         assert_eq!(TOOLS.len(), 26);
     }
+
+    #[test]
+    fn chat_send_messages() {
+        assert!(v("chat_send", json!({"account_id": "a", "conversation_id": "c", "messages": ["one", "two"]})).is_ok());
+        assert_eq!(
+            v("chat_send", json!({"account_id": "a", "conversation_id": "c", "messages": ["1", "2", "3", "4", "5", "6"]})).unwrap_err(),
+            "messages: Too big: expected array to have <=5 items"
+        );
+        assert_eq!(
+            v("chat_send", json!({"account_id": "a", "conversation_id": "c", "messages": [""]})).unwrap_err(),
+            "messages.0: Too small: expected string to have >=1 characters"
+        );
+    }
 }

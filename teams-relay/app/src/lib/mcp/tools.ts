@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { isSharePointUrl } from "@/agent/logic/files";
 import { shownInApp } from "@/agent/logic/parking";
 import { commandOf, mentionNames, messageText } from "@/shared/command-input";
-import { DownloadResult, type CommandType, type DownloadArgs } from "@/shared/slot-db/commands";
+import { DownloadResult, SentResult, type CommandType, type DownloadArgs } from "@/shared/slot-db/commands";
 import { FILE_NAME, IMAGE_TYPES, MEDIA_NAME, type ImageExt, type Message } from "@/shared/slot-db/rows";
 import { STATE, Viewing } from "@/shared/slot-db/state";
 import { accountSummary, upSince } from "../accounts";
@@ -205,8 +205,9 @@ async function run(slot: number, type: CommandType, arg1: string, arg2: string, 
 }
 
 // What a tool answers once its command ran: the message as the agent saved it right after (null when not among the
-// saved ones). A failed command may still have reached Teams (the agent stopped while it ran, Teams did not show it).
-function outcome(s: Slot, chat: string, ran: Ran, what: string, mid: string | null) {
+// saved ones). A send gives the id Teams returned: that message, or, not saved yet, the message as sent (saved: false).
+// A failed command may still have reached Teams (the agent stopped while it ran, Teams did not show it).
+function outcome(s: Slot, chat: string, ran: Ran, what: string, mid: string | null, text?: string) {
   if (ran.status === "failed") {
     throw new ToolError(`Teams did not confirm ${what}: read_chat (or refresh_chat) shows whether it happened, check before trying again`);
   }
@@ -214,11 +215,16 @@ function outcome(s: Slot, chat: string, ran: Ran, what: string, mid: string | nu
   if (ran.status === "pending") {
     return { ...base, note: `Queued, not run yet: the agent runs it within 2 minutes or drops it. read_chat shows the outcome later` };
   }
+  const sent = SentResult.safeParse(ran.result);
+  const wanted = mid ?? (sent.success ? sent.data.mid : null);
   const message = withSlot(s.slot, (r) => {
     const all = r.messages(chat);
-    const m = mid === null ? all.filter((x) => x.mine && !x.deleted).at(-1) : all.find((x) => x.mid === mid);
+    const m = wanted === null ? all.filter((x) => x.mine && !x.deleted).at(-1) : all.find((x) => x.mid === wanted);
     return m ? toolMessage(m) : null;
   });
+  if (!message && mid === null && sent.success && text !== undefined) {
+    return { ...base, message: { id: sent.data.mid, time: messageTime(sent.data.mid), author: "", mine: true, text } satisfies ToolMessage, saved: false };
+  }
   return { ...base, message };
 }
 
@@ -261,7 +267,7 @@ export async function sendMessage(userId: string, a: SendArgs, wait: Wait = COMM
   const ran = parts.some((p) => "mention" in p)
     ? await run(s.slot, "sendmentions", a.chat, JSON.stringify({ parts }), wait)
     : await run(s.slot, "send", a.chat, text, wait);
-  return outcome(s, a.chat, ran, "the message was sent", null);
+  return outcome(s, a.chat, ran, "the message was sent", null, text.trim());
 }
 
 type MessageRef = Account & { chat: string; message_id: string };

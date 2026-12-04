@@ -7,6 +7,7 @@ use communication_mcp::communication::Communication;
 use communication_mcp::gateway::Gateway;
 use communication_mcp::http::{App, serve};
 use communication_mcp::outlook::Outlook;
+use communication_mcp::pacing::Pacing;
 use communication_mcp::slack::Slack;
 use communication_mcp::teams::Teams;
 use communication_mcp::tokens::Tokens;
@@ -201,6 +202,7 @@ fn the_server_end_to_end() {
             google: Some(Gateway::from_broker(&broker, "key").unwrap()),
             teams: Teams::from_env(Some(&format!("http://127.0.0.1:{b}/mcp")), Some("relay-token")).unwrap(),
             slack: Some(Slack::new(store.to_str().unwrap())),
+            pacing: Pacing::off(),
         };
         let calls = Calls::new(Some(&format!("http://127.0.0.1:{b}")), "key").ok();
         let app = Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()), calls });
@@ -647,6 +649,7 @@ fn the_server_end_to_end() {
             google: Some(Gateway::from_broker(&broker, "key").unwrap()),
             teams: Teams::from_env(Some("http://127.0.0.1:9/mcp"), Some("relay-token")).unwrap(),
             slack: None,
+            pacing: Pacing::off(),
         };
         let off = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: None, calls: None })).await;
         assert_eq!(everflow(off, "POST", "agent", &accounts, &[]).await.0, 404);
@@ -656,6 +659,7 @@ fn the_server_end_to_end() {
             google: None,
             teams: Teams::from_env(Some("http://127.0.0.1:9/mcp"), Some("relay-token")).unwrap(),
             slack: None,
+            pacing: Pacing::off(),
         };
         let calls = Calls::new(Some("http://127.0.0.1:9"), "key").ok();
         let down = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()), calls })).await;
@@ -672,6 +676,7 @@ fn the_server_end_to_end() {
             google: None,
             teams: Teams::from_env(Some(&format!("http://127.0.0.1:{b}/mcp")), Some("not-the-relay-token")).unwrap(),
             slack: None,
+            pacing: Pacing::off(),
         };
         let calls = Calls::new(Some(&format!("http://127.0.0.1:{b}")), "not-the-key").ok();
         let refused = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()), calls })).await;

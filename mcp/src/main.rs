@@ -6,6 +6,7 @@ use communication_mcp::communication::Communication;
 use communication_mcp::gateway::Gateway;
 use communication_mcp::http::{App, MIN_TOKEN, hosts_from_env, serve};
 use communication_mcp::outlook::Outlook;
+use communication_mcp::pacing::Pacing;
 use communication_mcp::slack::Slack;
 use communication_mcp::teams::Teams;
 use communication_mcp::tokens::Tokens;
@@ -82,7 +83,7 @@ async fn run() {
             None
         }
     };
-    let comm = Communication { outlook: Outlook::new(tokens), google: Some(google), teams, slack };
+    let comm = Communication { outlook: Outlook::new(tokens), google: Some(google), teams, slack, pacing: Pacing::default() };
     let app = Arc::new(App { comm, token, hosts, everflow, calls });
     let bind = env("BIND_HOST").unwrap_or_else(|| "127.0.0.1".into());
     let port = port();

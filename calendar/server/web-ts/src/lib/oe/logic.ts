@@ -404,11 +404,11 @@ export function eventoPerGriglia(e: Evento, secondari: Set<string>, preparata = 
 }
 
 /**
- * Cosa toglie l'interruttore "Eventi di tutto il giorno": i giorni interi, anche segnati "Occupato" (sono quelli che restano in cima alle
- * colonne quando il server mostra solo questi), e gli eventi con l'orario che durano un giorno o più, come un blocco di un mese. Le riunioni
- * con l'orario restano, anche se lunghe e messe in cima (inAlto): sono riunioni.
+ * Cosa toglie l'interruttore "Eventi di tutto il giorno": tutto quello che con l'interruttore acceso sta nella riga in cima alle colonne.
+ * I giorni interi, anche segnati "Occupato" (sono quelli che restano in cima quando il server mostra solo questi), e gli eventi con l'orario
+ * da ORE_IN_ALTO ore in su (inAlto), come un "OOO" dalle 9 alle 18 o un blocco di un mese.
  */
-const daTogliere = (e: Evento) => e.allDay || new Date(e.end).getTime() - new Date(e.start).getTime() >= 86400000;
+const daTogliere = (e: Evento) => e.allDay || new Date(e.end).getTime() - new Date(e.start).getTime() >= ORE_IN_ALTO * 3600000;
 
 export function eventiPerGriglia(eventi: Evento[], { secondari, ricerca, senzaTuttoIlGiorno, preparate }: OpzioniEventi): EventoGriglia[] {
   return eventi.filter((e) => eventoVisibile(e) && !(senzaTuttoIlGiorno && daTogliere(e)) && corrisponde(e, ricerca))

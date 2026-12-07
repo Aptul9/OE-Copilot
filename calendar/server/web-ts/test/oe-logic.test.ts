@@ -238,7 +238,7 @@ describe("eventi per la griglia", () => {
     expect(eventiPerGriglia(eventi, { secondari: new Set(), ricerca: "  bandpey " }).map((e) => e.id)).toEqual(["4"]);
     expect(eventiPerGriglia(eventi, { secondari: new Set(), ricerca: "zzzz" })).toEqual([]);
   });
-  it("senzaTuttoIlGiorno toglie i giorni interi (anche Occupato) e gli eventi che durano un giorno o più, non le riunioni con l'orario", () => {
+  it("senzaTuttoIlGiorno toglie quello che starebbe in cima: i giorni interi (anche Occupato) e gli eventi da ORE_IN_ALTO ore in su", () => {
     const eventi = [
       ev({ id: "riunione" }),
       ev({ id: "intero", allDay: true, start: "2026-10-12", end: "2026-10-13" }),
@@ -246,14 +246,16 @@ describe("eventi per la griglia", () => {
       ev({ id: "blocco-di-un-mese", start: "2026-10-19T14:45:00", end: "2026-11-30T09:20:00" }),
       ev({ id: "un-giorno-con-orario", start: "2026-10-12T00:00:00", end: "2026-10-13T00:00:00" }),
       ev({ id: "quasi-un-giorno", start: "2026-10-12T00:00:00", end: "2026-10-12T23:59:00" }),
+      ev({ id: "ooo-dalle-9-alle-18", start: "2026-12-07T09:00:00", end: "2026-12-07T18:00:00" }),
       ev({ id: "riunione-lunga", start: "2026-10-29T17:00:00", end: "2026-10-29T21:30:00", occupato: true }),
+      ev({ id: "quasi-in-cima", start: "2026-10-29T09:00:00", end: "2026-10-29T12:59:00" }),
     ];
     const ids = (senzaTuttoIlGiorno?: boolean, ricerca = "") =>
       eventiPerGriglia(eventi, { secondari: new Set(), ricerca, senzaTuttoIlGiorno }).map((e) => e.id);
-    const tutti = ["riunione", "intero", "intero-occupato", "blocco-di-un-mese", "un-giorno-con-orario", "quasi-un-giorno", "riunione-lunga"];
+    const tutti = eventi.map((e) => e.id);
     expect(ids()).toEqual(tutti);
     expect(ids(false)).toEqual(tutti);
-    expect(ids(true)).toEqual(["riunione", "quasi-un-giorno", "riunione-lunga"]);
+    expect(ids(true)).toEqual(["riunione", "quasi-in-cima"]);
     expect(ids(true, "zzzz")).toEqual([]);
   });
   it("la ricerca guarda titolo, azienda, indirizzo, calendario, luogo e organizzatore", () => {

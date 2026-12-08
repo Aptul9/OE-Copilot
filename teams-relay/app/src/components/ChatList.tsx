@@ -87,7 +87,7 @@ export function ChatList({
     let rest = chats.filter((c) => !isSelf(c.name));
     if (filter === "unread") rest = rest.filter((c) => c.unread);
     if (filter === "mentions") rest = rest.filter((c) => c.mention || /@/.test(c.preview || ""));
-    if (!newestFirst) rest = [...rest].reverse();
+    if (!newestFirst) rest = rest.toReversed();
     let list = self && filter === "all" ? [self, ...rest] : rest;
     const q = query.trim().toLowerCase();
     if (q) list = list.filter((c) => c.name.toLowerCase().includes(q) || (c.preview || "").toLowerCase().includes(q));

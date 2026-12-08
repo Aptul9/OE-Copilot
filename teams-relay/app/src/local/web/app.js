@@ -397,11 +397,11 @@ function openSheet(m) {
   }
   if (m.mine && m.deleted) add("Undo delete", () => act("Undo", { type: "undodelete", chat: current, mid: m.mid }));
   $("sheet-actions").replaceChildren(...actions);
-  $("sheet").hidden = false;
+  $("sheet").showModal();
 }
 
 function closeSheet() {
-  $("sheet").hidden = true;
+  $("sheet").close();
 }
 
 $("sheet-cancel").addEventListener("click", closeSheet);
@@ -413,7 +413,9 @@ $("compose-cancel").addEventListener("click", () => {
   keepBottom(autosize);
 });
 
+// field-sizing: content grows the box by itself; the height is set by hand only where it is missing
 function autosize() {
+  if (CSS.supports("field-sizing", "content")) return;
   const t = $("text");
   t.style.height = "auto";
   t.style.height = `${t.scrollHeight}px`;
@@ -563,7 +565,7 @@ $("menu-btn").addEventListener("click", () => {
       "danger",
     ),
   );
-  $("sheet").hidden = false;
+  $("sheet").showModal();
 });
 
 // ---- start

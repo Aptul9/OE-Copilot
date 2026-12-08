@@ -176,7 +176,7 @@ export function DialogoAccount({ modo, aperto, onChiudi, accesso2fa = "off" }: P
       const i = oe.calendari.findIndex((c) => c.id === idCasella(a));
       return i < 0 ? Number.MAX_SAFE_INTEGER : i;
     };
-    return [...(caselle ?? [])].sort((a, b) => pos(a.account) - pos(b.account));
+    return (caselle ?? []).toSorted((a, b) => pos(a.account) - pos(b.account));
   }, [caselle, oe.calendari]);
   const nomeDi = (c: CasellaAccesso) => oe.calendari.find((x) => x.id === idCasella(c.account))?.alias || c.nome || c.account;
   const coloreDi = (c: CasellaAccesso) => oe.calendari.find((x) => x.id === idCasella(c.account))?.color ?? "#64748b";

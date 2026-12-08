@@ -2,6 +2,10 @@
 {
 	http_port 80
 	https_port {$HTTPS_PORT:443}
+	servers {
+		# compose publishes TCP only: no HTTP/3 to advertise to browsers
+		protocols h1 h2
+	}
 }
 
 # EverID sign-in in front of the pages: everid/off.caddy or everid/on.caddy, by EVERID_MODE (.env). Any other value is
@@ -11,6 +15,15 @@ import everid/{$EVERID_MODE:off}.caddy
 {$DOMAIN} {
 	# Drop client identity headers before any route runs.
 	request_header -X-Authentik-*
+	# the app frames its own /desktop/: same-origin framing only
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+	}
+	# not on the desktop stream, whose files come from the browsers image as it serves them
+	@notdesktop not path /desktop/*
+	header @notdesktop X-Content-Type-Options nosniff
 	import everid_routes
 	# Pages check the web app session.
 	@pages path / /admin /settings /remote /login

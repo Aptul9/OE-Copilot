@@ -78,7 +78,7 @@ export function hourBounds(day: string, zone: string): number[] {
 // polls), else until its last poll, the rest being no data; the newest one runs until now while it is fresh. Stretches
 // of one status that touch are joined.
 export function joinStretches(stretches: readonly Stretch[], gap: number, now: number): Stretch[] {
-  const s = [...stretches].sort((a, b) => a[0] - b[0]);
+  const s = stretches.toSorted((a, b) => a[0] - b[0]);
   const out: Stretch[] = [];
   s.forEach(([since, until, status], i) => {
     const next = s[i + 1];

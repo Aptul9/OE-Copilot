@@ -111,11 +111,13 @@ button:disabled { opacity: .5; cursor: default; }
 .context span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .compose-row { display: flex; gap: 8px; align-items: flex-end; }
 .compose-row textarea {
-  flex: 1; resize: none; font: inherit; padding: 10px 12px; max-height: 40vh;
+  flex: 1; resize: none; font: inherit; padding: 10px 12px; min-width: 0; max-height: 40vh; field-sizing: content;
   border: 1px solid var(--line); border-radius: 12px; background: var(--bg); color: var(--text);
 }
 
-.sheet { position: fixed; inset: 0; background: rgb(0 0 0 / .35); display: flex; align-items: flex-end; z-index: 10; }
+.sheet { inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; overscroll-behavior: contain; }
+.sheet[open] { display: flex; align-items: flex-end; }
+.sheet::backdrop { background: rgb(0 0 0 / .35); overflow: hidden; overscroll-behavior: contain; }
 .sheet-panel {
   width: 100%; background: var(--surface); border-radius: 18px 18px 0 0; padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
   display: grid; gap: 12px; max-width: 560px; margin: 0 auto;

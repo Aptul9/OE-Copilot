@@ -227,7 +227,13 @@ async fn handle(l: &Rc<Light>, reads: &Reads, cmd: &PendingCommand) -> R<Option<
             }
             if !save_chat(l, chat).await? {
                 let denied = l.list.borrow().ids.get(chat).is_some_and(|id| l.chatsvc.denied(id));
-                return Ok(Some(open_failed(l, cmd.id, if denied { "no-access" } else { "unreadable" })));
+                if !denied {
+                    return Ok(Some(open_failed(l, cmd.id, "unreadable")));
+                }
+                // read all the same: in the app and on Teams, as Teams marks it when it shows the chat
+                let (l2, c2) = (l.clone(), chat.to_string());
+                tokio::task::spawn_local(crate::push::notify::keep_slot(async move { mark_read(&l2, &c2).await }));
+                return Ok(Some(open_failed(l, cmd.id, "no-access")));
             }
             l.store.set_state(key::ACTIVE_CHAT, chat);
             let (l2, c2) = (l.clone(), chat.to_string());

@@ -103,6 +103,18 @@ describe("a chat opening in Teams", () => {
     await until("Opening in Teams", false);
   });
 
+  it("shows a chat the account is no longer in read only, with no Try again", async () => {
+    await expect.poll(() => asked.length).toBe(1);
+    await setView(saved, { id: 41, status: "failed", reason: "no-access" });
+    await until("You are no longer in this chat");
+    await until("saved at the last visit");
+    expect(await page.getByRole("button", { name: "Try again" }).count()).toBe(0);
+    const box = page.getByRole("textbox", { name: "Message" });
+    await expect.poll(() => box.isDisabled()).toBe(true);
+    expect(await box.getAttribute("placeholder")).toBe("You cannot send messages: you are not a member of this chat");
+    expect(errors).toEqual([]);
+  });
+
   it("gives the reason of each failed open, and a generic one for an open that got no answer", async () => {
     await expect.poll(() => asked.length).toBe(1);
     const reasons: [OpenStatus["reason"], string][] = [

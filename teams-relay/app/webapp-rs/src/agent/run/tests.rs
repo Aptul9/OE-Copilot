@@ -309,6 +309,7 @@ fn an_open_of_a_chat_chatsvc_refuses_fails_as_no_access_and_keeps_the_saved_mess
         let id = w.l.store.enqueue("open", "Person anna", "");
         w.commands().await;
         assert_eq!(w.l.store.command_status(id).as_deref(), Some("done"));
+        settle().await;
         // the account left the meeting of another organization: chatsvc keeps its messages from it
         w.on(|s| (s.method == "GET" && s.url.contains("19%3Aanna") && s.url.contains("/messages?")).then(|| response(403, &[], r#"{"errorCode":209}"#)));
         let id = w.l.store.enqueue("open", "Person anna", "");
@@ -316,6 +317,18 @@ fn an_open_of_a_chat_chatsvc_refuses_fails_as_no_access_and_keeps_the_saved_mess
         assert_eq!(w.l.store.command_status(id).as_deref(), Some("failed"));
         assert_eq!(w.l.store.get_state(&crate::state::cmd_result_key(id)), r#"{"reason":"no-access"}"#);
         assert_eq!(w.l.store.messages("Person anna").len(), 1);
+        // read all the same, on Teams past the messages it no longer gives (the removal of the account among them)
+        settle().await;
+        let marks: Vec<String> = w
+            .requests("consumptionhorizon")
+            .iter()
+            .filter(|s| s.method == "PUT")
+            .map(|s| s.json()["consumptionhorizon"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(marks.len(), 2);
+        assert!(marks[0].starts_with("1793690000000;"));
+        let at: i64 = marks[1].split(';').next().unwrap_or("").parse().expect("mid");
+        assert!(at > now_ms() - 60_000, "{}", marks[1]);
         // another failure of the service stays unreadable
         w.on(|s| (s.method == "GET" && s.url.contains("19%3Aanna") && s.url.contains("/messages?")).then(|| response(500, &[], "{}")));
         let id = w.l.store.enqueue("open", "Person anna", "");

@@ -102,8 +102,12 @@ async fn open(a: &Rc<Agent>, c: &PendingCommand) -> &'static str {
     }
     a.store.set_state(key::ACTIVE_CHAT, chat);
     if !jobs::save_open_chat(a, chat).await {
-        let denied = a.auth.cached(chat).is_some_and(|conv| a.chatsvc.denied(&conv));
-        return failed_with(a, c.id, if denied { "no-access" } else { "unreadable" });
+        if !a.auth.cached(chat).is_some_and(|conv| a.chatsvc.denied(&conv)) {
+            return failed_with(a, c.id, "unreadable");
+        }
+        let (a1, c1) = (a.clone(), chat.to_string());
+        tokio::task::spawn_local(async move { jobs::mark_read_via_api(&a1, &c1).await });
+        return failed_with(a, c.id, "no-access");
     }
     "done"
 }

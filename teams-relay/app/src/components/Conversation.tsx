@@ -265,6 +265,10 @@ export function Conversation({
             : "failed"
         : "opening";
   const whyNot = mine?.error ?? reasonText(open);
+  // a chat the account is no longer in (a meeting of another organization it left): read only, as Teams shows it
+  const noAccess = openState === "failed" && !mine?.error && open?.reason === "no-access";
+  const locked = stopped || noAccess;
+  const lockedText = noAccess ? "You cannot send messages: you are not a member of this chat" : stoppedText;
 
   // a pending message that never shows up on Teams turns into "Not sent"
   useEffect(() => {
@@ -751,7 +755,7 @@ export function Conversation({
         const f = e.dataTransfer.files[0];
         if (!f) return;
         e.preventDefault();
-        if (stopped) toast.error(stoppedText);
+        if (locked) toast.error(lockedText);
         else pickImage(f);
       }}
     >
@@ -798,10 +802,10 @@ export function Conversation({
 
       {(openState === "failed" || (openState === "opening" && !loading)) && (
         <div
-          role={openState === "failed" ? "alert" : "status"}
+          role={openState === "failed" && !noAccess ? "alert" : "status"}
           className={cn(
             "flex shrink-0 items-center gap-2 border-b px-3 py-1.5 text-xs md:px-6",
-            openState === "failed" ? "bg-destructive/10 text-destructive" : "bg-muted/60 text-muted-foreground",
+            openState === "failed" && !noAccess ? "bg-destructive/10 text-destructive" : "bg-muted/60 text-muted-foreground",
           )}
         >
           {openState === "opening" ? (
@@ -809,13 +813,15 @@ export function Conversation({
               <Spinner className="size-3.5 shrink-0" />
               <span>Opening in Teams… showing the messages saved at your last visit.</span>
             </>
+          ) : noAccess ? (
+            <span className="min-w-0 flex-1">
+              <span className="font-medium">You are no longer in this chat.</span> {whyNot}
+              {messages.length ? " Showing the messages saved at your last visit." : ""}
+            </span>
           ) : (
             <>
               <span className="min-w-0 flex-1">
-                <span className="font-medium">
-                  {!mine?.error && open?.reason === "no-access" ? "You are no longer in this chat." : "Teams did not open this chat."}
-                </span>{" "}
-                {whyNot}
+                <span className="font-medium">Teams did not open this chat.</span> {whyNot}
                 {messages.length ? " Showing the messages saved at your last visit." : ""}
               </span>
               <Button variant="link" size="xs" className="h-auto shrink-0 p-0 text-xs" onClick={() => setAsks((n) => n + 1)}>
@@ -969,7 +975,7 @@ export function Conversation({
                   size="icon"
                   className="size-9 shrink-0 rounded-xl text-muted-foreground"
                   onClick={() => fileRef.current?.click()}
-                  disabled={stopped || !!reply || !!editMid}
+                  disabled={locked || !!reply || !!editMid}
                   aria-label="Attach an image"
                 >
                   <ImagePlusIcon />
@@ -990,8 +996,8 @@ export function Conversation({
             <textarea
               ref={taRef}
               rows={1}
-              placeholder={stopped ? stoppedText : `Message ${chat}`}
-              disabled={stopped}
+              placeholder={locked ? lockedText : `Message ${chat}`}
+              disabled={locked}
               aria-label="Message"
               enterKeyHint="send"
               value={text}
@@ -1036,7 +1042,7 @@ export function Conversation({
               size="icon"
               className="size-9 shrink-0 rounded-xl"
               onClick={() => void send()}
-              disabled={stopped || (!text.trim() && !(image && !reply && !editMid))}
+              disabled={locked || (!text.trim() && !(image && !reply && !editMid))}
               aria-label={editMid ? "Save edit" : "Send"}
             >
               {editMid ? <CheckIcon /> : <SendHorizontalIcon />}

@@ -636,10 +636,13 @@ impl ChatSvc {
         Ok(r.ok())
     }
 
-    /// The read mark of a conversation (consumption horizon) at its last message.
+    /// The read mark of a conversation (consumption horizon) at its last message; of a conversation the account is no
+    /// longer in, at now: its newest messages (the account's own removal among them) cannot be read, the mark still
+    /// can.
     pub async fn mark_read(&self, http: &Http, auth: &TeamsAuth, conv: &str, fallback_mid: Option<&str>) -> bool {
+        let denied = self.denied(conv);
         let run = async {
-            let mut last = self.last.borrow().get(conv).cloned();
+            let mut last = if denied { Some((now_ms().to_string(), String::new())) } else { self.last.borrow().get(conv).cloned() };
             if last.is_none() {
                 let r = self.call(http, auth, "GET", &format!("{}?view=msnp24Equivalent&pageSize=1", messages_url(auth, conv)), false, vec![], 10_000).await?;
                 if r.ok()

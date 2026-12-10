@@ -76,6 +76,7 @@ const REASONS: Record<OpenReason | CallReason, string> = {
   "not-listed": "Teams has no chat with this name in its list.",
   "not-shown": "Teams did not show the chat.",
   unreadable: "Teams showed it, but its messages could not be read.",
+  "no-access": "Teams lets only its members read it: a meeting of another organization keeps you in its chat only while you are in the meeting.",
   "not-one": "Only a 1:1 chat can be called.",
   "no-call": "Teams did not start the call: try again, or call from the remote Teams.",
 };

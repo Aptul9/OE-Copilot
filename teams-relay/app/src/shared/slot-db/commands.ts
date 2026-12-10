@@ -105,9 +105,10 @@ export type SentResult = z.infer<typeof SentResult>;
 export const OPEN_PROBLEMS = ["not-listed", "not-shown"] as const;
 export type OpenProblem = (typeof OPEN_PROBLEMS)[number];
 // Result of an open that failed, in the state row cmd_result:<id>: Teams signed out (nothing touched), the chat not
-// shown, or shown with messages that could not be read. An open that failed without one waited too long (Teams showed
+// shown, shown with messages that could not be read, or with messages Teams keeps from the account (no longer a member,
+// as after leaving a meeting of another organization). An open that failed without one waited too long (Teams showed
 // no chat list for 2 minutes) or was cut by a restart of the agent.
-export const OPEN_REASONS = ["signed-out", ...OPEN_PROBLEMS, "unreadable"] as const;
+export const OPEN_REASONS = ["signed-out", ...OPEN_PROBLEMS, "unreadable", "no-access"] as const;
 export type OpenReason = (typeof OPEN_REASONS)[number];
 export const OpenResult = z.object({ reason: z.enum(OPEN_REASONS) });
 export type OpenResult = z.infer<typeof OpenResult>;

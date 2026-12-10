@@ -54,7 +54,7 @@ const APP_STATUS: fn(&str) -> &str = |s| match s {
 /// Ids that Teams gave: an item saved without one has its place as id (x0, x1...).
 pub const HAS_TEAMS_ID: &str = "id NOT GLOB 'x[0-9]*'";
 pub const CALL_LOG_SIZE: i64 = 50;
-pub const OPEN_REASONS: [&str; 4] = ["signed-out", "not-listed", "not-shown", "unreadable"];
+pub const OPEN_REASONS: [&str; 5] = ["signed-out", "not-listed", "not-shown", "unreadable", "no-access"];
 
 impl SlotReader {
     pub fn open(file: &std::path::Path) -> Res<Self> {

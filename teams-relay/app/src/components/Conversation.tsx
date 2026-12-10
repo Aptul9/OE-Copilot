@@ -812,7 +812,10 @@ export function Conversation({
           ) : (
             <>
               <span className="min-w-0 flex-1">
-                <span className="font-medium">Teams did not open this chat.</span> {whyNot}
+                <span className="font-medium">
+                  {!mine?.error && open?.reason === "no-access" ? "You are no longer in this chat." : "Teams did not open this chat."}
+                </span>{" "}
+                {whyNot}
                 {messages.length ? " Showing the messages saved at your last visit." : ""}
               </span>
               <Button variant="link" size="xs" className="h-auto shrink-0 p-0 text-xs" onClick={() => setAsks((n) => n + 1)}>

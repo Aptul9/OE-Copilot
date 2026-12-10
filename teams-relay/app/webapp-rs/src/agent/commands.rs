@@ -226,7 +226,8 @@ async fn handle(l: &Rc<Light>, reads: &Reads, cmd: &PendingCommand) -> R<Option<
                 return Ok(Some(open_failed(l, cmd.id, "not-listed")));
             }
             if !save_chat(l, chat).await? {
-                return Ok(Some(open_failed(l, cmd.id, "unreadable")));
+                let denied = l.list.borrow().ids.get(chat).is_some_and(|id| l.chatsvc.denied(id));
+                return Ok(Some(open_failed(l, cmd.id, if denied { "no-access" } else { "unreadable" })));
             }
             l.store.set_state(key::ACTIVE_CHAT, chat);
             let (l2, c2) = (l.clone(), chat.to_string());

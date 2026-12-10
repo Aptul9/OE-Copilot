@@ -300,6 +300,31 @@ fn opens_a_chat_through_chatsvc_and_marks_it_read() {
 }
 
 #[test]
+fn an_open_of_a_chat_chatsvc_refuses_fails_as_no_access_and_keeps_the_saved_messages() {
+    run(async {
+        let w = World::new(&[]);
+        *w.chats.borrow_mut() = vec![one_to_one("19:anna@unq.gbl.spaces", "anna", "hello", 1, true)];
+        read_list(&w.l).await;
+        w.on(chatsvc(json!([{ "id": "1793690000000", "messagetype": "RichText/Html", "content": "<p>hello</p>", "imdisplayname": "Person anna", "from": format!("https://x/contacts/{}", mri("anna")) }])));
+        let id = w.l.store.enqueue("open", "Person anna", "");
+        w.commands().await;
+        assert_eq!(w.l.store.command_status(id).as_deref(), Some("done"));
+        // the account left the meeting of another organization: chatsvc keeps its messages from it
+        w.on(|s| (s.method == "GET" && s.url.contains("19%3Aanna") && s.url.contains("/messages?")).then(|| response(403, &[], r#"{"errorCode":209}"#)));
+        let id = w.l.store.enqueue("open", "Person anna", "");
+        w.commands().await;
+        assert_eq!(w.l.store.command_status(id).as_deref(), Some("failed"));
+        assert_eq!(w.l.store.get_state(&crate::state::cmd_result_key(id)), r#"{"reason":"no-access"}"#);
+        assert_eq!(w.l.store.messages("Person anna").len(), 1);
+        // another failure of the service stays unreadable
+        w.on(|s| (s.method == "GET" && s.url.contains("19%3Aanna") && s.url.contains("/messages?")).then(|| response(500, &[], "{}")));
+        let id = w.l.store.enqueue("open", "Person anna", "");
+        w.commands().await;
+        assert_eq!(w.l.store.get_state(&crate::state::cmd_result_key(id)), r#"{"reason":"unreadable"}"#);
+    });
+}
+
+#[test]
 fn an_open_chat_marks_its_unread_activity_items_read_on_teams() {
     run(async {
         let w = World::new(&[]);

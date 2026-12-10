@@ -183,6 +183,9 @@ pub struct ChatSvc {
     last: RefCell<HashMap<String, (String, String)>>,
     /// messages just sent, edited or deleted, shown at once before the service has them
     optimistic: RefCell<HashMap<String, Patch>>,
+    /// conversations the service refused to read (403): the account is not in them any more, as after leaving a meeting
+    /// of another organization
+    denied: RefCell<HashSet<String>>,
 }
 
 fn headers(auth: &TeamsAuth, json_body: bool) -> Vec<(&'static str, String)> {
@@ -242,6 +245,11 @@ impl ChatSvc {
         self.refused.borrow().contains(token)
     }
 
+    /// The last read of the conversation was refused: the account is not one of its members.
+    pub fn denied(&self, conv: &str) -> bool {
+        self.denied.borrow().contains(conv)
+    }
+
     fn mine(auth: &TeamsAuth, conv: &str, from: &str) -> bool {
         conv == "48:notes" || auth.oid.as_deref().is_some_and(|o| !o.is_empty() && from.to_lowercase().contains(&o.to_lowercase()))
     }
@@ -266,6 +274,13 @@ impl ChatSvc {
     async fn fetch(&self, http: &Http, auth: &TeamsAuth, conv: &str, read_by: &dyn Fn(&[String]) -> HashMap<String, Value>) -> R<Option<Vec<SavedMessage>>> {
         let url = format!("{}?view=msnp24Equivalent&pageSize=50", messages_url(auth, conv));
         let r = self.call(http, auth, "GET", &url, false, vec![], 12_000).await?;
+        if r.status == 403 {
+            if self.denied.borrow_mut().insert(conv.to_string()) {
+                warn("chatsvc", "messages refused: not a member of the conversation", &[("convId", conv.into())]);
+            }
+            return Ok(None);
+        }
+        self.denied.borrow_mut().remove(conv);
         if !r.ok() {
             return Ok(None);
         }

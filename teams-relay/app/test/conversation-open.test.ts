@@ -109,6 +109,7 @@ describe("a chat opening in Teams", () => {
       ["signed-out", "Teams is signed out"],
       ["not-shown", "Teams did not show the chat"],
       ["unreadable", "its messages could not be read"],
+      ["no-access", "Teams lets only its members read it"],
       [undefined, "Teams did not get to it in time"],
     ];
     for (const [reason, text] of reasons) {

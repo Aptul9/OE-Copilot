@@ -5,17 +5,17 @@
 //! A supervisor task owns the socket and connects again, with the same epid, when it ends, goes silent or is refused.
 
 use super::{Fail, R};
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::stream::SplitStream;
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
-use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// The version the Teams web build of the pinned artifacts reports (tc of the connect URL).
@@ -225,6 +225,14 @@ fn read_token(token: &RwLock<String>) -> String {
     token.read().map(|t| t.clone()).unwrap_or_default()
 }
 
+/// Frames queued for the writer of one socket; a socket that lets more pile up is replaced.
+const WRITE_BACKLOG: usize = 256;
+
+/// A socket as the supervisor uses it, a trait so that tests can supply their own.
+trait Wire: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Unpin + Send + 'static {}
+
+impl<T> Wire for T where T: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Unpin + Send + 'static {}
+
 /// What the supervisor and the handle share: the socket answers go to, and the ids of the frames sent.
 struct Shared {
     current: Mutex<Current>,
@@ -235,7 +243,7 @@ struct Shared {
 /// The socket now: its generation, its writer (none between two sockets), the surl it connected with.
 struct Current {
     generation: u64,
-    out: Option<mpsc::UnboundedSender<String>>,
+    out: Option<mpsc::Sender<String>>,
     surl: String,
 }
 
@@ -256,17 +264,17 @@ pub struct Trouter {
 }
 
 /// A socket that reached trouter.connected, with the token it authenticated with.
-struct Ready {
-    socket: Socket,
+struct Ready<S> {
+    socket: S,
     surl: String,
     token: String,
 }
 
 /// A socket in service: what the supervisor reads and writes.
-struct Session {
-    read: SplitStream<Socket>,
-    out: mpsc::UnboundedSender<String>,
-    writer: tokio::task::JoinHandle<()>,
+struct Session<S> {
+    read: SplitStream<S>,
+    out: mpsc::Sender<String>,
+    writer: tokio::task::JoinHandle<Option<Failure>>,
 }
 
 enum End {
@@ -289,28 +297,42 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|v| *v).await;
 }
 
-async fn writer(mut write: SplitSink<Socket, Message>, mut queue: mpsc::UnboundedReceiver<String>) {
+/// Queues a frame for the writer; a writer that is `WRITE_BACKLOG` frames behind ends the socket.
+fn push(out: &mpsc::Sender<String>, frame: String) -> Result<(), Failure> {
+    match out.try_send(frame) {
+        Err(mpsc::error::TrySendError::Full(_)) => Err(Failure::Error("write backlog".into())),
+        _ => Ok(()),
+    }
+}
+
+/// Writes the queue to the socket; None at its end, the failure when a write fails or takes longer than `deadline`.
+async fn writer<W: Sink<Message, Error = WsError> + Unpin>(mut write: W, mut queue: mpsc::Receiver<String>, deadline: Duration) -> Option<Failure> {
     while let Some(f) = queue.recv().await {
         let close = f == "0::";
-        if write.send(Message::Text(f.into())).await.is_err() || close {
-            break;
+        match tokio::time::timeout(deadline, write.send(Message::Text(f.into()))).await {
+            Err(_) => return Some(Failure::Error("write stalled".into())),
+            Ok(Err(e)) => return Some(failure_of(&e)),
+            Ok(Ok(())) if close => break,
+            Ok(Ok(())) => {}
         }
     }
-    let _ = write.close().await;
+    let _ = tokio::time::timeout(deadline, write.close()).await;
+    None
 }
 
 impl Supervisor {
-    async fn run(mut self, first: Ready) {
+    async fn run(mut self, first: Ready<Socket>) {
         let mut pending = Some(first);
         let mut generation = 0u64;
         let mut step = 0usize;
-        let mut rejected: Option<String> = None;
+        // the token the service refused: it is not sent again, the supervisor waits for another one
+        let mut refused: Option<String> = None;
         loop {
             let (failure, used) = match pending.take() {
                 Some(ready) => {
                     generation += 1;
                     step = 0;
-                    rejected = None;
+                    refused = None;
                     let used = ready.token.clone();
                     let session = self.install(ready, generation);
                     if generation > 1 {
@@ -337,19 +359,20 @@ impl Supervisor {
                     }
                 }
             };
-            let unauthorized = matches!(failure, Failure::Unauthorized);
-            // a token the service refused is reported once: the worker refreshes it, and the same one is not asked for again
-            let report = !unauthorized || rejected.as_deref() != Some(used.as_str());
-            if unauthorized {
-                rejected = Some(used.clone());
+            if matches!(failure, Failure::Unauthorized) {
+                refused = Some(used);
             }
             let wait = self.timing.backoff.get(step.min(self.timing.backoff.len().saturating_sub(1))).copied().unwrap_or(Duration::from_secs(1));
             step += 1;
-            if report {
-                let _ = self.links.send(Link::Lost { reason: failure.reason(), retry_in: wait });
-            }
-            if self.sleep(wait).await || (unauthorized && self.token_changed(&used).await) {
+            let _ = self.links.send(Link::Lost { reason: failure.reason(), retry_in: wait });
+            if self.sleep(wait).await {
                 break;
+            }
+            if let Some(r) = &refused {
+                if self.token_changed(r).await {
+                    break;
+                }
+                refused = None;
             }
         }
         self.shared.current().out = None;
@@ -364,11 +387,10 @@ impl Supervisor {
         }
     }
 
-    /// Waits, for at most the silence limit, until the token is not the refused one any more; true when stopped.
+    /// Waits until the token is not the refused one any more; true when stopped first.
     async fn token_changed(&mut self, refused: &str) -> bool {
         let poll = self.timing.backoff.first().copied().unwrap_or(Duration::from_secs(1)).min(Duration::from_millis(250));
-        let deadline = Instant::now() + self.timing.silence;
-        while read_token(&self.token) == refused && Instant::now() < deadline {
+        while read_token(&self.token) == refused {
             if self.sleep(poll).await {
                 return true;
             }
@@ -376,16 +398,16 @@ impl Supervisor {
         false
     }
 
-    fn install(&self, ready: Ready, generation: u64) -> Session {
+    fn install<S: Wire>(&self, ready: Ready<S>, generation: u64) -> Session<S> {
         let (write, read) = ready.socket.split();
-        let (out, queue) = mpsc::unbounded_channel::<String>();
-        let writer = tokio::spawn(writer(write, queue));
+        let (out, queue) = mpsc::channel::<String>(WRITE_BACKLOG);
+        let writer = tokio::spawn(writer(write, queue, self.timing.connect));
         *self.shared.current() = Current { generation, out: Some(out.clone()), surl: ready.surl };
         Session { read, out, writer }
     }
 
-    /// One socket until it is lost or the supervisor is stopped.
-    async fn session(&mut self, mut s: Session, generation: u64) -> End {
+    /// One socket until it is lost or the supervisor is stopped; a writer that fails or stalls ends it as well.
+    async fn session<S: Wire>(&mut self, mut s: Session<S>, generation: u64) -> End {
         let mut tick = tokio::time::interval(self.timing.ping);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
@@ -394,11 +416,14 @@ impl Supervisor {
             tokio::select! {
                 biased;
                 _ = stopped(&mut self.stop) => break End::Stopped,
+                done = &mut s.writer => break End::Lost(done.ok().flatten().unwrap_or(Failure::Closed)),
                 _ = tick.tick() => {
                     if last_frame.elapsed() > self.timing.silence {
                         break End::Lost(Failure::Silent);
                     }
-                    let _ = s.out.send(self.shared.ping());
+                    if let Err(f) = push(&s.out, self.shared.ping()) {
+                        break End::Lost(f);
+                    }
                 }
                 m = s.read.next() => {
                     last_frame = Instant::now();
@@ -406,7 +431,7 @@ impl Supervisor {
                         None | Some(Ok(Message::Close(_))) => break End::Lost(Failure::Closed),
                         Some(Err(e)) => break End::Lost(failure_of(&e)),
                         Some(Ok(Message::Text(t))) => {
-                            if let Some(f) = self.on_frame(&s.out, generation, t.as_str()) {
+                            if let Err(f) = self.on_frame(&s.out, generation, t.as_str()) {
                                 break End::Lost(f);
                             }
                         }
@@ -416,7 +441,7 @@ impl Supervisor {
             }
         };
         if matches!(end, End::Stopped) {
-            let _ = s.out.send("0::".into());
+            let _ = s.out.try_send("0::".into());
             let _ = tokio::time::timeout(Duration::from_secs(1), &mut s.writer).await;
         }
         self.shared.current().out = None;
@@ -424,30 +449,28 @@ impl Supervisor {
         end
     }
 
-    /// A frame of the socket: answered where it asks for it, a request passed on; Some when the socket is over.
-    fn on_frame(&self, out: &mpsc::UnboundedSender<String>, generation: u64, text: &str) -> Option<Failure> {
+    /// A frame of the socket: answered where it asks for it, a request passed on; Err when the socket is over.
+    fn on_frame(&self, out: &mpsc::Sender<String>, generation: u64, text: &str) -> Result<(), Failure> {
         match parse_frame(text) {
-            Frame::Heartbeat => {
-                let _ = out.send("2::".into());
-            }
-            Frame::Close => return Some(Failure::Closed),
+            Frame::Heartbeat => push(out, "2::".into())?,
+            Frame::Close => return Err(Failure::Closed),
             Frame::Event { ack, name, arg } => {
                 if name == "trouter.unauthorized" {
-                    return Some(Failure::Unauthorized);
+                    return Err(Failure::Unauthorized);
                 }
                 if name == "trouter.message_loss" {
                     let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
-                    let _ = out.send(format!("5:{id}+::{}", json!({ "name": "trouter.processed_message_loss", "args": [arg] })));
+                    push(out, format!("5:{id}+::{}", json!({ "name": "trouter.processed_message_loss", "args": [arg] })))?;
                 }
                 if let Some(id) = ack {
-                    let _ = out.send(format!("6:::{id}+[]"));
+                    push(out, format!("6:::{id}+[]"))?;
                 }
             }
             Frame::Request(v) => {
                 let headers = v["headers"].as_object().cloned().unwrap_or_default();
-                let gzip = headers.iter().any(|(k, h)| {
-                    k.eq_ignore_ascii_case("X-Microsoft-Skype-Content-Encoding") && h.as_str().is_some_and(|s| s.eq_ignore_ascii_case("gzip"))
-                });
+                let gzip = headers
+                    .iter()
+                    .any(|(k, h)| k.eq_ignore_ascii_case("X-Microsoft-Skype-Content-Encoding") && h.as_str().is_some_and(|s| s.eq_ignore_ascii_case("gzip")));
                 let body = decode_body(v["body"].as_str().unwrap_or(""), gzip).unwrap_or_default();
                 let _ = self.requests.send(Request {
                     id: v["id"].as_u64().unwrap_or(0),
@@ -461,7 +484,7 @@ impl Supervisor {
             }
             _ => {}
         }
-        None
+        Ok(())
     }
 }
 
@@ -480,7 +503,11 @@ impl Trouter {
         base.host_str().ok_or_else(|| Fail::Other("trouter host".into()))?;
         let used = read_token(&token);
         let (socket, surl) = connect_once(&base, epid, &used, &timing).await.map_err(|f| Fail::Other(format!("trouter: {}", f.reason())))?;
-        let shared = Arc::new(Shared { current: Mutex::new(Current { generation: 0, out: None, surl: surl.clone() }), next: AtomicU64::new(1), ended: AtomicBool::new(false) });
+        let shared = Arc::new(Shared {
+            current: Mutex::new(Current { generation: 0, out: None, surl: surl.clone() }),
+            next: AtomicU64::new(1),
+            ended: AtomicBool::new(false),
+        });
         let (requests_tx, requests) = mpsc::unbounded_channel();
         let (links_tx, links) = mpsc::unbounded_channel();
         let (stop_tx, stop) = watch::channel(false);
@@ -501,8 +528,8 @@ impl Trouter {
             return;
         }
         if let Some(out) = &current.out {
-            let _ = out.send(answer_frame(req, status, body));
-            let _ = out.send(self.shared.ping());
+            let _ = out.try_send(answer_frame(req, status, body));
+            let _ = out.try_send(self.shared.ping());
         }
     }
 
@@ -536,6 +563,8 @@ pub fn registration(endpoint: &str, surl: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request as Req, Response as Resp};
 
     #[test]
@@ -588,6 +617,7 @@ mod tests {
     }
 
     /// A local Trouter: `script` gets each connection with its number from 1 and the tokens it authenticated with.
+    #[allow(clippy::result_large_err)]
     async fn fake<F, Fut>(script: F) -> Fake
     where
         F: Fn(u32, Ws, Log) -> Fut + Send + Sync + 'static,
@@ -652,7 +682,12 @@ mod tests {
     }
 
     fn quick() -> Timing {
-        Timing { ping: Duration::from_millis(100), silence: Duration::from_millis(300), backoff: vec![Duration::from_millis(10)], connect: Duration::from_secs(2) }
+        Timing {
+            ping: Duration::from_millis(100),
+            silence: Duration::from_millis(300),
+            backoff: vec![Duration::from_millis(10)],
+            connect: Duration::from_secs(2),
+        }
     }
 
     fn token(t: &str) -> Arc<RwLock<String>> {
@@ -791,29 +826,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_token_is_reported_once_and_not_hammered() {
-        let fake = fake(|n, mut ws, tokens| async move {
-            if !handshake(&mut ws, &tokens).await {
-                return;
-            }
-            if n == 1 {
-                connected(&mut ws, n).await;
-            } else {
-                let _ = ws.send(Message::Text(r#"5:::{"name":"trouter.unauthorized"}"#.into())).await;
-            }
-            let _ = ws.close(None).await;
-        })
-        .await;
-        let (_t, _requests, mut links) = Trouter::start(&fake.url, "ep-1", token("old"), quick()).await.expect("start");
-        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "closed"));
-        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "unauthorized"));
-        assert!(tokio::time::timeout(Duration::from_millis(700), links.recv()).await.is_err(), "the same refused token was reported again");
-        let attempts = fake.uris.lock().expect("uris").len();
-        assert!((3..=5).contains(&attempts), "{attempts} connections in 700 ms");
-        assert!(fake.tokens.lock().expect("tokens").iter().all(|t| t == "old"));
-    }
-
-    #[tokio::test]
     async fn the_first_connect_failure_is_returned() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}/v4/a", listener.local_addr().expect("addr"));
@@ -878,11 +890,174 @@ mod tests {
         assert!(t.alive() && requests.try_recv().is_err());
     }
 
+    /// A server that refuses the token of its second connection, closes the first and keeps the others.
+    async fn refusing() -> Fake {
+        fake(|n, mut ws, tokens| async move {
+            if !handshake(&mut ws, &tokens).await {
+                return;
+            }
+            match n {
+                1 => {
+                    connected(&mut ws, n).await;
+                    let _ = ws.close(None).await;
+                }
+                2 => {
+                    let _ = ws.send(Message::Text(r#"5:::{"name":"trouter.unauthorized"}"#.into())).await;
+                    let _ = ws.close(None).await;
+                }
+                _ => {
+                    connected(&mut ws, n).await;
+                    hold(&mut ws, &Log::default()).await;
+                }
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_waits_for_a_new_one_and_recovers_late() {
+        let fake = refusing().await;
+        let shared = token("old");
+        let (_t, _requests, mut links) = Trouter::start(&fake.url, "ep-1", shared.clone(), quick()).await.expect("start");
+        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "closed"));
+        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "unauthorized"));
+        // many backoff steps and more than the silence limit: the refused token is neither sent nor reported again
+        assert!(tokio::time::timeout(Duration::from_millis(700), links.recv()).await.is_err(), "a link event while the token is refused");
+        assert_eq!(fake.uris.lock().expect("uris").len(), 2);
+        *shared.write().expect("token") = "new".into();
+        assert!(matches!(link(&mut links).await, Link::Up { reconnected: true, .. }));
+        assert_eq!(*fake.tokens.lock().expect("tokens"), ["old", "old", "new"]);
+    }
+
+    #[tokio::test]
+    async fn close_while_waiting_for_a_new_token_stops_the_supervisor() {
+        let fake = refusing().await;
+        let (t, _requests, mut links) = Trouter::start(&fake.url, "ep-1", token("old"), quick()).await.expect("start");
+        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "closed"));
+        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "unauthorized"));
+        t.close();
+        until("the supervisor ended", || !t.alive()).await;
+        assert_eq!(fake.uris.lock().expect("uris").len(), 2);
+    }
+
+    /// A socket the test drives: the peer's frames come from `peer`, and a stalled one never accepts a write.
+    struct Pipe {
+        peer: mpsc::UnboundedReceiver<Message>,
+        stalled: bool,
+    }
+
+    impl Stream for Pipe {
+        type Item = Result<Message, WsError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.peer.poll_recv(cx).map(|m| m.map(Ok))
+        }
+    }
+
+    impl Sink<Message> for Pipe {
+        type Error = WsError;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            if self.stalled { Poll::Pending } else { Poll::Ready(Ok(())) }
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: Message) -> Result<(), WsError> {
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn supervisor(timing: Timing) -> (Supervisor, mpsc::UnboundedReceiver<Request>, watch::Sender<bool>) {
+        let shared = Arc::new(Shared {
+            current: Mutex::new(Current { generation: 0, out: None, surl: String::new() }),
+            next: AtomicU64::new(1),
+            ended: AtomicBool::new(false),
+        });
+        let (requests, requests_rx) = mpsc::unbounded_channel();
+        let (links, _) = mpsc::unbounded_channel();
+        let (stop_tx, stop) = watch::channel(false);
+        let base = url::Url::parse("http://127.0.0.1:1/v4/a").expect("url");
+        (Supervisor { base, epid: "ep-1".into(), token: token("tok"), timing, shared, requests, links, stop }, requests_rx, stop_tx)
+    }
+
+    fn stalled(peer: mpsc::UnboundedReceiver<Message>) -> Ready<Pipe> {
+        Ready { socket: Pipe { peer, stalled: true }, surl: "https://s/v4/f/1/".into(), token: "tok".into() }
+    }
+
+    /// The peer sends a heartbeat every 5 ms until the test is over.
+    fn talker(peer: mpsc::UnboundedSender<Message>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while peer.send(Message::Text("2::".into())).is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_stalled_writer_ends_the_socket_while_the_peer_keeps_sending() {
+        let timing = Timing { connect: Duration::from_millis(150), silence: Duration::from_secs(60), ..quick() };
+        let (mut sup, mut requests, _stop) = supervisor(timing);
+        let (peer, rx) = mpsc::unbounded_channel();
+        peer.send(request_frame(7)).expect("peer");
+        let talking = talker(peer);
+        let t0 = Instant::now();
+        let session = sup.install(stalled(rx), 1);
+        let end = tokio::time::timeout(Duration::from_secs(2), sup.session(session, 1)).await.expect("the session ends");
+        assert!(matches!(end, End::Lost(f) if f.reason() == "error: write stalled"));
+        assert!(t0.elapsed() < Duration::from_secs(1), "stall found after {:?}", t0.elapsed());
+        assert_eq!(request(&mut requests).await.id, 7);
+        talking.abort();
+    }
+
+    #[tokio::test]
+    async fn a_backlog_for_a_stalled_writer_ends_the_socket() {
+        let timing = Timing { connect: Duration::from_secs(5), silence: Duration::from_secs(60), ..quick() };
+        let (mut sup, _requests, _stop) = supervisor(timing);
+        let (peer, rx) = mpsc::unbounded_channel();
+        for _ in 0..1000 {
+            peer.send(Message::Text("2::".into())).expect("peer");
+        }
+        let t0 = Instant::now();
+        let session = sup.install(stalled(rx), 1);
+        let end = tokio::time::timeout(Duration::from_secs(2), sup.session(session, 1)).await.expect("the session ends");
+        assert!(matches!(end, End::Lost(f) if f.reason() == "error: write backlog"));
+        assert!(t0.elapsed() < Duration::from_secs(1), "backlog found after {:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn close_is_not_blocked_by_a_stalled_writer() {
+        let timing = Timing { connect: Duration::from_secs(30), silence: Duration::from_secs(60), ..quick() };
+        let (mut sup, _requests, stop) = supervisor(timing);
+        let (peer, rx) = mpsc::unbounded_channel();
+        let talking = talker(peer);
+        let session = tokio::spawn(async move {
+            let s = sup.install(stalled(rx), 1);
+            sup.session(s, 1).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let t0 = Instant::now();
+        stop.send_replace(true);
+        let end = tokio::time::timeout(Duration::from_secs(3), session).await.expect("the session ends").expect("task");
+        assert!(matches!(end, End::Stopped));
+        assert!(t0.elapsed() < Duration::from_secs(2), "stopped after {:?}", t0.elapsed());
+        talking.abort();
+    }
+
     #[test]
     fn socket_url_keeps_scheme_port_and_epid() {
         let u = socket_url(&url::Url::parse("http://127.0.0.1:4567/v4/a").unwrap(), "ep-1", 42);
         assert!(u.starts_with("ws://127.0.0.1:4567/v4/c?tc="));
         assert!(u.contains("&epid=ep-1&") && u.contains("con_num=42_1"));
-        assert!(socket_url(&url::Url::parse("https://go-eu.trouter.teams.microsoft.com/v4/a").unwrap(), "e", 1).starts_with("wss://go-eu.trouter.teams.microsoft.com/v4/c?"));
+        assert!(
+            socket_url(&url::Url::parse("https://go-eu.trouter.teams.microsoft.com/v4/a").unwrap(), "e", 1)
+                .starts_with("wss://go-eu.trouter.teams.microsoft.com/v4/c?")
+        );
     }
 }

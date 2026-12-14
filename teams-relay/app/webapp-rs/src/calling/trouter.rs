@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
@@ -240,10 +240,12 @@ struct Shared {
     ended: AtomicBool,
 }
 
-/// The socket now: its generation, its writer (none between two sockets), the surl it connected with.
+/// The socket now: its generation, its writer (none between two sockets), the signal that its queue overflowed, the surl it
+/// connected with.
 struct Current {
     generation: u64,
     out: Option<mpsc::Sender<String>>,
+    backlog: Arc<Notify>,
     surl: String,
 }
 
@@ -274,6 +276,7 @@ struct Ready<S> {
 struct Session<S> {
     read: SplitStream<S>,
     out: mpsc::Sender<String>,
+    backlog: Arc<Notify>,
     writer: tokio::task::JoinHandle<Option<Failure>>,
 }
 
@@ -402,8 +405,9 @@ impl Supervisor {
         let (write, read) = ready.socket.split();
         let (out, queue) = mpsc::channel::<String>(WRITE_BACKLOG);
         let writer = tokio::spawn(writer(write, queue, self.timing.connect));
-        *self.shared.current() = Current { generation, out: Some(out.clone()), surl: ready.surl };
-        Session { read, out, writer }
+        let backlog = Arc::new(Notify::new());
+        *self.shared.current() = Current { generation, out: Some(out.clone()), backlog: backlog.clone(), surl: ready.surl };
+        Session { read, out, backlog, writer }
     }
 
     /// One socket until it is lost or the supervisor is stopped; a writer that fails or stalls ends it as well.
@@ -417,6 +421,7 @@ impl Supervisor {
                 biased;
                 _ = stopped(&mut self.stop) => break End::Stopped,
                 done = &mut s.writer => break End::Lost(done.ok().flatten().unwrap_or(Failure::Closed)),
+                _ = s.backlog.notified() => break End::Lost(Failure::Error("write backlog".into())),
                 _ = tick.tick() => {
                     if last_frame.elapsed() > self.timing.silence {
                         break End::Lost(Failure::Silent);
@@ -504,7 +509,7 @@ impl Trouter {
         let used = read_token(&token);
         let (socket, surl) = connect_once(&base, epid, &used, &timing).await.map_err(|f| Fail::Other(format!("trouter: {}", f.reason())))?;
         let shared = Arc::new(Shared {
-            current: Mutex::new(Current { generation: 0, out: None, surl: surl.clone() }),
+            current: Mutex::new(Current { generation: 0, out: None, backlog: Arc::new(Notify::new()), surl: surl.clone() }),
             next: AtomicU64::new(1),
             ended: AtomicBool::new(false),
         });
@@ -521,15 +526,19 @@ impl Trouter {
         self.shared.current().surl.clone()
     }
 
-    /// The answer to a request of the service, dropped when its socket is not the current one.
+    /// The answer to a request of the service, dropped when its socket is not the current one; a queue that is full
+    /// ends that socket.
     pub fn answer(&self, req: &Request, status: u16, body: &str) {
         let current = self.shared.current();
         if current.generation != req.generation {
             return;
         }
         if let Some(out) = &current.out {
-            let _ = out.try_send(answer_frame(req, status, body));
-            let _ = out.try_send(self.shared.ping());
+            let answer = out.try_send(answer_frame(req, status, body));
+            let ping = out.try_send(self.shared.ping());
+            if [answer, ping].iter().any(|r| matches!(r, Err(mpsc::error::TrySendError::Full(_)))) {
+                current.backlog.notify_one();
+            }
         }
     }
 
@@ -976,7 +985,7 @@ mod tests {
 
     fn supervisor(timing: Timing) -> (Supervisor, mpsc::UnboundedReceiver<Request>, watch::Sender<bool>) {
         let shared = Arc::new(Shared {
-            current: Mutex::new(Current { generation: 0, out: None, surl: String::new() }),
+            current: Mutex::new(Current { generation: 0, out: None, backlog: Arc::new(Notify::new()), surl: String::new() }),
             next: AtomicU64::new(1),
             ended: AtomicBool::new(false),
         });
@@ -1048,6 +1057,86 @@ mod tests {
         assert!(matches!(end, End::Stopped));
         assert!(t0.elapsed() < Duration::from_secs(2), "stopped after {:?}", t0.elapsed());
         talking.abort();
+    }
+
+    fn request_of(id: u64, generation: u64) -> Request {
+        Request {
+            id,
+            method: "POST".into(),
+            url: "/v4/f/x/call/progress/".into(),
+            headers: Map::new(),
+            body: String::new(),
+            generation,
+            received: Instant::now(),
+        }
+    }
+
+    /// A handle and a session on a stalled socket whose writer holds one frame; the peer stays silent.
+    async fn serving(generation: u64) -> (Trouter, tokio::task::JoinHandle<End>, mpsc::UnboundedSender<Message>) {
+        let timing = Timing { ping: Duration::from_secs(60), silence: Duration::from_secs(60), connect: Duration::from_secs(30), ..quick() };
+        let (mut sup, _requests, stop) = supervisor(timing);
+        let trouter = Trouter { shared: sup.shared.clone(), stop };
+        let (peer, rx) = mpsc::unbounded_channel();
+        let session = tokio::spawn(async move {
+            let s = sup.install(stalled(rx), generation);
+            sup.session(s, generation).await
+        });
+        until("the socket is installed", || trouter.shared.current().out.is_some()).await;
+        let out = trouter.shared.current().out.clone().expect("writer");
+        out.try_send("5:::{}".into()).expect("queue");
+        until("the writer holds a frame", || out.capacity() == WRITE_BACKLOG).await;
+        (trouter, session, peer)
+    }
+
+    /// Fills the queue of the current socket until `left` frames fit.
+    fn fill(t: &Trouter, left: usize) {
+        let out = t.shared.current().out.clone().expect("writer");
+        while out.capacity() > left {
+            out.try_send("5:::{}".into()).expect("queue");
+        }
+    }
+
+    async fn ended_by_backlog(session: tokio::task::JoinHandle<End>) {
+        let end = tokio::time::timeout(Duration::from_secs(1), session).await.expect("the session ends at once").expect("task");
+        assert!(matches!(end, End::Lost(f) if f.reason() == "error: write backlog"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_does_not_fit_ends_the_socket_at_once() {
+        let (t, session, _peer) = serving(1).await;
+        fill(&t, 0);
+        t.answer(&request_of(5, 1), 200, "x");
+        ended_by_backlog(session).await;
+    }
+
+    #[tokio::test]
+    async fn a_ping_that_does_not_fit_after_an_answer_ends_the_socket_at_once() {
+        let (t, session, _peer) = serving(1).await;
+        fill(&t, 1);
+        t.answer(&request_of(5, 1), 200, "x");
+        ended_by_backlog(session).await;
+    }
+
+    #[tokio::test]
+    async fn an_old_socket_cannot_fill_or_end_the_current_writer() {
+        let timing = Timing { ping: Duration::from_secs(60), silence: Duration::from_secs(60), connect: Duration::from_secs(30), ..quick() };
+        let (mut sup, _requests, stop) = supervisor(timing);
+        let t = Trouter { shared: sup.shared.clone(), stop };
+        let (_peer1, rx1) = mpsc::unbounded_channel();
+        let first = sup.install(stalled(rx1), 1);
+        for _ in 0..WRITE_BACKLOG {
+            t.answer(&request_of(1, 1), 200, "x");
+        }
+        let end = tokio::time::timeout(Duration::from_secs(1), sup.session(first, 1)).await.expect("the first socket ends at once");
+        assert!(matches!(end, End::Lost(f) if f.reason() == "error: write backlog"));
+        let (_peer2, rx2) = mpsc::unbounded_channel();
+        let second = sup.install(stalled(rx2), 2);
+        for _ in 0..1000 {
+            t.answer(&request_of(1, 1), 200, "x");
+        }
+        let running = tokio::time::timeout(Duration::from_millis(300), sup.session(second, 2)).await;
+        assert!(running.is_err(), "the old socket ended the new one");
+        assert_eq!(t.shared.current().out.as_ref().expect("writer").capacity(), WRITE_BACKLOG);
     }
 
     #[test]

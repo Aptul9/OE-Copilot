@@ -3,9 +3,10 @@
 //! conversation service with the offer, the call controller's callbacks on Trouter (progress, acceptance with the
 //! answer, end), mute through updateEndpointState, hang-up through leave.
 
-use super::trouter::{Request, Trouter, registration};
+use super::trouter::{Request, Timing, Trouter, registration};
 use super::{Fail, R};
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -213,14 +214,15 @@ pub struct Endpoint {
     pub trouter: Trouter,
     registrar: String,
     /// the Skype token now: a worker refreshes it while a call outlives it
-    token: std::sync::RwLock<String>,
+    token: Arc<std::sync::RwLock<String>>,
 }
 
 impl Endpoint {
     pub async fn start(account: Account) -> R<(Endpoint, mpsc::UnboundedReceiver<Request>)> {
         let http = http();
         let registration = uuid();
-        let (trouter, requests) = Trouter::connect(&account.gtms("calling_trouterUrl")?, &registration, &account.token).await?;
+        let token = Arc::new(std::sync::RwLock::new(account.token.clone()));
+        let (trouter, requests, _links) = Trouter::start(&account.gtms("calling_trouterUrl")?, &registration, token.clone(), Timing::default()).await?;
         let registrar = account.gtms("calling_registrarUrl")?;
         let r = http
             .post(&registrar)
@@ -228,7 +230,7 @@ impl Endpoint {
             .header("Content-Type", "application/json")
             .header("X-Skypetoken", &account.token)
             .header("X-MS-Migration", "True")
-            .body(registration_body(&registration, &trouter.surl))
+            .body(registration_body(&registration, &trouter.surl()))
             .send()
             .await
             .map_err(other)?;
@@ -236,7 +238,6 @@ impl Endpoint {
             trouter.close();
             return Err(other(format!("registrar {}", r.status().as_u16())));
         }
-        let token = std::sync::RwLock::new(account.token.clone());
         Ok((Endpoint { http, account, registration, endpoint_id: uuid(), agent: uuid(), trouter, registrar, token }, requests))
     }
 
@@ -257,7 +258,7 @@ impl Endpoint {
 
     /// A callback URL of this client for `kind` (call/progress, conversation/rosterUpdate...).
     pub fn link(&self, kind: &str) -> String {
-        format!("{}callAgent/{}/{}/{kind}/", self.trouter.surl, self.agent, hex8())
+        format!("{}callAgent/{}/{}/{kind}/", self.trouter.surl(), self.agent, hex8())
     }
 
     /// Off the registrar and off Trouter.

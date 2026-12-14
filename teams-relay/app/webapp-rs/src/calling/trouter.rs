@@ -2,15 +2,21 @@
 //! requests of the call controller to this client, and the registrar entry that tells Teams where this endpoint is.
 //! Frames: "1::" connected, "2::" heartbeat (echoed), "5:id[+]::{name, args}" events (a + wants an ack "6:::id+[...]"),
 //! "3:::{id, method, url, headers, body}" requests, answered with "3:::{id, status, headers, body}", "0::" close.
+//! A supervisor task owns the socket and connects again, with the same epid, when it ends, goes silent or is refused.
 
 use super::{Fail, R};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// The version the Teams web build of the pinned artifacts reports (tc of the connect URL).
 const CLIENT_VERSION: &str = "2026.40.01.1";
@@ -24,6 +30,8 @@ pub struct Request {
     pub headers: Map<String, Value>,
     /// the body, gunzipped where X-Microsoft-Skype-Content-Encoding says gzip
     pub body: String,
+    /// the socket that delivered it: an answer only goes out on that socket
+    pub generation: u64,
     received: Instant,
 }
 
@@ -108,132 +116,410 @@ pub fn parse_frame(data: &str) -> Frame {
     }
 }
 
-/// The connection to Trouter: what was learned when it connected, the frames to send.
-pub struct Trouter {
-    out: mpsc::UnboundedSender<String>,
-    next: Arc<AtomicU64>,
-    /// the base of the callback URLs of this endpoint (surl)
-    pub surl: String,
-    pub connected: Value,
+/// The clocks of the supervisor; a parameter so tests run in milliseconds.
+#[derive(Clone, Debug)]
+pub struct Timing {
+    /// between two pings, and between two looks at the silence
+    pub ping: Duration,
+    /// without any frame for this long a socket is replaced
+    pub silence: Duration,
+    /// the wait before each new attempt, the last step repeating
+    pub backoff: Vec<Duration>,
+    /// the whole of one connect: socket, authentication, trouter.connected
+    pub connect: Duration,
 }
 
-impl Trouter {
-    /// Connects as endpoint `endpoint` of the account of the Skype token; requests come out of the receiver, which ends
-    /// when the connection does. trouter_url: calling_trouterUrl of the discovery (https://go-eu.trouter.../v4/a).
-    pub async fn connect(trouter_url: &str, endpoint: &str, token: &str) -> R<(Trouter, mpsc::UnboundedReceiver<Request>)> {
-        let base = url::Url::parse(trouter_url).map_err(|e| Fail::Other(e.to_string()))?;
-        let host = base.host_str().ok_or_else(|| Fail::Other("trouter host".into()))?;
-        let tc = json!({ "cv": CLIENT_VERSION, "ua": "SkypeSpaces", "hr": "", "v": CLIENT_VERSION }).to_string();
-        let con_num = format!("{}_1", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-        let query = format!(
-            "tc={}&timeout=40&epid={endpoint}&ccid=&cor_id=undefined&con_num={con_num}",
-            tc.replace('"', "%22").replace(' ', "%20").replace('{', "%7B").replace('}', "%7D")
-        );
-        let ws_url = format!("wss://{host}/v4/c?{query}");
-        let (socket, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(ws_url.as_str()))
-            .await
-            .map_err(|_| Fail::Other("trouter connect timed out".into()))?
-            .map_err(|e| Fail::Other(format!("trouter connect: {e}")))?;
-        let (mut write, mut read) = socket.split();
-        // 1:: first, then the authentication, then trouter.connected
-        let auth = json!({ "name": "user.authenticate", "args": [{ "headers": { "X-Skypetoken": token, "X-MS-Migration": "True" } }] });
-        let mut connected = None;
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while connected.is_none() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let frame = tokio::time::timeout(left, read.next()).await.map_err(|_| Fail::Other("trouter did not connect in 20 s".into()))?;
-            let Some(Ok(Message::Text(t))) = frame else {
-                return Err(Fail::Other("trouter closed while connecting".into()));
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            ping: Duration::from_secs(30),
+            silence: Duration::from_secs(100),
+            backoff: [1, 2, 4, 8, 16, 30].map(Duration::from_secs).to_vec(),
+            connect: Duration::from_secs(20),
+        }
+    }
+}
+
+/// A state change of the connection: a socket is up (again), or lost with the wait before the next attempt.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Link {
+    Up { surl: String, reconnected: bool },
+    Lost { reason: String, retry_in: Duration },
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Why a socket or an attempt ended; its reason never carries a token, a link or a body.
+enum Failure {
+    Closed,
+    Silent,
+    Unauthorized,
+    Error(String),
+}
+
+impl Failure {
+    fn reason(&self) -> String {
+        match self {
+            Failure::Closed => "closed".into(),
+            Failure::Silent => "silent".into(),
+            Failure::Unauthorized => "unauthorized".into(),
+            Failure::Error(s) => format!("error: {}", s.chars().take(80).collect::<String>()),
+        }
+    }
+}
+
+/// A socket error as a fixed summary: the text of the library error is not passed on.
+fn failure_of(e: &WsError) -> Failure {
+    match e {
+        WsError::ConnectionClosed | WsError::AlreadyClosed | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Failure::Closed,
+        WsError::Io(io) => Failure::Error(format!("io {:?}", io.kind())),
+        WsError::Http(r) => Failure::Error(format!("http {}", r.status().as_u16())),
+        WsError::Protocol(_) => Failure::Error("protocol".into()),
+        _ => Failure::Error("websocket".into()),
+    }
+}
+
+/// The URL of the socket: wss for https, ws for http, the port kept.
+pub fn socket_url(base: &url::Url, epid: &str, now_ms: u128) -> String {
+    let scheme = if base.scheme() == "http" { "ws" } else { "wss" };
+    let host = base.host_str().unwrap_or("");
+    let port = base.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let tc = json!({ "cv": CLIENT_VERSION, "ua": "SkypeSpaces", "hr": "", "v": CLIENT_VERSION }).to_string();
+    format!(
+        "{scheme}://{host}{port}/v4/c?tc={}&timeout=40&epid={epid}&ccid=&cor_id=undefined&con_num={now_ms}_1",
+        tc.replace('"', "%22").replace(' ', "%20").replace('{', "%7B").replace('}', "%7D")
+    )
+}
+
+/// One socket up to trouter.connected: 1:: first, then the authentication, then the surl.
+async fn connect_once(base: &url::Url, epid: &str, token: &str, timing: &Timing) -> Result<(Socket, String), Failure> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let ws_url = socket_url(base, epid, now);
+    let auth = json!({ "name": "user.authenticate", "args": [{ "headers": { "X-Skypetoken": token, "X-MS-Migration": "True" } }] });
+    let attempt = async {
+        let (mut socket, _) = tokio_tungstenite::connect_async(ws_url.as_str()).await.map_err(|e| failure_of(&e))?;
+        loop {
+            let t = match socket.next().await {
+                Some(Ok(Message::Text(t))) => t,
+                Some(Ok(Message::Close(_))) | None => return Err(Failure::Closed),
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => return Err(failure_of(&e)),
             };
             match parse_frame(t.as_str()) {
-                Frame::Connect => write.send(Message::Text(format!("5:::{auth}").into())).await.map_err(|e| Fail::Other(e.to_string()))?,
-                Frame::Event { name, arg, .. } if name == "trouter.connected" => connected = Some(arg),
-                Frame::Event { name, .. } if name == "trouter.unauthorized" || name == "trouter.error" => return Err(Fail::Other(format!("trouter: {name}"))),
+                Frame::Connect => socket.send(Message::Text(format!("5:::{auth}").into())).await.map_err(|e| failure_of(&e))?,
+                Frame::Close => return Err(Failure::Closed),
+                Frame::Event { name, arg, .. } if name == "trouter.connected" => {
+                    let surl = arg["surl"].as_str().filter(|s| s.starts_with("https://")).ok_or_else(|| Failure::Error("connected without surl".into()))?;
+                    return Ok((socket, surl.to_string()));
+                }
+                Frame::Event { name, .. } if name == "trouter.unauthorized" => return Err(Failure::Unauthorized),
+                Frame::Event { name, .. } if name == "trouter.error" => return Err(Failure::Error("trouter.error".into())),
                 _ => {}
             }
         }
-        let connected = connected.unwrap_or(Value::Null);
-        let surl =
-            connected["surl"].as_str().filter(|s| s.starts_with("https://")).ok_or_else(|| Fail::Other("trouter.connected without surl".into()))?.to_string();
-        let (out, mut queue) = mpsc::unbounded_channel::<String>();
-        let (tx, requests) = mpsc::unbounded_channel::<Request>();
-        let next = Arc::new(AtomicU64::new(1));
-        tokio::spawn(async move {
-            while let Some(f) = queue.recv().await {
-                let close = f == "0::";
-                if write.send(Message::Text(f.into())).await.is_err() || close {
-                    break;
-                }
-            }
-            let _ = write.close().await;
-        });
-        let (o, n) = (out.clone(), next.clone());
-        tokio::spawn(async move {
-            while let Some(Ok(m)) = read.next().await {
-                let Message::Text(t) = m else { continue };
-                match parse_frame(t.as_str()) {
-                    Frame::Heartbeat => {
-                        let _ = o.send("2::".into());
-                    }
-                    Frame::Close => break,
-                    Frame::Event { ack, name, arg } => {
-                        if name == "trouter.message_loss" {
-                            let id = n.fetch_add(1, Ordering::Relaxed);
-                            let _ = o.send(format!("5:{id}+::{}", json!({ "name": "trouter.processed_message_loss", "args": [arg] })));
-                        }
-                        if let Some(id) = ack {
-                            let _ = o.send(format!("6:::{id}+[]"));
-                        }
-                    }
-                    Frame::Request(v) => {
-                        let headers = v["headers"].as_object().cloned().unwrap_or_default();
-                        let gzip = headers.iter().any(|(k, h)| {
-                            k.eq_ignore_ascii_case("X-Microsoft-Skype-Content-Encoding") && h.as_str().is_some_and(|s| s.eq_ignore_ascii_case("gzip"))
-                        });
-                        let body = decode_body(v["body"].as_str().unwrap_or(""), gzip).unwrap_or_default();
-                        let req = Request {
-                            id: v["id"].as_u64().unwrap_or(0),
-                            method: v["method"].as_str().unwrap_or("").into(),
-                            url: v["url"].as_str().unwrap_or("").into(),
-                            headers,
-                            body,
-                            received: Instant::now(),
-                        };
-                        if tx.send(req).is_err() {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        });
-        // a ping keeps the connection and its idle timeout of 40 s alive
-        let (o, n) = (out.clone(), next.clone());
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let id = n.fetch_add(1, Ordering::Relaxed);
-                if o.send(format!("5:{id}+::{}", json!({ "name": "ping" }))).is_err() {
-                    break;
-                }
-            }
-        });
-        Ok((Trouter { out, next, surl, connected }, requests))
+    };
+    tokio::time::timeout(timing.connect, attempt).await.unwrap_or_else(|_| Err(Failure::Error("connect timed out".into())))
+}
+
+fn read_token(token: &RwLock<String>) -> String {
+    token.read().map(|t| t.clone()).unwrap_or_default()
+}
+
+/// What the supervisor and the handle share: the socket answers go to, and the ids of the frames sent.
+struct Shared {
+    current: Mutex<Current>,
+    next: AtomicU64,
+    ended: AtomicBool,
+}
+
+/// The socket now: its generation, its writer (none between two sockets), the surl it connected with.
+struct Current {
+    generation: u64,
+    out: Option<mpsc::UnboundedSender<String>>,
+    surl: String,
+}
+
+impl Shared {
+    fn current(&self) -> std::sync::MutexGuard<'_, Current> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The answer to a request of the service.
+    fn ping(&self) -> String {
+        format!("5:{}+::{}", self.next.fetch_add(1, Ordering::Relaxed), json!({ "name": "ping" }))
+    }
+}
+
+/// The connection to Trouter: a supervisor task owns the socket and connects again when it is lost.
+pub struct Trouter {
+    shared: Arc<Shared>,
+    stop: watch::Sender<bool>,
+}
+
+/// A socket that reached trouter.connected, with the token it authenticated with.
+struct Ready {
+    socket: Socket,
+    surl: String,
+    token: String,
+}
+
+/// A socket in service: what the supervisor reads and writes.
+struct Session {
+    read: SplitStream<Socket>,
+    out: mpsc::UnboundedSender<String>,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+enum End {
+    Stopped,
+    Lost(Failure),
+}
+
+struct Supervisor {
+    base: url::Url,
+    epid: String,
+    token: Arc<RwLock<String>>,
+    timing: Timing,
+    shared: Arc<Shared>,
+    requests: mpsc::UnboundedSender<Request>,
+    links: mpsc::UnboundedSender<Link>,
+    stop: watch::Receiver<bool>,
+}
+
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|v| *v).await;
+}
+
+async fn writer(mut write: SplitSink<Socket, Message>, mut queue: mpsc::UnboundedReceiver<String>) {
+    while let Some(f) = queue.recv().await {
+        let close = f == "0::";
+        if write.send(Message::Text(f.into())).await.is_err() || close {
+            break;
+        }
+    }
+    let _ = write.close().await;
+}
+
+impl Supervisor {
+    async fn run(mut self, first: Ready) {
+        let mut pending = Some(first);
+        let mut generation = 0u64;
+        let mut step = 0usize;
+        let mut rejected: Option<String> = None;
+        loop {
+            let (failure, used) = match pending.take() {
+                Some(ready) => {
+                    generation += 1;
+                    step = 0;
+                    rejected = None;
+                    let used = ready.token.clone();
+                    let session = self.install(ready, generation);
+                    if generation > 1 {
+                        let surl = self.shared.current().surl.clone();
+                        let _ = self.links.send(Link::Up { surl, reconnected: true });
+                    }
+                    match self.session(session, generation).await {
+                        End::Stopped => break,
+                        End::Lost(f) => (f, used),
+                    }
+                }
+                None => {
+                    let used = read_token(&self.token);
+                    let attempt = tokio::select! {
+                        r = connect_once(&self.base, &self.epid, &used, &self.timing) => r,
+                        _ = stopped(&mut self.stop) => break,
+                    };
+                    match attempt {
+                        Ok((socket, surl)) => {
+                            pending = Some(Ready { socket, surl, token: used });
+                            continue;
+                        }
+                        Err(f) => (f, used),
+                    }
+                }
+            };
+            let unauthorized = matches!(failure, Failure::Unauthorized);
+            // a token the service refused is reported once: the worker refreshes it, and the same one is not asked for again
+            let report = !unauthorized || rejected.as_deref() != Some(used.as_str());
+            if unauthorized {
+                rejected = Some(used.clone());
+            }
+            let wait = self.timing.backoff.get(step.min(self.timing.backoff.len().saturating_sub(1))).copied().unwrap_or(Duration::from_secs(1));
+            step += 1;
+            if report {
+                let _ = self.links.send(Link::Lost { reason: failure.reason(), retry_in: wait });
+            }
+            if self.sleep(wait).await || (unauthorized && self.token_changed(&used).await) {
+                break;
+            }
+        }
+        self.shared.current().out = None;
+        self.shared.ended.store(true, Ordering::Relaxed);
+    }
+
+    /// True when the supervisor was stopped meanwhile.
+    async fn sleep(&mut self, d: Duration) -> bool {
+        tokio::select! {
+            _ = tokio::time::sleep(d) => false,
+            _ = stopped(&mut self.stop) => true,
+        }
+    }
+
+    /// Waits, for at most the silence limit, until the token is not the refused one any more; true when stopped.
+    async fn token_changed(&mut self, refused: &str) -> bool {
+        let poll = self.timing.backoff.first().copied().unwrap_or(Duration::from_secs(1)).min(Duration::from_millis(250));
+        let deadline = Instant::now() + self.timing.silence;
+        while read_token(&self.token) == refused && Instant::now() < deadline {
+            if self.sleep(poll).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn install(&self, ready: Ready, generation: u64) -> Session {
+        let (write, read) = ready.socket.split();
+        let (out, queue) = mpsc::unbounded_channel::<String>();
+        let writer = tokio::spawn(writer(write, queue));
+        *self.shared.current() = Current { generation, out: Some(out.clone()), surl: ready.surl };
+        Session { read, out, writer }
+    }
+
+    /// One socket until it is lost or the supervisor is stopped.
+    async fn session(&mut self, mut s: Session, generation: u64) -> End {
+        let mut tick = tokio::time::interval(self.timing.ping);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        let mut last_frame = Instant::now();
+        let end = loop {
+            tokio::select! {
+                biased;
+                _ = stopped(&mut self.stop) => break End::Stopped,
+                _ = tick.tick() => {
+                    if last_frame.elapsed() > self.timing.silence {
+                        break End::Lost(Failure::Silent);
+                    }
+                    let _ = s.out.send(self.shared.ping());
+                }
+                m = s.read.next() => {
+                    last_frame = Instant::now();
+                    match m {
+                        None | Some(Ok(Message::Close(_))) => break End::Lost(Failure::Closed),
+                        Some(Err(e)) => break End::Lost(failure_of(&e)),
+                        Some(Ok(Message::Text(t))) => {
+                            if let Some(f) = self.on_frame(&s.out, generation, t.as_str()) {
+                                break End::Lost(f);
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
+            }
+        };
+        if matches!(end, End::Stopped) {
+            let _ = s.out.send("0::".into());
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut s.writer).await;
+        }
+        self.shared.current().out = None;
+        s.writer.abort();
+        end
+    }
+
+    /// A frame of the socket: answered where it asks for it, a request passed on; Some when the socket is over.
+    fn on_frame(&self, out: &mpsc::UnboundedSender<String>, generation: u64, text: &str) -> Option<Failure> {
+        match parse_frame(text) {
+            Frame::Heartbeat => {
+                let _ = out.send("2::".into());
+            }
+            Frame::Close => return Some(Failure::Closed),
+            Frame::Event { ack, name, arg } => {
+                if name == "trouter.unauthorized" {
+                    return Some(Failure::Unauthorized);
+                }
+                if name == "trouter.message_loss" {
+                    let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
+                    let _ = out.send(format!("5:{id}+::{}", json!({ "name": "trouter.processed_message_loss", "args": [arg] })));
+                }
+                if let Some(id) = ack {
+                    let _ = out.send(format!("6:::{id}+[]"));
+                }
+            }
+            Frame::Request(v) => {
+                let headers = v["headers"].as_object().cloned().unwrap_or_default();
+                let gzip = headers.iter().any(|(k, h)| {
+                    k.eq_ignore_ascii_case("X-Microsoft-Skype-Content-Encoding") && h.as_str().is_some_and(|s| s.eq_ignore_ascii_case("gzip"))
+                });
+                let body = decode_body(v["body"].as_str().unwrap_or(""), gzip).unwrap_or_default();
+                let _ = self.requests.send(Request {
+                    id: v["id"].as_u64().unwrap_or(0),
+                    method: v["method"].as_str().unwrap_or("").into(),
+                    url: v["url"].as_str().unwrap_or("").into(),
+                    headers,
+                    body,
+                    generation,
+                    received: Instant::now(),
+                });
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+impl Trouter {
+    /// Connects as endpoint `epid` of the account of the Skype token, which is read again at every attempt; the first
+    /// connect is made here and its failure returned. Requests of every socket come out of the first receiver, the
+    /// state changes of the connection out of the second. trouter_url: calling_trouterUrl of the discovery
+    /// (https://go-eu.trouter.../v4/a).
+    pub async fn start(
+        trouter_url: &str,
+        epid: &str,
+        token: Arc<RwLock<String>>,
+        timing: Timing,
+    ) -> R<(Trouter, mpsc::UnboundedReceiver<Request>, mpsc::UnboundedReceiver<Link>)> {
+        let base = url::Url::parse(trouter_url).map_err(|e| Fail::Other(e.to_string()))?;
+        base.host_str().ok_or_else(|| Fail::Other("trouter host".into()))?;
+        let used = read_token(&token);
+        let (socket, surl) = connect_once(&base, epid, &used, &timing).await.map_err(|f| Fail::Other(format!("trouter: {}", f.reason())))?;
+        let shared = Arc::new(Shared { current: Mutex::new(Current { generation: 0, out: None, surl: surl.clone() }), next: AtomicU64::new(1), ended: AtomicBool::new(false) });
+        let (requests_tx, requests) = mpsc::unbounded_channel();
+        let (links_tx, links) = mpsc::unbounded_channel();
+        let (stop_tx, stop) = watch::channel(false);
+        let supervisor = Supervisor { base, epid: epid.to_string(), token, timing, shared: shared.clone(), requests: requests_tx, links: links_tx, stop };
+        tokio::spawn(supervisor.run(Ready { socket, surl, token: used }));
+        Ok((Trouter { shared, stop: stop_tx }, requests, links))
+    }
+
+    /// The base of the callback URLs of this endpoint on the current socket.
+    pub fn surl(&self) -> String {
+        self.shared.current().surl.clone()
+    }
+
+    /// The answer to a request of the service, dropped when its socket is not the current one.
     pub fn answer(&self, req: &Request, status: u16, body: &str) {
-        let _ = self.out.send(answer_frame(req, status, body));
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let _ = self.out.send(format!("5:{id}+::{}", json!({ "name": "ping" })));
+        let current = self.shared.current();
+        if current.generation != req.generation {
+            return;
+        }
+        if let Some(out) = &current.out {
+            let _ = out.send(answer_frame(req, status, body));
+            let _ = out.send(self.shared.ping());
+        }
     }
 
+    /// Ends the supervisor; the socket gets 0::.
     pub fn close(&self) {
-        let _ = self.out.send("0::".into());
+        self.stop.send_replace(true);
     }
 
+    /// Whether the supervisor still runs: false after close.
     pub fn alive(&self) -> bool {
-        !self.out.is_closed()
+        !*self.stop.borrow() && !self.shared.ended.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Trouter {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -250,6 +536,7 @@ pub fn registration(endpoint: &str, surl: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request as Req, Response as Resp};
 
     #[test]
     fn frames_of_the_socket() {
@@ -280,6 +567,7 @@ mod tests {
             url: "/v4/f/a/callAgent/b/80ffddae/call/acceptance/".into(),
             headers,
             body: "{}".into(),
+            generation: 0,
             received: Instant::now(),
         };
         assert_eq!(req.name(), "acceptance");
@@ -288,5 +576,313 @@ mod tests {
         assert_eq!(f["headers"]["MS-CV"], "abc.1.0");
         assert!(f["headers"]["trouter-client"].as_str().expect("cd").starts_with(r#"{"cd":"#));
         assert_eq!(registration("e", "https://s/")["transports"]["TROUTER"][0]["path"], "https://s/");
+    }
+
+    type Ws = WebSocketStream<TcpStream>;
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    struct Fake {
+        url: String,
+        uris: Log,
+        tokens: Log,
+    }
+
+    /// A local Trouter: `script` gets each connection with its number from 1 and the tokens it authenticated with.
+    async fn fake<F, Fut>(script: F) -> Fake
+    where
+        F: Fn(u32, Ws, Log) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v4/a", listener.local_addr().expect("addr"));
+        let (uris, tokens): (Log, Log) = Default::default();
+        let (u, t) = (uris.clone(), tokens.clone());
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((tcp, _)) = listener.accept().await {
+                n += 1;
+                let u = u.clone();
+                let seen = move |req: &Req, resp: Resp| -> Result<Resp, ErrorResponse> {
+                    u.lock().expect("uris").push(req.uri().to_string());
+                    Ok(resp)
+                };
+                let Ok(ws) = tokio_tungstenite::accept_hdr_async(tcp, seen).await else { continue };
+                tokio::spawn(script(n, ws, t.clone()));
+            }
+        });
+        Fake { url, uris, tokens }
+    }
+
+    async fn text(ws: &mut Ws) -> Option<String> {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => return Some(t.as_str().to_string()),
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// 1::, then the authentication of the client, whose token is recorded.
+    async fn handshake(ws: &mut Ws, tokens: &Log) -> bool {
+        let _ = ws.send(Message::Text("1::".into())).await;
+        let Some(auth) = text(ws).await else { return false };
+        let Frame::Event { arg, .. } = parse_frame(&auth) else { return false };
+        tokens.lock().expect("tokens").push(arg["headers"]["X-Skypetoken"].as_str().unwrap_or("").to_string());
+        true
+    }
+
+    async fn connected(ws: &mut Ws, n: u32) {
+        let f = format!(r#"5:1::{{"name":"trouter.connected","args":[{{"surl":"https://s/v4/f/{n}/"}}]}}"#);
+        let _ = ws.send(Message::Text(f.into())).await;
+    }
+
+    /// Answers the pings of the client and records every frame until the socket ends.
+    async fn hold(ws: &mut Ws, seen: &Log) {
+        while let Some(t) = text(ws).await {
+            if let Frame::Event { ack: Some(id), .. } = parse_frame(&t) {
+                let _ = ws.send(Message::Text(format!("6:::{id}+[]").into())).await;
+            }
+            seen.lock().expect("seen").push(t);
+        }
+    }
+
+    fn request_frame(id: u64) -> Message {
+        Message::Text(format!(r#"3:::{{"id":{id},"method":"POST","url":"/v4/f/x/call/progress/","headers":{{}},"body":"{{}}"}}"#).into())
+    }
+
+    fn quick() -> Timing {
+        Timing { ping: Duration::from_millis(100), silence: Duration::from_millis(300), backoff: vec![Duration::from_millis(10)], connect: Duration::from_secs(2) }
+    }
+
+    fn token(t: &str) -> Arc<RwLock<String>> {
+        Arc::new(RwLock::new(t.to_string()))
+    }
+
+    async fn link(rx: &mut mpsc::UnboundedReceiver<Link>) -> Link {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.expect("a link in time").expect("link channel")
+    }
+
+    async fn request(rx: &mut mpsc::UnboundedReceiver<Request>) -> Request {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.expect("a request in time").expect("request channel")
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..80 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("not in 2 s: {what}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_socket_reconnects_with_the_same_epid() {
+        let fake = fake(|n, mut ws, tokens| async move {
+            if !handshake(&mut ws, &tokens).await {
+                return;
+            }
+            connected(&mut ws, n).await;
+            if n == 1 {
+                let _ = ws.close(None).await;
+            } else {
+                hold(&mut ws, &Log::default()).await;
+            }
+        })
+        .await;
+        let (t, _requests, mut links) = Trouter::start(&fake.url, "ep-1", token("tok"), quick()).await.expect("start");
+        assert_eq!(t.surl(), "https://s/v4/f/1/");
+        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "closed"));
+        assert_eq!(link(&mut links).await, Link::Up { surl: "https://s/v4/f/2/".into(), reconnected: true });
+        assert_eq!(t.surl(), "https://s/v4/f/2/");
+        let uris = fake.uris.lock().expect("uris");
+        assert_eq!(uris.len(), 2);
+        assert!(uris.iter().all(|u| u.contains("epid=ep-1&")));
+    }
+
+    #[tokio::test]
+    async fn a_silent_socket_is_replaced() {
+        let fake = fake(|n, mut ws, tokens| async move {
+            if !handshake(&mut ws, &tokens).await {
+                return;
+            }
+            connected(&mut ws, n).await;
+            if n == 1 {
+                while text(&mut ws).await.is_some() {}
+            } else {
+                hold(&mut ws, &Log::default()).await;
+            }
+        })
+        .await;
+        let (_t, _requests, mut links) = Trouter::start(&fake.url, "ep-1", token("tok"), quick()).await.expect("start");
+        let t0 = Instant::now();
+        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "silent"));
+        assert!(t0.elapsed() < Duration::from_secs(1), "silence found after {:?}", t0.elapsed());
+        assert_eq!(link(&mut links).await, Link::Up { surl: "https://s/v4/f/2/".into(), reconnected: true });
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_request_of_an_old_socket_is_dropped() {
+        let frames = Log::default();
+        let seen = frames.clone();
+        let fake = fake(move |n, mut ws, tokens| {
+            let seen = seen.clone();
+            async move {
+                if !handshake(&mut ws, &tokens).await {
+                    return;
+                }
+                connected(&mut ws, n).await;
+                let _ = ws.send(request_frame(u64::from(n) * 11)).await;
+                if n == 1 {
+                    let _ = ws.close(None).await;
+                } else {
+                    hold(&mut ws, &seen).await;
+                }
+            }
+        })
+        .await;
+        let (t, mut requests, mut links) = Trouter::start(&fake.url, "ep-1", token("tok"), quick()).await.expect("start");
+        let old = request(&mut requests).await;
+        assert_eq!((old.id, old.generation), (11, 1));
+        assert!(matches!(link(&mut links).await, Link::Lost { .. }));
+        assert!(matches!(link(&mut links).await, Link::Up { .. }));
+        let new = request(&mut requests).await;
+        assert_eq!((new.id, new.generation), (22, 2));
+        t.answer(&old, 200, "old");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!frames.lock().expect("frames").iter().any(|f| f.starts_with("3:::")));
+        t.answer(&new, 200, "new");
+        until("the answer of the new socket", || frames.lock().expect("frames").iter().any(|f| f.starts_with("3:::"))).await;
+        let sent = frames.lock().expect("frames").iter().find(|f| f.starts_with("3:::")).cloned().expect("answer");
+        let v: Value = serde_json::from_str(&sent[4..]).expect("json");
+        assert_eq!((v["id"].clone(), v["body"].clone()), (json!(22), json!("new")));
+    }
+
+    #[tokio::test]
+    async fn unauthorized_is_reported_and_the_new_token_is_used() {
+        let fake = fake(|n, mut ws, tokens| async move {
+            if !handshake(&mut ws, &tokens).await {
+                return;
+            }
+            match n {
+                1 => {
+                    connected(&mut ws, n).await;
+                    let _ = ws.close(None).await;
+                }
+                2 => {
+                    let _ = ws.send(Message::Text(r#"5:::{"name":"trouter.unauthorized"}"#.into())).await;
+                    let _ = ws.close(None).await;
+                }
+                _ => {
+                    connected(&mut ws, n).await;
+                    hold(&mut ws, &Log::default()).await;
+                }
+            }
+        })
+        .await;
+        let shared = token("old");
+        let (_t, _requests, mut links) = Trouter::start(&fake.url, "ep-1", shared.clone(), quick()).await.expect("start");
+        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "closed"));
+        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "unauthorized"));
+        *shared.write().expect("token") = "new".into();
+        assert!(matches!(link(&mut links).await, Link::Up { reconnected: true, .. }));
+        assert_eq!(*fake.tokens.lock().expect("tokens"), ["old", "old", "new"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_reported_once_and_not_hammered() {
+        let fake = fake(|n, mut ws, tokens| async move {
+            if !handshake(&mut ws, &tokens).await {
+                return;
+            }
+            if n == 1 {
+                connected(&mut ws, n).await;
+            } else {
+                let _ = ws.send(Message::Text(r#"5:::{"name":"trouter.unauthorized"}"#.into())).await;
+            }
+            let _ = ws.close(None).await;
+        })
+        .await;
+        let (_t, _requests, mut links) = Trouter::start(&fake.url, "ep-1", token("old"), quick()).await.expect("start");
+        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "closed"));
+        assert!(matches!(link(&mut links).await, Link::Lost { reason, .. } if reason == "unauthorized"));
+        assert!(tokio::time::timeout(Duration::from_millis(700), links.recv()).await.is_err(), "the same refused token was reported again");
+        let attempts = fake.uris.lock().expect("uris").len();
+        assert!((3..=5).contains(&attempts), "{attempts} connections in 700 ms");
+        assert!(fake.tokens.lock().expect("tokens").iter().all(|t| t == "old"));
+    }
+
+    #[tokio::test]
+    async fn the_first_connect_failure_is_returned() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v4/a", listener.local_addr().expect("addr"));
+        drop(listener);
+        assert!(Trouter::start(&url, "ep-1", token("tok"), quick()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn close_sends_the_close_frame_and_ends_the_supervisor() {
+        let frames = Log::default();
+        let seen = frames.clone();
+        let fake = fake(move |n, mut ws, tokens| {
+            let seen = seen.clone();
+            async move {
+                if handshake(&mut ws, &tokens).await {
+                    connected(&mut ws, n).await;
+                    hold(&mut ws, &seen).await;
+                }
+            }
+        })
+        .await;
+        let (t, _requests, _links) = Trouter::start(&fake.url, "ep-1", token("tok"), quick()).await.expect("start");
+        assert!(t.alive());
+        t.close();
+        until("0:: on the socket", || frames.lock().expect("frames").iter().any(|f| f == "0::")).await;
+        until("the supervisor ended", || !t.alive()).await;
+    }
+
+    #[tokio::test]
+    async fn close_during_the_backoff_stops_the_reconnect() {
+        let fake = fake(|n, mut ws, tokens| async move {
+            if handshake(&mut ws, &tokens).await {
+                connected(&mut ws, n).await;
+                let _ = ws.close(None).await;
+            }
+        })
+        .await;
+        let timing = Timing { backoff: vec![Duration::from_secs(5)], ..quick() };
+        let (t, _requests, mut links) = Trouter::start(&fake.url, "ep-1", token("tok"), timing).await.expect("start");
+        assert!(matches!(link(&mut links).await, Link::Lost { retry_in, .. } if retry_in == Duration::from_secs(5)));
+        t.close();
+        until("the supervisor ended", || !t.alive()).await;
+        assert_eq!(fake.uris.lock().expect("uris").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_link_receiver_does_not_stop_the_reconnect() {
+        let fake = fake(|n, mut ws, tokens| async move {
+            if handshake(&mut ws, &tokens).await {
+                connected(&mut ws, n).await;
+                if n == 1 {
+                    let _ = ws.close(None).await;
+                } else {
+                    hold(&mut ws, &Log::default()).await;
+                }
+            }
+        })
+        .await;
+        let (t, mut requests, links) = Trouter::start(&fake.url, "ep-1", token("tok"), quick()).await.expect("start");
+        drop(links);
+        until("the second connection", || fake.uris.lock().expect("uris").len() == 2).await;
+        assert!(t.alive() && requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn socket_url_keeps_scheme_port_and_epid() {
+        let u = socket_url(&url::Url::parse("http://127.0.0.1:4567/v4/a").unwrap(), "ep-1", 42);
+        assert!(u.starts_with("ws://127.0.0.1:4567/v4/c?tc="));
+        assert!(u.contains("&epid=ep-1&") && u.contains("con_num=42_1"));
+        assert!(socket_url(&url::Url::parse("https://go-eu.trouter.teams.microsoft.com/v4/a").unwrap(), "e", 1).starts_with("wss://go-eu.trouter.teams.microsoft.com/v4/c?"));
     }
 }

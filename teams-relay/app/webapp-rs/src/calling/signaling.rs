@@ -478,7 +478,12 @@ impl Conversation {
     }
 }
 
-/// A call that rings this client (event 107 of Trouter): who calls, the links of the call controller, the offer.
+/// The event of Trouter that announces a call.
+pub const EVT_CALL: i64 = 107;
+/// The event of Trouter that announces a group video call.
+pub const EVT_GROUP_VIDEO_CALL: i64 = 109;
+
+/// A call that rings this client (event 107 or 109 of Trouter): who calls, the links of the call controller, the offer.
 #[derive(Clone, Debug)]
 pub struct Incoming {
     pub call_id: String,
@@ -490,9 +495,13 @@ pub struct Incoming {
     pub offer: String,
     pub media_leg: String,
     pub conversation: String,
+    /// a call of several people (conversationInvitation.isMultiParty)
+    pub group: bool,
+    /// a call that carries video (event 109, or the Video modality)
+    pub video: bool,
 }
 
-/// The payload of event 107: gp, base64 JSON or the object itself; cp, base64 deflate (decodeIncomingPayload).
+/// The payload of a call event: gp, base64 JSON or the object itself; cp, base64 zlib, raw deflate or gzip (decodeIncomingPayload).
 pub fn notification_payload(body: &Value) -> R<Value> {
     use base64::Engine;
     use std::io::Read;
@@ -510,7 +519,15 @@ pub fn notification_payload(body: &Value) -> R<Value> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(source).map_err(other)?;
     let text = if deflated {
         let mut s = String::new();
-        flate2::read::ZlibDecoder::new(&bytes[..]).take(1 << 20).read_to_string(&mut s).map_err(other)?;
+        let zlib = flate2::read::ZlibDecoder::new(&bytes[..]).take(1 << 20).read_to_string(&mut s);
+        if zlib.is_err() {
+            s.clear();
+            let raw = flate2::read::DeflateDecoder::new(&bytes[..]).take(1 << 20).read_to_string(&mut s);
+            if raw.is_err() {
+                s.clear();
+                flate2::read::GzDecoder::new(&bytes[..]).take(1 << 20).read_to_string(&mut s).map_err(other)?;
+            }
+        }
         s
     } else {
         String::from_utf8(bytes).map_err(other)?
@@ -519,9 +536,10 @@ pub fn notification_payload(body: &Value) -> R<Value> {
 }
 
 impl Incoming {
-    /// The call a 107 event announces; None for another event.
+    /// The call a 107 or 109 event announces; None for another event.
     pub fn of(body: &Value) -> Option<Incoming> {
-        if body["evt"].as_i64() != Some(107) {
+        let evt = body["evt"].as_i64()?;
+        if evt != EVT_CALL && evt != EVT_GROUP_VIDEO_CALL {
             return None;
         }
         let p = notification_payload(body).ok()?;
@@ -537,6 +555,8 @@ impl Incoming {
             offer: s(&n["mediaContent"]["blob"]),
             media_leg: s(&n["mediaContent"]["mediaLegId"]),
             conversation: s(&p["conversationInvitation"]["conversationController"]),
+            group: p["conversationInvitation"]["isMultiParty"].as_bool().unwrap_or(false),
+            video: evt == EVT_GROUP_VIDEO_CALL || n["callModalities"].as_array().is_some_and(|m| m.iter().any(|x| x == "Video")),
         })
     }
 
@@ -766,6 +786,75 @@ mod tests {
         assert_eq!(allocating("127.0.0.1", server.port()).await, None, "no redirect: the fqdn stays");
         let lossy = relay_server(300, Some(server), 2).await;
         assert_eq!(allocating("127.0.0.1", lossy.port()).await, Some(server), "sent again until the gateway answers");
+    }
+
+    fn payload() -> Value {
+        json!({
+            "callNotification": {
+                "from": { "id": "8:orgid:caller", "displayName": "Caller" },
+                "to": { "participantId": "part-1" },
+                "links": { "attach": "https://calls.example/attach" },
+            },
+            "conversationInvitation": { "conversationController": "https://conv.example/join" },
+            "debugContent": { "callId": "call-1" },
+        })
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn compressed(mut w: impl std::io::Write, v: &Value) {
+        w.write_all(v.to_string().as_bytes()).expect("write");
+    }
+
+    fn zlib(v: &Value) -> Vec<u8> {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        compressed(&mut e, v);
+        e.finish().expect("finish")
+    }
+
+    fn deflate(v: &Value) -> Vec<u8> {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        compressed(&mut e, v);
+        e.finish().expect("finish")
+    }
+
+    fn gzip(v: &Value) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        compressed(&mut e, v);
+        e.finish().expect("finish")
+    }
+
+    #[test]
+    fn a_group_video_push_rings() {
+        let mut p = payload();
+        p["conversationInvitation"]["isMultiParty"] = json!(true);
+        let inc = Incoming::of(&json!({ "evt": 109, "gp": b64(p.to_string().as_bytes()) })).expect("rings");
+        assert!(inc.group && inc.video);
+        assert_eq!(inc.call_id, "call-1");
+    }
+
+    #[test]
+    fn a_video_modality_marks_the_call_video() {
+        let mut p = payload();
+        p["callNotification"]["callModalities"] = json!(["Audio", "Video"]);
+        let inc = Incoming::of(&json!({ "evt": 107, "gp": b64(p.to_string().as_bytes()) })).expect("rings");
+        assert!(inc.video && !inc.group);
+    }
+
+    #[test]
+    fn cp_decodes_as_zlib_raw_deflate_and_gzip() {
+        for packed in [zlib(&payload()), deflate(&payload()), gzip(&payload())] {
+            let inc = Incoming::of(&json!({ "evt": 107, "cp": b64(&packed) })).expect("rings");
+            assert_eq!(inc.call_id, "call-1");
+        }
+    }
+
+    #[test]
+    fn other_events_do_not_ring() {
+        assert!(Incoming::of(&json!({ "evt": 115, "gp": b64(payload().to_string().as_bytes()) })).is_none());
     }
 
     #[test]

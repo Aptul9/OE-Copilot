@@ -569,9 +569,41 @@ impl Incoming {
 pub struct Attached {
     pub call: Map<String, Value>,
     pub conversation: Conversation,
+    /// the offer the attach answer carries, for a push that came without one
+    pub offer: Option<String>,
+    /// the media leg that goes with that offer
+    pub media_leg: Option<String>,
+}
+
+/// Whether the attach has to ask for the media content: the push carried no offer.
+pub fn require_media(inc: &Incoming) -> bool {
+    inc.offer.is_empty()
+}
+
+/// The links, the conversation and the media content of an attach answer.
+pub fn attached_from(v: &Value, inc: &Incoming) -> Attached {
+    let call = v["callInvitation"]["links"].as_object().cloned().unwrap_or_default();
+    let joined = v["additionalActionResponses"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["output"]["links"].is_object()))
+        .map(|x| x["output"]["links"].as_object().cloned().unwrap_or_default())
+        .unwrap_or_default();
+    let media = &v["callInvitation"]["mediaContent"];
+    let text = |k: &str| media[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    Attached { call, conversation: Conversation::joined(&inc.call_id, &inc.participant, joined), offer: text("blob"), media_leg: text("mediaLegId") }
 }
 
 impl Attached {
+    /// The offer to answer and its media leg: the attach answer's offer with its own leg (the push's when it names none),
+    /// else the push's pair; None when neither has an offer.
+    pub fn media_for(&self, inc: &Incoming) -> Option<(String, String)> {
+        match (&self.offer, inc.offer.is_empty()) {
+            (Some(o), _) => Some((o.clone(), self.media_leg.clone().unwrap_or_else(|| inc.media_leg.clone()))),
+            (None, false) => Some((inc.offer.clone(), inc.media_leg.clone())),
+            (None, true) => None,
+        }
+    }
+
     fn link(&self, k: &str) -> R<String> {
         self.call.get(k).and_then(Value::as_str).filter(|u| u.starts_with("https://")).map(String::from).ok_or_else(|| other(format!("no {k} link")))
     }
@@ -582,7 +614,7 @@ impl Attached {
 pub async fn attach(e: &Endpoint, inc: &Incoming, links: &CallLinks) -> R<Attached> {
     let conv = Conversation::joined(&inc.call_id, &inc.participant, Map::new());
     let body = json!({
-        "attach": { "requireMediaContent": false, "links": { "end": e.link("call/end") }, "locationContent": null, "networkContent": null, "areaContent": null },
+        "attach": { "requireMediaContent": require_media(inc), "links": { "end": e.link("call/end") }, "locationContent": null, "networkContent": null, "areaContent": null },
         "capabilities": null,
         "endpointCapabilities": 1255,
         "additionalActions": [{
@@ -604,13 +636,7 @@ pub async fn attach(e: &Endpoint, inc: &Incoming, links: &CallLinks) -> R<Attach
         return Err(other(format!("attach {status}: {}", crate::agent::cut(&text, 200))));
     }
     let v: Value = serde_json::from_str(&text).map_err(other)?;
-    let call = v["callInvitation"]["links"].as_object().cloned().unwrap_or_default();
-    let joined = v["additionalActionResponses"]
-        .as_array()
-        .and_then(|a| a.iter().find(|x| x["output"]["links"].is_object()))
-        .map(|x| x["output"]["links"].as_object().cloned().unwrap_or_default())
-        .unwrap_or_default();
-    Ok(Attached { call, conversation: Conversation::joined(&inc.call_id, &inc.participant, joined) })
+    Ok(attached_from(&v, inc))
 }
 
 impl Attached {
@@ -825,6 +851,44 @@ mod tests {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         compressed(&mut e, v);
         e.finish().expect("finish")
+    }
+
+    fn incoming() -> Incoming {
+        Incoming::of(&json!({ "evt": 107, "gp": b64(payload().to_string().as_bytes()) })).expect("rings")
+    }
+
+    #[test]
+    fn an_offerless_push_asks_attach_for_the_offer() {
+        let mut inc = incoming();
+        inc.offer = String::new();
+        assert!(require_media(&inc));
+        inc.offer = "v=0\r\n".into();
+        assert!(!require_media(&inc));
+    }
+
+    #[test]
+    fn the_offer_of_the_attach_answer_is_kept() {
+        let answer = json!({ "callInvitation": { "links": { "progress": "https://cc/p" }, "mediaContent": { "blob": "v=0\r\n" } },
+            "additionalActionResponses": [{ "output": { "links": { "leave": "https://conv/l" } } }] });
+        let a = attached_from(&answer, &incoming());
+        assert_eq!(a.offer.as_deref(), Some("v=0\r\n"));
+        assert_eq!(a.call["progress"], "https://cc/p");
+        assert_eq!(a.conversation.links["leave"], "https://conv/l");
+        assert_eq!(attached_from(&json!({ "callInvitation": { "links": {} } }), &incoming()).offer, None);
+    }
+
+    #[test]
+    fn the_offer_goes_with_its_own_media_leg() {
+        let mut inc = incoming();
+        inc.media_leg = "push-leg".into();
+        let with_leg = json!({ "callInvitation": { "mediaContent": { "blob": "attach-sdp", "mediaLegId": "attach-leg" } } });
+        assert_eq!(attached_from(&with_leg, &inc).media_for(&inc), Some(("attach-sdp".into(), "attach-leg".into())));
+        let no_leg = json!({ "callInvitation": { "mediaContent": { "blob": "attach-sdp" } } });
+        assert_eq!(attached_from(&no_leg, &inc).media_for(&inc), Some(("attach-sdp".into(), "push-leg".into())));
+        let none = json!({ "callInvitation": { "links": {} } });
+        assert_eq!(attached_from(&none, &inc).media_for(&inc), None);
+        inc.offer = "push-sdp".into();
+        assert_eq!(attached_from(&none, &inc).media_for(&inc), Some(("push-sdp".into(), "push-leg".into())));
     }
 
     #[test]

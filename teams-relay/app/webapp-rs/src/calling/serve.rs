@@ -307,11 +307,11 @@ impl Worker {
                 if m.get("since").and_then(Value::as_i64) != Some(call.since) {
                     return Err(other("stale call"));
                 }
-                let Side::Incoming { inc, .. } = &call.side else { return Err(other("not an incoming call")) };
+                let Side::Incoming { inc, attached } = &call.side else { return Err(other("not an incoming call")) };
                 if call.state != State::Ringing {
                     return Err(other("call not ringing"));
                 }
-                let (offer, leg) = (inc.offer.clone(), inc.media_leg.clone());
+                let (offer, leg) = attached.media_for(inc).ok_or_else(|| other("no offer to answer"))?;
                 let hub = Self::hub().await;
                 let media = self.media(hub.clone()).await?;
                 let answer = media.accept_offer(&offer).await?;

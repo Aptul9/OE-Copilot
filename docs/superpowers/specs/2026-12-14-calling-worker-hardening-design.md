@@ -85,7 +85,7 @@ The behaviour and constants come from Rusty Teams (MIT, `https://github.com/dani
 ### 6. Call report (`calling/report.rs`)
 
 - One file per call: `<HOST_STATE>/call-reports/<since>-<in|out>.json`, mode 0600, newest 30 kept.
-- Fields: `since`, `direction`, `peer` (MRI), `group`, `video`, `steps` (`[ms since start, step, detail]`), `trouterLost`, `codec`, `pair`, `rtp` (sent, received, undecoded), `decodedMs`, `answered`, `end`.
+- Fields: `since`, `direction`, `peer` (MRI), `group`, `video`, `steps` (`[ms since start, step, detail]`), `trouterLost`, `answered`, `end`, and `media`: an object `{codec, pair, rtp: {sent, received, undecoded}, decodedMs}`, `null` for a call that never had a media session.
 - Never a token, a link or an SDP body; details cut at 200 characters.
 
 ## Constraints

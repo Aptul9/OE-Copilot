@@ -1,6 +1,6 @@
 # Calling Worker Hardening Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+Steps use checkbox (`- [ ]`) syntax for tracking: a box is checked when its result was observed. Tasks 1 to 7 are done and tested on oe-vm; the pull request (Task 7 step 6) and the live checks (Task 8) are open.
 
 **Goal:** The TeamsRelay calling worker survives Trouter drops, keeps its registration fresh, rings for every incoming call kind, answers sooner and leaves a report per call.
 
@@ -18,11 +18,11 @@
 - No token, callback link or SDP body in a log line or a report.
 - Comment density and naming as in the surrounding files: module doc comment, one-line doc per public item, no comment on obvious lines.
 - No merge to `main`: a merge touching `teams-relay/**` deploys TeamsRelay. The work ends at an open PR.
-- Tests run on oe-vm in a throwaway `rust:1` container, never in WSL (owner). Harness below.
+- Tests run on oe-vm in a throwaway `rust:1` container, never in WSL. Harness below.
 
 ### Test harness (scratch, not committed)
 
-Save as `%TEMP%\opencode\hardening\unit.sh`:
+Save as `unit.sh` in a scratch directory outside the checkout (`$scratch` below):
 
 ```bash
 set -e
@@ -38,9 +38,9 @@ sudo docker run --rm --cpus 2 \
 Run from PowerShell in the worktree after each commit (`git archive` to a file, never through a PowerShell pipe):
 
 ```powershell
-git archive -o "$env:TEMP\opencode\hardening\src.tar" HEAD teams-relay/app/webapp-rs
-scp "$env:TEMP\opencode\hardening\src.tar" oe-vm:/var/tmp/hardening.tar
-Get-Content -Raw "$env:TEMP\opencode\hardening\unit.sh" | ssh oe-vm "tr -d '\r' | FILTER=calling:: bash -s"
+git archive -o "$scratch\src.tar" HEAD teams-relay/app/webapp-rs
+scp "$scratch\src.tar" oe-vm:/var/tmp/hardening.tar
+Get-Content -Raw "$scratch\unit.sh" | ssh oe-vm "tr -d '\r' | FILTER=calling:: bash -s"
 ```
 
 Each run starts from a fresh copy and a fresh target dir, so a stale `include_str!` file from an earlier copy cannot leak in. `FILTER=calling::` runs the calling tests; `FILTER=` with `CLIPPY=1` runs everything plus clippy.
@@ -63,7 +63,7 @@ Each run starts from a fresh copy and a fresh target dir, so a stale `include_st
 **Interfaces:**
 - Produces: `pub const EVT_CALL: i64 = 107;`, `pub const EVT_GROUP_VIDEO_CALL: i64 = 109;`, `Incoming` gains `pub group: bool` and `pub video: bool`, `notification_payload(body: &Value) -> R<Value>` keeps its signature.
 
-- [ ] **Step 1: Write the failing tests** in `signaling.rs` `mod tests`. Test helpers: `payload() -> Value` holding `callNotification` (from `8:orgid:caller`, links with `attach`, `to.participantId`), `conversationInvitation`, `debugContent.callId = "call-1"`; `b64(&[u8]) -> String`; `zlib`, `deflate`, `gzip` taking `&Value` and returning the compressed JSON bytes (`flate2` encoders):
+- [x] **Step 1: Write the failing tests** in `signaling.rs` `mod tests`. Test helpers: `payload() -> Value` holding `callNotification` (from `8:orgid:caller`, links with `attach`, `to.participantId`), `conversationInvitation`, `debugContent.callId = "call-1"`; `b64(&[u8]) -> String`; `zlib`, `deflate`, `gzip` taking `&Value` and returning the compressed JSON bytes (`flate2` encoders):
 
 ```rust
 #[test]
@@ -97,10 +97,10 @@ fn other_events_do_not_ring() {
 }
 ```
 
-- [ ] **Step 2: Run** the harness with `FILTER=calling::signaling`. Expected: the four tests fail (109 returns None, no `group`/`video` fields, raw deflate and gzip fail).
-- [ ] **Step 3: Implement.** `Incoming::of` accepts `EVT_CALL` and `EVT_GROUP_VIDEO_CALL`; `group` from `conversationInvitation.isMultiParty`, `video` = evt 109 or `callNotification.callModalities` holding `"Video"`. `notification_payload` tries `ZlibDecoder`, then `DeflateDecoder`, then `GzDecoder` on the `cp` bytes, each read through `take(1 << 20)`; the 1,400,000-character cap on the base64 stays.
-- [ ] **Step 4: Run** the harness with `FILTER=calling::signaling`. Expected: all pass, existing tests included.
-- [ ] **Step 5: Commit** `fix(teams-relay): ring for group video calls and decode every cp encoding`.
+- [x] **Step 2: Run** the harness with `FILTER=calling::signaling`. Expected: the four tests fail (109 returns None, no `group`/`video` fields, raw deflate and gzip fail).
+- [x] **Step 3: Implement.** `Incoming::of` accepts `EVT_CALL` and `EVT_GROUP_VIDEO_CALL`; `group` from `conversationInvitation.isMultiParty`, `video` = evt 109 or `callNotification.callModalities` holding `"Video"`. `notification_payload` tries `ZlibDecoder`, then `DeflateDecoder`, then `GzDecoder` on the `cp` bytes, each read through `take(1 << 20)`; the 1,400,000-character cap on the base64 stays.
+- [x] **Step 4: Run** the harness with `FILTER=calling::signaling`. Expected: all pass, existing tests included.
+- [x] **Step 5: Commit** `fix(teams-relay): ring for group video calls and decode every cp encoding`.
 
 ### Task 2: Answer a push that carries no offer
 
@@ -111,7 +111,7 @@ fn other_events_do_not_ring() {
 - Consumes: `Incoming` from Task 1.
 - Produces: `pub fn require_media(inc: &Incoming) -> bool` (true when `inc.offer` is empty), `pub fn attached_from(v: &Value, inc: &Incoming) -> Attached`, `Attached` gains `pub offer: Option<String>`.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
 
 ```rust
 #[test]
@@ -135,10 +135,10 @@ fn the_offer_of_the_attach_answer_is_kept() {
 }
 ```
 
-- [ ] **Step 2: Run** with `FILTER=calling::signaling`. Expected: compile failure (`require_media`, `attached_from`, `offer` missing).
-- [ ] **Step 3: Implement.** `attach` sends `"requireMediaContent": require_media(inc)` and parses its answer with `attached_from`. In `serve.rs` op `answer`: the offer is `attached.offer` when non-empty, else `inc.offer`; both empty gives the error `no offer to answer`.
-- [ ] **Step 4: Run** with `FILTER=calling::`. Expected: all pass.
-- [ ] **Step 5: Commit** `fix(teams-relay): answer calls whose push carries no offer`.
+- [x] **Step 2: Run** with `FILTER=calling::signaling`. Expected: compile failure (`require_media`, `attached_from`, `offer` missing).
+- [x] **Step 3: Implement.** `attach` sends `"requireMediaContent": require_media(inc)` and parses its answer with `attached_from`. In `serve.rs` op `answer`: the offer is `attached.offer` when non-empty, else `inc.offer`; both empty gives the error `no offer to answer`.
+- [x] **Step 4: Run** with `FILTER=calling::`. Expected: all pass.
+- [x] **Step 5: Commit** `fix(teams-relay): answer calls whose push carries no offer`.
 
 ### Task 3: Trouter supervisor with reconnect
 
@@ -171,7 +171,7 @@ pub fn socket_url(base: &url::Url, epid: &str, now_ms: u128) -> String; // wss f
 
 - `Trouter::connect` is removed. Reasons in `Link::Lost`: `"closed"` (close frame or socket end), `"silent"`, `"unauthorized"`, `"error: <first 80 chars>"`.
 
-- [ ] **Step 1: Write the failing tests** with a local server on `127.0.0.1:0` (`tokio_tungstenite::accept_async`) that sends `1::`, reads `5:::{"name":"user.authenticate",...}`, answers `5:1::{"name":"trouter.connected","args":[{"surl":"https://s/v4/f/<n>/"}]}` (`<n>` = connection number) and then follows each test's script. `Timing { ping: 100 ms, silence: 300 ms, backoff: vec![10 ms], connect: 2 s }`:
+- [x] **Step 1: Write the failing tests** with a local server on `127.0.0.1:0` (`tokio_tungstenite::accept_async`) that sends `1::`, reads `5:::{"name":"user.authenticate",...}`, answers `5:1::{"name":"trouter.connected","args":[{"surl":"https://s/v4/f/<n>/"}]}` (`<n>` = connection number) and then follows each test's script. `Timing { ping: 100 ms, silence: 300 ms, backoff: vec![10 ms], connect: 2 s }`:
 
 ```rust
 #[tokio::test]
@@ -217,10 +217,10 @@ fn socket_url_keeps_scheme_port_and_epid() {
 
 The existing `frames_of_the_socket` and `requests_answers_and_gzip_bodies` stay; the latter sets `generation: 0` in its `Request`.
 
-- [ ] **Step 2: Run** with `FILTER=calling::trouter`. Expected: compile failure (`Timing`, `Link`, `start`, `socket_url`, `generation` missing).
-- [ ] **Step 3: Implement** the supervisor. One task owns the socket and the reconnect loop. The current writer and generation live behind a shared handle that `answer()` reads. The read loop stamps `last_frame` on every frame (pings and heartbeats included); the ping tick closes the socket when `last_frame` is older than `timing.silence`. Backoff index resets to 0 after a socket reaches `trouter.connected`. Requests keep going to the one channel created by `start`; the `Link` channel gets every state change. `close()` stops the loop and sends `0::`.
-- [ ] **Step 4: Run** with `FILTER=calling::trouter`. Expected: all pass, each test under 2 s.
-- [ ] **Step 5: Commit** `fix(teams-relay): reconnect the calling Trouter socket instead of ending the worker`.
+- [x] **Step 2: Run** with `FILTER=calling::trouter`. Expected: compile failure (`Timing`, `Link`, `start`, `socket_url`, `generation` missing).
+- [x] **Step 3: Implement** the supervisor. One task owns the socket and the reconnect loop. The current writer and generation live behind a shared handle that `answer()` reads. The read loop stamps `last_frame` on every frame (pings and heartbeats included); the ping tick closes the socket when `last_frame` is older than `timing.silence`. Backoff index resets to 0 after a socket reaches `trouter.connected`. Requests keep going to the one channel created by `start`; the `Link` channel gets every state change. `close()` stops the loop and sends `0::`.
+- [x] **Step 4: Run** with `FILTER=calling::trouter`. Expected: all pass, each test under 2 s.
+- [x] **Step 5: Commit** `fix(teams-relay): reconnect the calling Trouter socket instead of ending the worker`.
 
 ### Task 4: Registration after a reconnect and every 40 minutes
 
@@ -245,7 +245,7 @@ impl Endpoint {
 
 - `Endpoint.token` becomes `Arc<std::sync::RwLock<String>>`, shared with the Trouter. `Endpoint::link` uses `self.trouter.surl()`.
 
-- [ ] **Step 1: Write the failing test:**
+- [x] **Step 1: Write the failing test:**
 
 ```rust
 #[test]
@@ -259,10 +259,10 @@ fn registration_is_due_after_forty_minutes_and_not_again_within_a_minute_of_a_tr
 }
 ```
 
-- [ ] **Step 2: Run** with `FILTER=calling::signaling`. Expected: compile failure.
-- [ ] **Step 3: Implement.** `start` calls `Trouter::start(.., Timing::default())` then `register()`; a first registration failure still closes the Trouter and returns `registrar <status>`. `echo` in `mod.rs` takes the new triple and ignores the `Link` receiver; its `registered` step reads `e.trouter.surl()`.
-- [ ] **Step 4: Run** with `FILTER=calling::`. Expected: all pass.
-- [ ] **Step 5: Commit** `fix(teams-relay): renew the calling registration every 40 minutes and after a reconnect`.
+- [x] **Step 2: Run** with `FILTER=calling::signaling`. Expected: compile failure.
+- [x] **Step 3: Implement.** `start` calls `Trouter::start(.., Timing::default())` then `register()`; a first registration failure still closes the Trouter and returns `registrar <status>`. `echo` in `mod.rs` takes the new triple and ignores the `Link` receiver; its `registered` step reads `e.trouter.surl()`.
+- [x] **Step 4: Run** with `FILTER=calling::`. Expected: all pass.
+- [x] **Step 5: Commit** `fix(teams-relay): renew the calling registration every 40 minutes and after a reconnect`.
 
 ### Task 5: The worker keeps its call through a reconnect
 
@@ -273,7 +273,7 @@ fn registration_is_due_after_forty_minutes_and_not_again_within_a_minute_of_a_tr
 - Consumes: `Endpoint::start`, `register`, `registration_due_now` (Task 4), `Link` (Task 3), `Incoming.group` / `video` (Task 1).
 - Produces: `fn first_time(seen: &mut HashMap<(String, String), Instant>, inc: &Incoming, now: Instant) -> bool` (prunes entries older than 120 s), `Worker::fresh_token(&mut self, inbox: &mut mpsc::UnboundedReceiver<Value>, force: bool)`.
 
-- [ ] **Step 1: Write the failing test** in a new `#[cfg(test)] mod tests` in `serve.rs`:
+- [x] **Step 1: Write the failing test** in a new `#[cfg(test)] mod tests` in `serve.rs`:
 
 ```rust
 #[test]
@@ -288,16 +288,16 @@ fn a_push_rings_once_per_two_minutes() {
 }
 ```
 
-- [ ] **Step 2: Run** with `FILTER=calling::serve`. Expected: compile failure.
-- [ ] **Step 3: Implement** in `serve()` and `Worker`:
+- [x] **Step 2: Run** with `FILTER=calling::serve`. Expected: compile failure.
+- [x] **Step 3: Implement** in `serve()` and `Worker`:
   - `select!` gets `links.recv()`. `Up { reconnected: true, .. }`: `register()` (failure logged), and with a call in progress `call.links = CallLinks::new(&self.e)`, then `keep_alive` at once, `call.kept` reset. `Lost { reason, retry_in }`: log `calling: trouter lost ({reason}), next try in {n} s`; `"unauthorized"` calls `fresh_token(inbox, true)`.
   - `requests.recv()` returning `None` (supervisor stopped) still ends the worker; `Lost` never does.
   - `tick()` calls `register()` when `registration_due_now()`. Every successful registration logs `calling: registered (<start|reconnect|renewal>)`; a failed one logs `calling: registration failed (<status>)`.
   - `on_request` drops a push that `first_time` has seen.
   - Op `answer`: when `accept_offer` or `accept` fails, the call state becomes `Ended` locally (no `decline`), the command answers the error.
   - `fresh_token` with `force` asks the light host even when the token is not near expiry.
-- [ ] **Step 4: Run** with `FILTER=calling::`. Expected: all pass.
-- [ ] **Step 5: Commit** `fix(teams-relay): keep calls through a Trouter reconnect and ring once per push`.
+- [x] **Step 4: Run** with `FILTER=calling::`. Expected: all pass.
+- [x] **Step 5: Commit** `fix(teams-relay): keep calls through a Trouter reconnect and ring once per push`.
 
 ### Task 6: Fetch the relay while the phone rings
 
@@ -307,7 +307,7 @@ fn a_push_rings_once_per_two_minutes() {
 **Interfaces:**
 - Produces: `pub const RELAY_FRESH: Duration = Duration::from_secs(120);`, `fn fresh_relay(cached: &Option<(Relay, Instant)>, now: Instant) -> Option<Relay>`, `Worker.relay: Arc<std::sync::Mutex<Option<(Relay, Instant)>>>`.
 
-- [ ] **Step 1: Write the failing test** in `serve.rs` tests:
+- [x] **Step 1: Write the failing test** in `serve.rs` tests:
 
 ```rust
 #[test]
@@ -320,10 +320,10 @@ fn a_relay_fetched_while_ringing_serves_the_answer_for_two_minutes() {
 }
 ```
 
-- [ ] **Step 2: Run** with `FILTER=calling::serve`. Expected: compile failure.
-- [ ] **Step 3: Implement.** After `ringing()`, `ring` spawns a task that runs `signaling::relay(&http, &account)` and stores `(relay, Instant::now())`; a failure stores nothing and is logged. `media()` takes `fresh_relay(..)` when present, else fetches as today. Outgoing calls unchanged.
-- [ ] **Step 4: Run** with `FILTER=calling::`. Expected: all pass.
-- [ ] **Step 5: Commit** `perf(teams-relay): fetch the call relay while the phone rings`.
+- [x] **Step 2: Run** with `FILTER=calling::serve`. Expected: compile failure.
+- [x] **Step 3: Implement.** After `ringing()`, `ring` spawns a task that runs `signaling::relay(&http, &account)` and stores `(relay, Instant::now())`; a failure stores nothing and is logged. `media()` takes `fresh_relay(..)` when present, else fetches as today. Outgoing calls unchanged.
+- [x] **Step 4: Run** with `FILTER=calling::`. Expected: all pass.
+- [x] **Step 5: Commit** `perf(teams-relay): fetch the call relay while the phone rings`.
 
 ### Task 7: A report for every call
 
@@ -349,7 +349,7 @@ impl Report {
 - JSON keys: `since`, `direction`, `peer`, `group`, `video`, `steps`, `trouterLost`, `answered`, `end`, plus the `media` object (`codec`, `pair`, `rtp: {sent, received, undecoded}`, `decodedMs`) built in `serve.rs` from `Media` and its counters.
 - Steps recorded by `serve.rs`: `ring`, `attached`, `ringing-sent`, `relay` (`cached` or `fetched`), `answer`, `accepted` (codec), `trouter-lost` (reason), `trouter-up` (`surl changed` or `same surl`), `keepalive`, `end` (reason).
 
-- [ ] **Step 1: Write the failing tests** in `report.rs`:
+- [x] **Step 1: Write the failing tests** in `report.rs`:
 
 ```rust
 #[test]
@@ -381,17 +381,17 @@ fn a_detail_is_cut_at_200_characters() {
 }
 ```
 
-- [ ] **Step 2: Run** with `FILTER=calling::report`. Expected: compile failure (module missing).
-- [ ] **Step 3: Implement** `report.rs`, then record the steps in `serve.rs` and call `finish` where `tick()` handles `State::Ended` today (next to the existing stderr summary, which stays). A report that fails to write is logged and does not stop the worker.
-- [ ] **Step 4: Run** the full suite: `FILTER=` with `CLIPPY=1`. Expected: every test passes, clippy reports nothing.
-- [ ] **Step 5: Commit** `feat(teams-relay): write a report for every call`.
+- [x] **Step 2: Run** with `FILTER=calling::report`. Expected: compile failure (module missing).
+- [x] **Step 3: Implement** `report.rs`, then record the steps in `serve.rs` and call `finish` where `tick()` handles `State::Ended` today (next to the existing stderr summary, which stays). A report that fails to write is logged and does not stop the worker.
+- [x] **Step 4: Run** the full suite: `FILTER=` with `CLIPPY=1`. Expected: every test passes and clippy reports nothing in `calling/`; the findings in `everid_form.rs`, `routes/events.rs` and `routes/everflow.rs` are the ones `main` already has.
+- [x] **Step 5: Commit** `feat(teams-relay): write a report for every call`.
 - [ ] **Step 6: Push the branch and open the PR.** Title `fix(teams-relay): calling worker survives Trouter drops`, empty body. Do not merge.
 - [ ] **Step 7: Clean up the scratch** on oe-vm: `rm -rf /var/tmp/hardening /var/tmp/hardening.tar` and `sudo docker volume rm hardening-cargo`.
 
-### Task 8: Live checks (needs the owner's yes; production slot 6's worker is off during the test)
+### Task 8: Live checks (open; production slot 6's worker is off during the test, so it needs approval first)
 
 **Files:**
-- None committed. Results go to the vault (`01_Projects/personal/teamsrelay.md`, Log and Traps).
+- None committed. The results are recorded outside the repository, with the receipts of each check.
 
 Static worker build without WSL, on oe-vm, from the branch tarball of the harness:
 
@@ -408,4 +408,4 @@ Then `teams-relay/lab/calls/incoming.sh` (slot `SLOT=6`) with `/tmp/teamsrelay-c
 - [ ] **Step 3: Drop while ringing.** Same kill before answering. Expected: the ring ends within 60 s.
 - [ ] **Step 4: Group video call.** Laptop starts a group video call that includes the slot 6 account. Expected: it rings (`group: true`, `video: true` in the report). Answer and record the result: success, or `answer failed: <reason>` with the call ended locally.
 - [ ] **Step 5: Registration renewal.** Leave the test worker idle 42 minutes (it recycles itself at 45). Expected: one `calling: registered (renewal)` line at about 40 minutes, and a call from the laptop at minute 41 rings.
-- [ ] **Step 6: Clean up** with `teams-relay/lab/calls/cleanup.sh` (slot 6 worker back on, calls flags printed) and write the results into the vault.
+- [ ] **Step 6: Clean up** with `teams-relay/lab/calls/cleanup.sh` (slot 6 worker back on, calls flags printed) and record the results.

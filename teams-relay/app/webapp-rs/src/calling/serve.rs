@@ -7,6 +7,7 @@
 use super::bridge::Hub;
 use super::codec::FRAME_20;
 use super::media::{Media, relay_servers};
+use super::report::Report;
 use super::signaling::{
     Account, Attached, CallLinks, Conversation, EarlyAnswers, Endpoint, Event, Incoming, REGISTER_RETRY, Relay, attach, event_of, relay, uuid,
 };
@@ -88,6 +89,15 @@ enum RelaySource {
     Fetched,
 }
 
+impl RelaySource {
+    fn name(self) -> &'static str {
+        match self {
+            RelaySource::Cached => "cached",
+            RelaySource::Fetched => "fetched",
+        }
+    }
+}
+
 /// The cached relay when there is one, else the one `fetch` finds; `fetch` is not polled when the cache serves.
 async fn relay_or(cached: Option<Relay>, fetch: impl Future<Output = R<Relay>>) -> R<(Relay, RelaySource)> {
     match cached {
@@ -146,6 +156,11 @@ struct Call {
     keepalive: Option<Task>,
     /// the relay of an incoming call, fetched while it rings
     prefetch: Option<Prefetch>,
+    report: Report,
+    /// why the call ended, as the report says it
+    ended: Option<String>,
+    /// the Trouter socket the links of the call are on
+    surl: String,
 }
 
 impl Call {
@@ -176,10 +191,56 @@ impl Call {
     }
 
     /// The keepalives of the call, sent from a task of their own; one still on its way is replaced.
-    fn keep_alive(&mut self, e: &Arc<Endpoint>) {
+    fn keep_alive(&mut self, e: &Arc<Endpoint>, why: &str) {
         let (e, conversation, leg, links) = (e.clone(), self.conversation().clone(), self.call_leg.clone(), self.links.clone());
         self.keepalive = Some(Task::spawn(async move { conversation.keep_alive(&e, leg.as_deref(), &links).await }));
         self.kept = Instant::now();
+        self.report.step("keepalive", why);
+    }
+
+    /// The call ends for `reason`; the first reason stays, whatever ends it after.
+    fn end(&mut self, reason: &str) {
+        if self.state == State::Ended {
+            return;
+        }
+        self.state = State::Ended;
+        self.ended = Some(reason.to_string());
+        self.report.step("end", reason);
+    }
+
+    /// The relay of the call's own ring when it is fresh. The ring's slot is released here, so a fetch still pending stops
+    /// instead of running beside the fetch an answer makes without it.
+    fn take_relay(&mut self, now: Instant) -> Option<Relay> {
+        self.prefetch.take()?.fresh(now)
+    }
+
+    /// The relay choice of an answer or a dial, recorded when it was made.
+    fn note_relay(&mut self, chosen: Option<RelaySource>) {
+        if let Some(source) = chosen {
+            self.report.step("relay", source.name());
+        }
+    }
+
+    /// The media of the call as the report has it: codec, pair and the counters as they stand; null without a media session.
+    async fn media_summary(&self) -> Value {
+        let Some(m) = &self.media else { return Value::Null };
+        let c = &m.counters;
+        json!({
+            "codec": m.sending(),
+            "pair": m.selected_pair().await,
+            "rtp": {
+                "sent": c.sent.load(Ordering::Relaxed),
+                "received": c.received.load(Ordering::Relaxed),
+                "undecoded": c.undecoded.load(Ordering::Relaxed),
+            },
+            "decodedMs": c.decoded_samples.load(Ordering::Relaxed) / 48,
+        })
+    }
+
+    /// Writes the report of the call, once, with the reason it ended for and the media as it stands.
+    async fn finish(&self, state_dir: &Path) {
+        let media = self.media_summary().await;
+        write_report(&self.report, state_dir, self.ended.as_deref().unwrap_or("ended"), self.answered, media);
     }
 
     fn audio_summary(&self) -> Option<Value> {
@@ -302,6 +363,49 @@ async fn next_link(links: &mut Option<mpsc::UnboundedReceiver<Link>>) -> Link {
     std::future::pending().await
 }
 
+/// A failure as a log line and a report carry it: up to three lowercase words and a three-digit status from the start of
+/// the error, nothing a server or a library wrote after them.
+fn safe(err: &Fail) -> String {
+    if let Fail::Status { status, .. } = err {
+        return format!("http {status}");
+    }
+    let text = crate::agent::text_of(err);
+    let mut kept: Vec<&str> = vec![];
+    for token in text.split_whitespace() {
+        let (word, more) = token.strip_suffix(':').map_or((token, true), |w| (w, false));
+        if word.len() == 3 && word.bytes().all(|b| b.is_ascii_digit()) {
+            kept.push(word);
+            break;
+        }
+        if kept.len() == 3 || word.is_empty() || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+            break;
+        }
+        kept.push(word);
+        if !more {
+            break;
+        }
+    }
+    if kept.is_empty() { "error".into() } else { kept.join(" ") }
+}
+
+/// The Trouter loss as a report names it: one of four words, never the text of a socket error.
+fn lost_reason(reason: &str) -> &'static str {
+    match reason {
+        "closed" => "closed",
+        "silent" => "silent",
+        "unauthorized" => "unauthorized",
+        _ => "error",
+    }
+}
+
+/// Writes the report of a call that is over; one that fails to write is logged, with the kind of the error, and does not stop
+/// the worker.
+fn write_report(report: &Report, state_dir: &Path, end: &str, answered: bool, media: Value) {
+    if let Err(err) = report.finish(state_dir, end, answered, media) {
+        eprintln!("calling: call report not written ({:?})", err.kind());
+    }
+}
+
 /// Why an answer failed, as the app and the call report get it: the stage and, for the accept, the status; never the text
 /// of the error, which can carry a link or a body.
 fn answer_failure(stage: &str, err: &Fail) -> String {
@@ -374,7 +478,7 @@ impl Worker {
         self.registering = Some(Task::spawn(async move {
             match e.register().await {
                 Ok(()) => eprintln!("calling: registered ({kind})"),
-                Err(err) => eprintln!("calling: registration failed ({})", crate::agent::text_of(&err)),
+                Err(err) => eprintln!("calling: registration failed ({})", safe(&err)),
             }
         }));
     }
@@ -384,29 +488,38 @@ impl Worker {
     /// worker.
     fn on_link(&mut self, link: Link) {
         match link {
-            Link::Up { reconnected, .. } => {
+            Link::Up { surl, reconnected } => {
                 self.refusal.clear();
                 if !reconnected {
                     return;
                 }
                 self.register_in_background("reconnect", true);
                 let Some(call) = self.call.as_mut().filter(|c| c.state != State::Ended) else { return };
+                let moved = call.surl != surl;
+                call.surl = surl;
+                call.report.step("trouter-up", if moved { "surl changed" } else { "same surl" });
                 call.relink(CallLinks::new(&self.e));
-                call.keep_alive(&self.e);
+                call.keep_alive(&self.e, "reconnect");
             }
             Link::Lost { reason, retry_in } => {
-                eprintln!("calling: trouter lost ({reason}), next try in {} s", retry_in.as_secs());
+                let kind = lost_reason(&reason);
+                eprintln!("calling: trouter lost ({kind}), next try in {} s", retry_in.as_secs());
                 if reason == "unauthorized" {
                     self.refusal.refused(self.e.token());
+                }
+                if let Some(call) = self.call.as_mut().filter(|c| c.state != State::Ended) {
+                    call.report.lost();
+                    call.report.step("trouter-lost", kind);
                 }
             }
         }
     }
 
     /// A media session through the relay of the tenant, `cached` when given, else fetched now; the speaker goes to the
-    /// hub of the call.
-    async fn media(&self, hub: Option<Arc<Hub>>, cached: Option<Relay>) -> R<(Arc<Media>, RelaySource)> {
+    /// hub of the call. `chosen` has the relay source as soon as it is picked, whether or not the session then comes up.
+    async fn media(&self, hub: Option<Arc<Hub>>, cached: Option<Relay>, chosen: &mut Option<RelaySource>) -> R<Arc<Media>> {
         let (r, source) = relay_or(cached, relay(&self.e.http, &self.account_now())).await?;
+        *chosen = Some(source);
         let (speaker, mut heard) = mpsc::unbounded_channel::<Vec<i16>>();
         let media = Arc::new(Media::new(relay_servers(&r), speaker).await?);
         tokio::spawn(async move {
@@ -417,7 +530,7 @@ impl Worker {
             }
         });
         eprintln!("calling: relay {source:?}");
-        Ok((media, source))
+        Ok(media)
     }
 
     async fn hub() -> Option<Arc<Hub>> {
@@ -425,8 +538,8 @@ impl Worker {
         let token = std::env::var("CALL_AUDIO_TOKEN_FILE").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| t.trim().to_string());
         match Hub::connect(&url, token.as_deref()).await {
             Ok(h) => Some(Arc::new(h)),
-            Err(e) => {
-                eprintln!("calling: audio hub: {e}");
+            Err(_) => {
+                eprintln!("calling: audio hub unavailable");
                 None
             }
         }
@@ -442,9 +555,6 @@ impl Worker {
     /// A request of the service on Trouter: answered at once, then acted on.
     async fn on_request(&mut self, req: Request) {
         let body = req.json();
-        if std::env::var("CALLING_DEBUG").is_ok() {
-            eprintln!("{}", json!({ "callback": req.name(), "body": body }));
-        }
         if let Some(inc) = Incoming::of(&body) {
             self.e.trouter.answer(&req, 200, "");
             if self.call.is_none() && first_time(&mut self.seen, &inc, Instant::now()) {
@@ -463,7 +573,7 @@ impl Worker {
                     match conv.acknowledge_media(&self.e, &ack).await {
                         Ok(s) if (200..300).contains(&s) => {}
                         Ok(s) => eprintln!("calling: media answer acknowledgement {s}"),
-                        Err(e) => eprintln!("calling: media answer acknowledgement: {e}"),
+                        Err(e) => eprintln!("calling: media answer acknowledgement: {}", safe(&e)),
                     }
                 }
             }
@@ -475,32 +585,46 @@ impl Worker {
                             call.state = State::Connected;
                             call.answered = true;
                             call.call_leg = req.json()["callAcceptance"]["links"]["callLeg"].as_str().map(String::from);
+                            call.report.step("accepted", &media.sending().unwrap_or_default());
                         }
                         Err(e) => {
-                            eprintln!("calling: answer of the far end: {e}");
-                            call.state = State::Ended;
+                            eprintln!("calling: answer of the far end: {}", safe(&e));
+                            call.end("answer failed: far end");
                         }
                     }
                 }
             }
-            Event::Ended(_) => call.state = State::Ended,
+            Event::Ended(_) => call.end("remote end"),
             _ => {}
         }
     }
 
     /// An incoming call: attached, ringing, reported until answered, declined, or gone.
     async fn ring(&mut self, inc: Incoming) {
+        let since = crate::agent::now_ms();
+        let mut report = Report::new(since, "in", &inc.caller, inc.group, inc.video);
+        report.step("ring", "");
         let links = CallLinks::new(&self.e);
         let attached = match attach(&self.e, &inc, &links).await {
             Ok(a) => a,
             Err(e) => {
-                eprintln!("calling: attach: {e}");
+                let why = safe(&e);
+                eprintln!("calling: attach: {why}");
+                report.step("attached", &format!("failed: {why}"));
+                report.step("end", "attach failed");
+                write_report(&report, &self.state_dir, "attach failed", false, Value::Null);
                 return;
             }
         };
+        report.step("attached", "");
         let rang = attached.ringing(&self.e).await;
-        if let Err(e) = &rang {
-            eprintln!("calling: ringing: {e}");
+        match &rang {
+            Ok(()) => report.step("ringing-sent", "ok"),
+            Err(e) => {
+                let why = safe(e);
+                eprintln!("calling: ringing: {why}");
+                report.step("ringing-sent", &format!("failed: {why}"));
+            }
         }
         let prefetch = rang.is_ok().then(|| {
             let (http, account) = (self.e.http.clone(), self.account_now());
@@ -509,7 +633,7 @@ impl Worker {
         let caller = if inc.caller.is_empty() { "Incoming call".to_string() } else { inc.caller.clone() };
         self.call = Some(Call {
             caller,
-            since: crate::agent::now_ms(),
+            since,
             state: State::Ringing,
             answered: false,
             muted: false,
@@ -523,6 +647,9 @@ impl Worker {
             kept: Instant::now(),
             keepalive: None,
             prefetch,
+            report,
+            ended: None,
+            surl: self.e.trouter.surl(),
         });
     }
 
@@ -537,10 +664,29 @@ impl Worker {
         }
         let reason = answer_failure(stage, err);
         eprintln!("calling: {reason}");
-        if end && let Some(call) = self.call.as_mut() {
-            call.state = State::Ended;
+        if let Some(call) = self.call.as_mut() {
+            call.report.step("answer", &reason);
+            if end {
+                call.end(&reason);
+            }
         }
         other(reason)
+    }
+
+    /// The media, the offer and the conversation of an outgoing call; it always fetches its relay.
+    async fn dial(&self, peer: &str, report: &mut Report) -> R<(Arc<Media>, Option<Arc<Hub>>, Conversation, CallLinks)> {
+        let hub = Self::hub().await;
+        let mut chosen = None;
+        let made = self.media(hub.clone(), None, &mut chosen).await;
+        if let Some(source) = chosen {
+            report.step("relay", source.name());
+        }
+        let media = made?;
+        let offer = media.offer().await?;
+        let links = CallLinks::new(&self.e);
+        let conv = Conversation::create(&self.e, &links, &[json!({ "id": peer, "participantId": uuid() })], &offer).await?;
+        Self::start_audio(&media, hub.clone());
+        Ok((media, hub, conv, links))
     }
 
     async fn command(&mut self, m: &Map<String, Value>) -> R<()> {
@@ -554,16 +700,21 @@ impl Worker {
                 if !regex::Regex::new(r"(?i)^8:orgid:[a-f0-9-]{36}$").expect("fixed").is_match(peer) {
                     return Err(other("invalid peer"));
                 }
-                let hub = Self::hub().await;
-                let (media, _) = self.media(hub.clone(), None).await?;
-                let offer = media.offer().await?;
-                let links = CallLinks::new(&self.e);
-                let conv = Conversation::create(&self.e, &links, &[json!({ "id": peer, "participantId": uuid() })], &offer).await?;
-                Self::start_audio(&media, hub.clone());
+                let since = crate::agent::now_ms();
+                let mut report = Report::new(since, "out", peer, false, false);
+                let (media, hub, conv, links) = match self.dial(peer, &mut report).await {
+                    Ok(d) => d,
+                    Err(err) => {
+                        let reason = format!("call failed: {}", safe(&err));
+                        report.step("end", &reason);
+                        write_report(&report, &self.state_dir, &reason, false, Value::Null);
+                        return Err(err);
+                    }
+                };
                 let name = m.get("name").and_then(Value::as_str).unwrap_or(peer).to_string();
                 self.call = Some(Call {
                     caller: name,
-                    since: crate::agent::now_ms(),
+                    since,
                     state: State::Connecting,
                     answered: false,
                     muted: false,
@@ -577,6 +728,9 @@ impl Worker {
                     kept: Instant::now(),
                     keepalive: None,
                     prefetch: None,
+                    report,
+                    ended: None,
+                    surl: self.e.trouter.surl(),
                 });
                 Ok(())
             }
@@ -590,19 +744,24 @@ impl Worker {
                     return Err(other("call not ringing"));
                 }
                 let (offer, leg) = attached.media_for(inc).ok_or_else(|| other("no offer to answer"))?;
+                if let Some(call) = self.call.as_mut() {
+                    call.report.step("answer", "requested");
+                }
                 let hub = Self::hub().await;
-                let cached = self.call.as_ref().and_then(|c| c.prefetch.as_ref()).and_then(|p| p.fresh(Instant::now()));
-                let media = match self.media(hub.clone(), cached).await {
-                    Ok((m, _)) => m,
+                let cached = self.call.as_mut().and_then(|c| c.take_relay(Instant::now()));
+                let mut chosen = None;
+                let made = self.media(hub.clone(), cached, &mut chosen).await;
+                if let Some(call) = self.call.as_mut() {
+                    call.note_relay(chosen);
+                }
+                let media = match made {
+                    Ok(m) => m,
                     Err(err) => return Err(self.answer_failed(hub, None, "media", &err, false).await),
                 };
                 let answer = match media.accept_offer(&offer).await {
                     Ok(a) => a,
                     Err(err) => return Err(self.answer_failed(hub, Some(media), "offer", &err, true).await),
                 };
-                if std::env::var("CALLING_DEBUG").is_ok() {
-                    eprintln!("{}", json!({ "offer": offer, "answer": answer }));
-                }
                 let accepted = match self.call.as_ref().map(|c| &c.side) {
                     Some(Side::Incoming { attached, .. }) => attached.accept(&self.e, &answer, &leg).await,
                     _ => Err(other("call gone")),
@@ -614,6 +773,7 @@ impl Worker {
                 let call = self.call.as_mut().ok_or_else(|| other("call gone"))?;
                 Self::start_audio(&media, hub.clone());
                 call.call_leg = links.get("callLeg").and_then(Value::as_str).map(String::from);
+                call.report.step("accepted", &media.sending().unwrap_or_default());
                 call.media = Some(media);
                 call.hub = hub;
                 call.state = State::Connected;
@@ -626,7 +786,7 @@ impl Worker {
                     (Side::Incoming { attached, .. }, State::Ringing) => attached.decline(&self.e).await?,
                     _ => call.conversation().leave(&self.e).await?,
                 }
-                call.state = State::Ended;
+                call.end("hangup");
                 Ok(())
             }
             "mute" => {
@@ -664,16 +824,16 @@ impl Worker {
         }
         let Some(call) = self.call.as_mut() else { return };
         if call.state == State::Ringing && call.started.elapsed() > RING_FOR {
-            call.state = State::Ended;
+            call.end("ring expired");
         }
         if let Some(media) = &call.media {
             use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as S;
             if matches!(media.state(), S::Failed | S::Closed) && call.state != State::Ringing {
-                call.state = State::Ended;
+                call.end("media failed");
             }
         }
         if call.state == State::Connected && call.kept.elapsed() > KEEP_ALIVE {
-            call.keep_alive(&self.e);
+            call.keep_alive(&self.e, "timer");
         }
         let report = call.report();
         self.out.send(&report);
@@ -693,6 +853,7 @@ impl Worker {
                     c.decoded_samples.load(Ordering::Relaxed) / 48
                 );
             }
+            call.finish(&self.state_dir).await;
             if let Some(h) = &call.hub {
                 h.close();
             }
@@ -708,13 +869,15 @@ impl Worker {
     async fn stop(&mut self) {
         self.registering = None;
         self.asking = None;
-        if let Some(call) = self.call.take() {
+        if let Some(mut call) = self.call.take() {
             if call.state != State::Ended {
                 let _ = match (&call.side, call.state) {
                     (Side::Incoming { attached, .. }, State::Ringing) => attached.decline(&self.e).await,
                     _ => call.conversation().leave(&self.e).await,
                 };
+                call.end("worker stopped");
             }
+            call.finish(&self.state_dir).await;
             if let Some(m) = &call.media {
                 m.close().await;
             }
@@ -889,6 +1052,9 @@ mod tests {
             kept: past,
             keepalive: None,
             prefetch: None,
+            report: Report::new(7, "in", "8:orgid:caller", false, false),
+            ended: None,
+            surl: "https://s/v4/f/1/".into(),
         }
     }
 
@@ -1486,6 +1652,246 @@ mod tests {
             assert!(ended);
             registrar.release();
             w.stop().await;
+        })
+        .await;
+    }
+
+    /// The reports in a state directory, by name.
+    fn written(dir: &Path) -> Vec<Value> {
+        let Ok(entries) = std::fs::read_dir(dir.join("call-reports")) else { return vec![] };
+        let mut files: Vec<PathBuf> = entries.map(|e| e.expect("entry").path()).collect();
+        files.sort();
+        files.iter().map(|f| serde_json::from_slice(&std::fs::read(f).expect("report")).expect("json")).collect()
+    }
+
+    fn step_names(v: &Value) -> Vec<String> {
+        v["steps"].as_array().expect("steps").iter().map(|s| s[1].as_str().expect("name").to_string()).collect()
+    }
+
+    struct Flag(Arc<AtomicBool>);
+
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_failure_is_reduced_to_a_few_words_and_a_status() {
+        let secret = other("accept 500: {\"callback\":\"https://cb.example/x\",\"blob\":\"v=0\"}");
+        assert_eq!(safe(&secret), "accept 500");
+        assert_eq!(safe(&other("relay token 401")), "relay token 401");
+        assert_eq!(safe(&other("registrar unreachable")), "registrar unreachable");
+        assert_eq!(safe(&other("error sending request for url (https://x/y?token=abc)")), "error sending request");
+        assert_eq!(safe(&other("trouter: error: io secret")), "trouter");
+        assert_eq!(safe(&other("Bearer abc.def")), "error");
+        assert_eq!(safe(&other("")), "error");
+        assert_eq!(safe(&Fail::Status { status: 503, what: "https://x/y?token=abc".into() }), "http 503");
+    }
+
+    #[test]
+    fn a_trouter_loss_is_one_of_four_words() {
+        for known in ["closed", "silent", "unauthorized"] {
+            assert_eq!(lost_reason(known), known);
+        }
+        assert_eq!(lost_reason("error: io ConnectionReset wss://x/?token=abc"), "error");
+    }
+
+    #[tokio::test]
+    async fn an_answer_takes_the_slot_of_its_ring_and_a_pending_fetch_ends_with_it() {
+        let (done, fetch) = held();
+        let mut call = call_of(State::Ringing);
+        call.prefetch = Some(Prefetch::start(fetch));
+        done.send(Ok(relay("ring.example"))).ok();
+        settled("the relay was kept", || call.prefetch.as_ref().is_some_and(|p| p.fresh(Instant::now()).is_some())).await;
+        assert_eq!(call.take_relay(Instant::now()).map(|r| r.fqdn), Some("ring.example".into()));
+        assert!(call.prefetch.is_none());
+        assert!(call.take_relay(Instant::now()).is_none());
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Flag(dropped.clone());
+        let (late, fetch) = held();
+        let mut call = call_of(State::Ringing);
+        call.prefetch = Some(Prefetch::start(async move {
+            let _flag = flag;
+            fetch.await
+        }));
+        tokio::task::yield_now().await;
+        assert!(call.take_relay(Instant::now()).is_none());
+        assert!(call.prefetch.is_none());
+        settled("the pending fetch was dropped", || dropped.load(Ordering::SeqCst)).await;
+        assert!(late.send(Ok(relay("late.example"))).is_err());
+
+        let (done, fetch) = held();
+        let mut call = call_of(State::Ringing);
+        call.prefetch = Some(Prefetch::start(fetch));
+        done.send(Ok(relay("old.example"))).ok();
+        settled("the relay was kept", || call.prefetch.as_ref().is_some_and(|p| p.fresh(Instant::now()).is_some())).await;
+        assert!(call.take_relay(Instant::now() + RELAY_FRESH + Duration::from_secs(1)).is_none());
+        assert!(call.prefetch.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_ring_that_expires_is_reported_once_with_its_steps_and_the_link_events() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let dir = rig.dir.clone();
+            let mut call = call_of(State::Ringing);
+            call.call_leg = Some(rig.controller.url.clone());
+            rig.w.call = Some(call);
+            rig.w.on_link(Link::Lost { reason: "error: io secret-detail".into(), retry_in: Duration::from_secs(1) });
+            rig.w.on_link(Link::Up { surl: "https://s/v4/f/9/".into(), reconnected: true });
+            rig.w.on_link(Link::Up { surl: "https://s/v4/f/9/".into(), reconnected: true });
+            rig.w.call.as_mut().expect("call").started = Instant::now().checked_sub(Duration::from_secs(61)).expect("uptime");
+            rig.w.tick().await;
+            rig.w.tick().await;
+            assert!(rig.w.call.is_none());
+            let all = written(&dir);
+            assert_eq!(all.len(), 1);
+            let v = &all[0];
+            assert_eq!(step_names(v), ["trouter-lost", "trouter-up", "keepalive", "trouter-up", "keepalive", "end"]);
+            let detail = |i: usize| v["steps"][i][2].as_str().expect("detail").to_string();
+            assert_eq!([detail(0), detail(1), detail(2), detail(3), detail(5)], ["error", "surl changed", "reconnect", "same surl", "ring expired"]);
+            assert_eq!((v["trouterLost"].clone(), v["end"].clone(), v["answered"].clone()), (json!(1), json!("ring expired"), json!(false)));
+            assert_eq!((v["since"].clone(), v["direction"].clone(), v["peer"].clone()), (json!(7), json!("in"), json!("8:orgid:caller")));
+            assert_eq!(v["media"], Value::Null);
+            assert!(!v.to_string().contains("secret-detail"));
+            rig.w.stop().await;
+            assert_eq!(written(&dir).len(), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_answer_ends_the_call_locally_and_the_report_has_the_relay_and_a_safe_reason() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let dir = rig.dir.clone();
+            rig.w.call = Some(call_of(State::Ringing));
+            let call = rig.w.call.as_mut().expect("call");
+            call.note_relay(None);
+            call.note_relay(Some(RelaySource::Fetched));
+            let err = other("accept 500: {\"callback\":\"https://cb.example/x\",\"blob\":\"v=0 token=abc\"}");
+            let reply = rig.w.answer_failed(None, None, "accept", &err, true).await;
+            assert_eq!(crate::agent::text_of(&reply), "answer failed: accept 500");
+            assert_eq!(rig.w.call.as_ref().map(|c| c.state), Some(State::Ended));
+            rig.w.tick().await;
+            assert!(rig.w.call.is_none());
+            let all = written(&dir);
+            assert_eq!(all.len(), 1);
+            let v = &all[0];
+            assert_eq!(step_names(v), ["relay", "answer", "end"]);
+            assert_eq!(v["steps"][0][2], "fetched");
+            assert_eq!((v["end"].clone(), v["answered"].clone()), (json!("answer failed: accept 500"), json!(false)));
+            let text = v.to_string();
+            assert!(!text.contains("https") && !text.contains("token") && !text.contains("v=0"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_call_that_ends_in_the_loop_is_reported_once_and_a_later_stop_adds_nothing() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let dir = rig.dir.clone();
+            rig.w.call = Some(ringing_for(call_of(State::Ringing), 61));
+            let (ended, mut w) = play(rig, |mut h| async move {
+                h.message("the ring ended", |m| m["call"]["ended"] == true).await;
+                h.sync().await;
+            })
+            .await;
+            assert!(!ended);
+            assert!(w.call.is_none());
+            w.stop().await;
+            let all = written(&dir);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0]["end"], "ring expired");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_a_call_reports_it_once_and_keeps_the_reason_it_already_had() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let dir = rig.dir.clone();
+            rig.w.call = Some(call_of(State::Connected));
+            let (ended, mut w) = play(rig, |mut h| async move {
+                h.message("the call", |m| m["call"]["active"] == true).await;
+            })
+            .await;
+            assert!(!ended);
+            assert!(written(&dir).is_empty());
+            w.stop().await;
+            let all = written(&dir);
+            assert_eq!(all.len(), 1);
+            assert_eq!((all[0]["end"].clone(), all[0]["answered"].clone()), (json!("worker stopped"), json!(true)));
+            assert_eq!(step_names(&all[0]), ["end"]);
+
+            let rig = new_rig().await;
+            let dir = rig.dir.clone();
+            let mut w = rig.w;
+            let mut call = call_of(State::Connected);
+            call.end("remote end");
+            w.call = Some(call);
+            w.stop().await;
+            let all = written(&dir);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0]["end"], "remote end");
+            assert_eq!(step_names(&all[0]), ["end"]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_worker_report_read_back_after_the_call_with_the_oldest_reports_pruned() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let dir = rig.dir.clone();
+            let reports = dir.join("call-reports");
+            std::fs::create_dir_all(&reports).expect("dir");
+            for n in 0..30u64 {
+                std::fs::write(reports.join(format!("{}-in.json", 1_000 + n)), b"{}").expect("old report");
+            }
+            std::fs::write(reports.join("notes.json"), b"keep").expect("foreign file");
+            let mut call = ringing_for(call_of(State::Ringing), 61);
+            call.report = Report::new(1_700_000_000_000, "in", "8:orgid:0a1b2c3d-0000-4000-8000-123456789abc", true, false);
+            for (step, detail) in [("ring", ""), ("attached", ""), ("ringing-sent", "ok")] {
+                call.report.step(step, detail);
+            }
+            call.note_relay(Some(RelaySource::Cached));
+            rig.w.call = Some(call);
+            rig.w.on_link(Link::Lost { reason: "closed".into(), retry_in: Duration::from_secs(1) });
+            rig.w.tick().await;
+            let path = reports.join("1700000000000-in.json");
+            println!("REPORT {}", std::fs::read_to_string(&path).expect("report"));
+            let entries = std::fs::read_dir(&reports).expect("dir");
+            let mut left: Vec<String> = entries.map(|e| e.expect("entry").file_name().into_string().expect("name")).collect();
+            left.sort();
+            println!("FILES {} first {} last {}", left.len(), left[0], left[left.len() - 1]);
+            assert_eq!(left.len(), 31);
+            assert!(left.contains(&"notes.json".to_string()));
+            assert!(!left.contains(&"1000-in.json".to_string()));
+            assert!(left.contains(&"1001-in.json".to_string()));
+            let v: Value = serde_json::from_slice(&std::fs::read(&path).expect("report")).expect("json");
+            assert_eq!((v["group"].clone(), v["trouterLost"].clone(), v["end"].clone()), (json!(true), json!(1), json!("ring expired")));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_report_that_cannot_be_written_does_not_stop_the_worker() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let file = rig.dir.join("not-a-directory");
+            std::fs::write(&file, b"x").expect("file");
+            rig.w.state_dir = file;
+            let mut call = call_of(State::Connected);
+            call.end("remote end");
+            rig.w.call = Some(call);
+            rig.w.tick().await;
+            assert!(rig.w.call.is_none());
+            rig.w.stop().await;
         })
         .await;
     }

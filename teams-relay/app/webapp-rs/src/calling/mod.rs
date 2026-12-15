@@ -5,6 +5,7 @@
 pub mod bridge;
 pub mod codec;
 pub mod media;
+pub mod report;
 pub mod sdp;
 pub mod serve;
 pub mod signaling;
@@ -75,18 +76,12 @@ pub async fn echo(discovery: &Value, peer: Option<&str>, seconds: u64) -> R<Valu
             step("callback", json!({ "name": req.name() }));
             match ev {
                 Event::MediaAnswer { endpoint, answer, ack } => {
-                    if std::env::var("CALLING_DEBUG").is_ok() {
-                        eprintln!("{}", json!({ "mediaAnswer": answer, "standard": sdp::from_ngc(&answer).map(|a| a.sdp) }));
-                    }
                     early.add(&endpoint, &answer);
                     let status = conv.acknowledge_media(&e, &ack).await?;
                     step("media-answer", json!({ "endpoint": endpoint, "acknowledged": status }));
                 }
                 Event::Accepted { by, endpoint, answer } => {
                     let answer = early.of_acceptance(&endpoint, &answer);
-                    if std::env::var("CALLING_DEBUG").is_ok() {
-                        eprintln!("{}", json!({ "answer": answer }));
-                    }
                     media.answer(&answer).await?;
                     accepted = Some(Instant::now());
                     step("accepted", json!({ "by": by, "endpoint": endpoint, "codec": media.sending() }));

@@ -34,7 +34,7 @@ pub async fn echo(discovery: &Value, peer: Option<&str>, seconds: u64) -> R<Valu
     let http = signaling::http();
     let r = relay(&http, &account).await?;
     step("relay", json!({ "turn": r.fqdn, "allocating": r.udp_host }));
-    let (e, mut requests) = Endpoint::start(account).await?;
+    let (e, mut requests, _links) = Endpoint::start(account).await?;
     step("registered", json!({ "surl": url::Url::parse(&e.trouter.surl()).ok().and_then(|u| u.host_str().map(String::from)) }));
     let (speaker, mut heard) = mpsc::unbounded_channel::<Vec<i16>>();
     let outcome = async {

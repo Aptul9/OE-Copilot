@@ -3,11 +3,11 @@
 //! conversation service with the offer, the call controller's callbacks on Trouter (progress, acceptance with the
 //! answer, end), mute through updateEndpointState, hang-up through leave.
 
-use super::trouter::{Request, Timing, Trouter, registration};
+use super::trouter::{Link, Request, Timing, Trouter, registration};
 use super::{Fail, R};
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// The client the calls say they come from (x-microsoft-skype-client of Teams web, the pinned calling build).
@@ -215,30 +215,94 @@ pub struct Endpoint {
     registrar: String,
     /// the Skype token now: a worker refreshes it while a call outlives it
     token: Arc<std::sync::RwLock<String>>,
+    /// when the registrar last answered a registration, and when one was last tried
+    registered: Mutex<Registered>,
+}
+
+/// The registrar's side of an endpoint: `failed` while the last try did not succeed, so that it is repeated within a
+/// minute whatever the age of the last success.
+struct Registered {
+    last_ok: Instant,
+    last_try: Instant,
+    failed: bool,
+}
+
+/// The registration is renewed this often (its ttl is an hour).
+pub const REREGISTER_EVERY: Duration = Duration::from_secs(40 * 60);
+/// A registration that did not succeed is tried again no sooner than this.
+pub const REGISTER_RETRY: Duration = Duration::from_secs(60);
+
+/// Whether the registration is to be sent again at `now`: the last success is older than 40 minutes and the last try
+/// is older than a minute.
+pub fn registration_due(last_ok: Instant, last_try: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_ok) > REREGISTER_EVERY && now.saturating_duration_since(last_try) > REGISTER_RETRY
 }
 
 impl Endpoint {
-    pub async fn start(account: Account) -> R<(Endpoint, mpsc::UnboundedReceiver<Request>)> {
+    /// Registers at once; the Link receiver reports the sockets that follow, and each reconnect needs `register` again.
+    pub async fn start(account: Account) -> R<(Endpoint, mpsc::UnboundedReceiver<Request>, mpsc::UnboundedReceiver<Link>)> {
+        let (trouter_url, registrar) = (account.gtms("calling_trouterUrl")?, account.gtms("calling_registrarUrl")?);
+        Endpoint::start_with(account, &trouter_url, registrar, Timing::default()).await
+    }
+
+    async fn start_with(
+        account: Account,
+        trouter_url: &str,
+        registrar: String,
+        timing: Timing,
+    ) -> R<(Endpoint, mpsc::UnboundedReceiver<Request>, mpsc::UnboundedReceiver<Link>)> {
         let http = http();
         let registration = uuid();
         let token = Arc::new(std::sync::RwLock::new(account.token.clone()));
-        let (trouter, requests, _links) = Trouter::start(&account.gtms("calling_trouterUrl")?, &registration, token.clone(), Timing::default()).await?;
-        let registrar = account.gtms("calling_registrarUrl")?;
-        let r = http
-            .post(&registrar)
+        let (trouter, requests, links) = Trouter::start(trouter_url, &registration, token.clone(), timing).await?;
+        let now = Instant::now();
+        let registered = Mutex::new(Registered { last_ok: now, last_try: now, failed: true });
+        let e = Endpoint { http, account, registration, endpoint_id: uuid(), agent: uuid(), trouter, registrar, token, registered };
+        if let Err(err) = e.register().await {
+            e.trouter.close();
+            return Err(err);
+        }
+        Ok((e, requests, links))
+    }
+
+    /// Registers the current surl of Trouter; the try is recorded, and the success when the registrar answers 2xx.
+    pub async fn register(&self) -> R<()> {
+        self.register_at(Instant::now()).await
+    }
+
+    async fn register_at(&self, now: Instant) -> R<()> {
+        if let Ok(mut s) = self.registered.lock() {
+            s.last_try = now;
+        }
+        let sent = self
+            .http
+            .post(&self.registrar)
             .header("Accept", "application/json, text/javascript")
             .header("Content-Type", "application/json")
-            .header("X-Skypetoken", &account.token)
+            .header("X-Skypetoken", self.token())
             .header("X-MS-Migration", "True")
-            .body(registration_body(&registration, &trouter.surl()))
+            .body(registration_body(&self.registration, &self.trouter.surl()))
             .send()
-            .await
-            .map_err(other)?;
-        if !r.status().is_success() {
-            trouter.close();
-            return Err(other(format!("registrar {}", r.status().as_u16())));
+            .await;
+        let status = sent.map(|r| r.status()).map_err(|_| other("registrar unreachable"))?;
+        let ok = status.is_success();
+        if let Ok(mut s) = self.registered.lock() {
+            s.failed = !ok;
+            if ok {
+                s.last_ok = now;
+            }
         }
-        Ok((Endpoint { http, account, registration, endpoint_id: uuid(), agent: uuid(), trouter, registrar, token }, requests))
+        if ok { Ok(()) } else { Err(other(format!("registrar {}", status.as_u16()))) }
+    }
+
+    /// Whether `register` is due now: 40 minutes after the last success, or a minute after a try that failed.
+    pub fn registration_due_now(&self) -> bool {
+        self.registration_due_at(Instant::now())
+    }
+
+    fn registration_due_at(&self, now: Instant) -> bool {
+        let Ok(s) = self.registered.lock() else { return true };
+        if s.failed { now.saturating_duration_since(s.last_try) > REGISTER_RETRY } else { registration_due(s.last_ok, s.last_try, now) }
     }
 
     pub fn token(&self) -> String {
@@ -757,7 +821,9 @@ impl EarlyAnswers {
 
 #[cfg(test)]
 mod tests {
+    use super::super::trouter::{Frame, Link, parse_frame};
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn the_account_of_a_discovery() {
@@ -931,5 +997,289 @@ mod tests {
         assert_eq!(early.of_acceptance("desktop", ""), "sdp desktop");
         assert_eq!(early.of_acceptance("server", "sdp server"), "sdp server", "its own answer first");
         assert_eq!(early.of_acceptance("unknown", ""), "sdp phone", "else the latest");
+    }
+
+    #[test]
+    fn registration_is_due_after_forty_minutes_and_not_again_within_a_minute_of_a_try() {
+        let t0 = Instant::now();
+        assert!(!registration_due(t0, t0, t0 + Duration::from_secs(39 * 60)));
+        assert!(registration_due(t0, t0, t0 + Duration::from_secs(40 * 60 + 1)));
+        let tried = t0 + Duration::from_secs(41 * 60);
+        assert!(!registration_due(t0, tried, tried + Duration::from_secs(59)));
+        assert!(registration_due(t0, tried, tried + Duration::from_secs(61)));
+    }
+
+    type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A local Trouter: every connection is told `https://s/v4/f/<n>/` as its surl; `kill` drops the current one.
+    struct LocalTrouter {
+        url: String,
+        uris: Seen,
+        frames: Seen,
+        kill: Arc<tokio::sync::Notify>,
+    }
+
+    async fn next_text(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Option<String> {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => return Some(t.as_str().to_string()),
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn local_trouter() -> LocalTrouter {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request as Req, Response as Resp};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v4/a", listener.local_addr().expect("addr"));
+        let (uris, frames): (Seen, Seen) = Default::default();
+        let kill = Arc::new(tokio::sync::Notify::new());
+        let (u, f, k) = (uris.clone(), frames.clone(), kill.clone());
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((tcp, _)) = listener.accept().await {
+                n += 1;
+                let u = u.clone();
+                let seen = move |req: &Req, resp: Resp| -> Result<Resp, ErrorResponse> {
+                    u.lock().expect("uris").push(req.uri().to_string());
+                    Ok(resp)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tcp, seen).await else { continue };
+                let (frames, kill) = (f.clone(), k.clone());
+                tokio::spawn(async move {
+                    let _ = ws.send(Message::Text("1::".into())).await;
+                    if next_text(&mut ws).await.is_none() {
+                        return;
+                    }
+                    let connected = format!(r#"5:1::{{"name":"trouter.connected","args":[{{"surl":"https://s/v4/f/{n}/"}}]}}"#);
+                    let _ = ws.send(Message::Text(connected.into())).await;
+                    loop {
+                        tokio::select! {
+                            _ = kill.notified() => return,
+                            t = next_text(&mut ws) => {
+                                let Some(t) = t else { return };
+                                if let Frame::Event { ack: Some(id), .. } = parse_frame(&t) {
+                                    let _ = ws.send(Message::Text(format!("6:::{id}+[]").into())).await;
+                                }
+                                frames.lock().expect("frames").push(t);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        LocalTrouter { url, uris, frames, kill }
+    }
+
+    /// A local registrar: answers every POST with `status` and keeps the Skype token header and the JSON body of each.
+    struct LocalRegistrar {
+        url: String,
+        status: Arc<std::sync::atomic::AtomicU16>,
+        seen: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl LocalRegistrar {
+        fn count(&self) -> usize {
+            self.seen.lock().expect("seen").len()
+        }
+
+        fn set(&self, status: u16) {
+            self.status.store(status, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn last(&self) -> (String, Value) {
+            self.seen.lock().expect("seen").last().cloned().expect("a registration")
+        }
+    }
+
+    async fn local_registrar(status: u16) -> LocalRegistrar {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v1/registrar", listener.local_addr().expect("addr"));
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(status));
+        let seen: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Default::default();
+        let (st, sn) = (status.clone(), seen.clone());
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let (st, sn) = (st.clone(), sn.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        let Ok(n) = tcp.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let header = |name: &str| {
+                        head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+                    };
+                    let length: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    while buf.len() < head_end + length {
+                        let Ok(n) = tcp.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let body = serde_json::from_slice(&buf[head_end..head_end + length]).unwrap_or(Value::Null);
+                    sn.lock().expect("seen").push((header("x-skypetoken").unwrap_or_default(), body));
+                    let code = st.load(std::sync::atomic::Ordering::SeqCst);
+                    let _ = tcp.write_all(format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
+                });
+            }
+        });
+        LocalRegistrar { url, status, seen }
+    }
+
+    fn quick() -> Timing {
+        Timing {
+            ping: Duration::from_millis(100),
+            silence: Duration::from_millis(300),
+            backoff: vec![Duration::from_millis(10)],
+            connect: Duration::from_secs(2),
+        }
+    }
+
+    fn local_account() -> Account {
+        Account {
+            token: "tok-1".into(),
+            oid: "o".into(),
+            name: "Test".into(),
+            tenant: "t".into(),
+            region: "emea".into(),
+            partition: "emea03".into(),
+            gtms: Map::new(),
+        }
+    }
+
+    type Started = (Endpoint, mpsc::UnboundedReceiver<Request>, mpsc::UnboundedReceiver<Link>);
+
+    async fn started(t: &LocalTrouter, r: &LocalRegistrar) -> R<Started> {
+        Endpoint::start_with(local_account(), &t.url, r.url.clone(), quick()).await
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..80 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("not in 2 s: {what}");
+    }
+
+    /// One look of a worker's tick at `now` (a simulated clock): registers when due; whether it did.
+    async fn tick(e: &Endpoint, now: Instant) -> bool {
+        let due = e.registration_due_at(now);
+        if due {
+            let _ = e.register_at(now).await;
+        }
+        due
+    }
+
+    async fn reconnected(links: &mut mpsc::UnboundedReceiver<Link>) {
+        loop {
+            let link = tokio::time::timeout(Duration::from_secs(2), links.recv()).await.expect("a link in time").expect("link channel");
+            if matches!(link, Link::Up { reconnected: true, .. }) {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_registers_at_once_with_the_surl_of_its_socket() {
+        let (t, r) = (local_trouter().await, local_registrar(200).await);
+        let (e, _requests, _links) = started(&t, &r).await.expect("started");
+        assert_eq!(r.count(), 1);
+        let (token, body) = r.last();
+        assert_eq!(token, "tok-1");
+        assert_eq!(body["transports"]["TROUTER"][0]["path"], "https://s/v4/f/1/");
+        assert_eq!(body["transports"]["TROUTER"][0]["ttl"], 3600);
+        assert_eq!(body["registrationId"], e.registration.as_str());
+        assert!(t.uris.lock().expect("uris")[0].contains(&format!("epid={}", e.registration)));
+        assert!(!e.registration_due_now());
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_registration_closes_the_trouter_and_keeps_epid_and_ttl() {
+        let (t, r) = (local_trouter().await, local_registrar(500).await);
+        let err = started(&t, &r).await.err().expect("start fails");
+        assert!(crate::agent::text_of(&err).contains("registrar 500"));
+        until("the socket got 0::", || t.frames.lock().expect("frames").iter().any(|f| f == "0::")).await;
+        let (_, body) = r.last();
+        assert_eq!(body["transports"]["TROUTER"][0]["ttl"], 3600);
+        let epid = body["registrationId"].as_str().expect("registration id").to_string();
+        assert!(t.uris.lock().expect("uris")[0].contains(&format!("epid={epid}")));
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_registers_the_new_surl_and_a_failure_retries_in_a_minute_though_the_last_success_is_recent() {
+        let (t, r) = (local_trouter().await, local_registrar(200).await);
+        let (e, _requests, mut links) = started(&t, &r).await.expect("started");
+        let registration = e.registration.clone();
+        t.kill.notify_one();
+        reconnected(&mut links).await;
+        assert_eq!(e.trouter.surl(), "https://s/v4/f/2/");
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        r.set(500);
+        assert!(e.register_at(base).await.is_err());
+        assert_eq!(r.count(), 2);
+        for s in 1..=59 {
+            assert!(!tick(&e, at(s)).await, "no request {s} s after a failure");
+        }
+        assert_eq!(r.count(), 2);
+        assert!(tick(&e, at(61)).await, "retried after a minute");
+        assert_eq!(r.count(), 3);
+        for s in 62..=120 {
+            assert!(!tick(&e, at(s)).await, "no request {s} s, 59 s after the second failure");
+        }
+        assert_eq!(r.count(), 3);
+        r.set(200);
+        assert!(tick(&e, at(122)).await);
+        assert_eq!(r.count(), 4);
+        let (token, body) = r.last();
+        assert_eq!(token, "tok-1");
+        assert_eq!(body["transports"]["TROUTER"][0]["path"], "https://s/v4/f/2/");
+        assert_eq!((body["transports"]["TROUTER"][0]["ttl"].clone(), body["registrationId"].clone()), (json!(3600), json!(registration)));
+        assert_eq!(e.registration, registration);
+        assert!(!tick(&e, at(123)).await);
+        assert!(!e.registration_due_at(at(122 + 39 * 60)));
+        assert!(e.registration_due_at(at(122 + 40 * 60 + 1)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_renewal_is_retried_after_a_minute_and_the_current_token_is_sent() {
+        let (t, r) = (local_trouter().await, local_registrar(200).await);
+        let (e, _requests, _links) = started(&t, &r).await.expect("started");
+        e.set_token("tok-2");
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        assert!(!tick(&e, at(39 * 60)).await);
+        r.set(500);
+        let due = 40 * 60 + 1;
+        assert!(tick(&e, at(due)).await);
+        assert_eq!(r.count(), 2);
+        assert_eq!(r.last().0, "tok-2");
+        for s in due + 1..=due + 59 {
+            assert!(!tick(&e, at(s)).await);
+        }
+        assert_eq!(r.count(), 2);
+        r.set(200);
+        assert!(tick(&e, at(due + 61)).await);
+        assert_eq!(r.count(), 3);
+        assert!(!e.registration_due_at(at(due + 61 + 39 * 60)));
     }
 }

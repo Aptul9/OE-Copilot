@@ -440,7 +440,7 @@ pub async fn serve() -> i32 {
     let started = async {
         let (discovery, token_expiry) = discovery_of(&state_dir)?;
         let account = Account::of(&discovery, &std::env::var("CALLING_NAME").unwrap_or_else(|_| "TeamsRelay".into()))?;
-        let (e, requests) = Endpoint::start(account).await?;
+        let (e, requests, _links) = Endpoint::start(account).await?;
         // the light host removes a registration a dead worker left behind (owned_registration of agent/calls.rs)
         let marker = json!({ "endpoint": e.registration, "registrar": e.registrar() });
         crate::agent::write_private(&state_dir.join("owned-registration.json"), marker.to_string().as_bytes()).map_err(other)?;

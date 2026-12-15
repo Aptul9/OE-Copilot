@@ -353,6 +353,7 @@ fn registration_body(id: &str, surl: &str) -> String {
 }
 
 /// The links a call answers on, by what the far end sends there.
+#[derive(Clone)]
 pub struct CallLinks {
     pub conversation: Map<String, Value>,
     pub invitation: Map<String, Value>,
@@ -450,6 +451,14 @@ pub struct Conversation {
     pub participant: String,
     pub links: Map<String, Value>,
     sequence: std::sync::atomic::AtomicU64,
+}
+
+/// A copy for work that outlives the borrow, a keepalive in a task of its own.
+impl Clone for Conversation {
+    fn clone(&self) -> Self {
+        let sequence = std::sync::atomic::AtomicU64::new(self.sequence.load(std::sync::atomic::Ordering::Relaxed));
+        Conversation { chain: self.chain.clone(), participant: self.participant.clone(), links: self.links.clone(), sequence }
+    }
 }
 
 impl Conversation {
@@ -824,7 +833,7 @@ impl EarlyAnswers {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::trouter::{Frame, Link, parse_frame};
     use super::*;
     use std::time::Instant;
@@ -1016,7 +1025,7 @@ mod tests {
     type Seen = Arc<std::sync::Mutex<Vec<String>>>;
 
     /// A local Trouter: every connection is told `https://s/v4/f/<n>/` as its surl; `kill` drops the current one.
-    struct LocalTrouter {
+    pub(crate) struct LocalTrouter {
         url: String,
         uris: Seen,
         frames: Seen,
@@ -1036,7 +1045,7 @@ mod tests {
     }
 
     #[allow(clippy::result_large_err)]
-    async fn local_trouter() -> LocalTrouter {
+    pub(crate) async fn local_trouter() -> LocalTrouter {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message;
         use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request as Req, Response as Resp};
@@ -1082,16 +1091,26 @@ mod tests {
     }
 
     /// A local registrar: answers every POST with `status` (0: closes the connection without an answer, a registrar that
-    /// is down) and keeps the Skype token header and the JSON body of each.
-    struct LocalRegistrar {
-        url: String,
+    /// is down) and keeps the Skype token header and the JSON body of each. While `hold`, a request is kept and not
+    /// answered until `release`.
+    pub(crate) struct LocalRegistrar {
+        pub(crate) url: String,
         status: Arc<std::sync::atomic::AtomicU16>,
         seen: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        gate: Arc<tokio::sync::watch::Sender<bool>>,
     }
 
     impl LocalRegistrar {
-        fn count(&self) -> usize {
+        pub(crate) fn count(&self) -> usize {
             self.seen.lock().expect("seen").len()
+        }
+
+        pub(crate) fn hold(&self) {
+            self.gate.send_replace(false);
+        }
+
+        pub(crate) fn release(&self) {
+            self.gate.send_replace(true);
         }
 
         fn set(&self, status: u16) {
@@ -1103,16 +1122,17 @@ mod tests {
         }
     }
 
-    async fn local_registrar(status: u16) -> LocalRegistrar {
+    pub(crate) async fn local_registrar(status: u16) -> LocalRegistrar {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}/v1/registrar", listener.local_addr().expect("addr"));
         let status = Arc::new(std::sync::atomic::AtomicU16::new(status));
         let seen: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Default::default();
-        let (st, sn) = (status.clone(), seen.clone());
+        let gate = Arc::new(tokio::sync::watch::channel(true).0);
+        let (st, sn, gt) = (status.clone(), seen.clone(), gate.clone());
         tokio::spawn(async move {
             while let Ok((mut tcp, _)) = listener.accept().await {
-                let (st, sn) = (st.clone(), sn.clone());
+                let (st, sn, gt) = (st.clone(), sn.clone(), gt.clone());
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -1140,6 +1160,7 @@ mod tests {
                     }
                     let body = serde_json::from_slice(&buf[head_end..head_end + length]).unwrap_or(Value::Null);
                     sn.lock().expect("seen").push((header("x-skypetoken").unwrap_or_default(), body));
+                    let _ = gt.subscribe().wait_for(|open| *open).await;
                     let code = st.load(std::sync::atomic::Ordering::SeqCst);
                     if code == 0 {
                         return;
@@ -1148,7 +1169,7 @@ mod tests {
                 });
             }
         });
-        LocalRegistrar { url, status, seen }
+        LocalRegistrar { url, status, seen, gate }
     }
 
     fn quick() -> Timing {
@@ -1172,9 +1193,9 @@ mod tests {
         }
     }
 
-    type Started = (Endpoint, mpsc::UnboundedReceiver<Request>, mpsc::UnboundedReceiver<Link>);
+    pub(crate) type Started = (Endpoint, mpsc::UnboundedReceiver<Request>, mpsc::UnboundedReceiver<Link>);
 
-    async fn started(t: &LocalTrouter, r: &LocalRegistrar) -> R<Started> {
+    pub(crate) async fn started(t: &LocalTrouter, r: &LocalRegistrar) -> R<Started> {
         Endpoint::start_with(local_account(), &t.url, r.url.clone(), quick()).await
     }
 

@@ -50,6 +50,26 @@ enum Side {
     Outgoing { conv: Conversation },
 }
 
+/// Work the loop does not wait for: aborted when its owner drops it, so it ends when it is replaced, when its call ends
+/// and when the worker stops.
+struct Task(tokio::task::JoinHandle<()>);
+
+impl Task {
+    fn spawn(work: impl Future<Output = ()> + Send + 'static) -> Task {
+        Task(tokio::spawn(work))
+    }
+
+    fn running(&self) -> bool {
+        !self.0.is_finished()
+    }
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Call {
     caller: String,
     since: i64,
@@ -65,6 +85,8 @@ struct Call {
     call_leg: Option<String>,
     started: Instant,
     kept: Instant,
+    /// the keepalive on its way, replaced by the next one
+    keepalive: Option<Task>,
 }
 
 impl Call {
@@ -94,6 +116,13 @@ impl Call {
         self.kept = Instant::now();
     }
 
+    /// The keepalives of the call, sent from a task of their own; one still on its way is replaced.
+    fn keep_alive(&mut self, e: &Arc<Endpoint>) {
+        let (e, conversation, leg, links) = (e.clone(), self.conversation().clone(), self.call_leg.clone(), self.links.clone());
+        self.keepalive = Some(Task::spawn(async move { conversation.keep_alive(&e, leg.as_deref(), &links).await }));
+        self.kept = Instant::now();
+    }
+
     fn audio_summary(&self) -> Option<Value> {
         let s = self.hub.as_ref()?.stats();
         let hub = self.hub.as_ref()?;
@@ -109,20 +138,27 @@ impl Call {
 }
 
 struct Worker {
-    e: Endpoint,
+    e: Arc<Endpoint>,
     out: Out,
     state_dir: PathBuf,
     call: Option<Call>,
     idle_since: Instant,
     token_expiry: Instant,
-    /// commands that came while a fresh token was awaited: run right after
-    pending: Vec<Map<String, Value>>,
     /// the pushes rung for in the last two minutes
     seen: HashMap<(String, String), Instant>,
     /// the token Trouter refused, until another one is current
     refusal: Refusal,
-    /// set on SIGTERM
-    stop: watch::Receiver<bool>,
+    /// until when the light host is given to answer the request for a fresh token it has now
+    asking: Option<tokio::time::Instant>,
+    /// when the host was last asked
+    asked: Option<Instant>,
+    /// how long the host is given, and the wait before it is asked again
+    wait: Duration,
+    retry: Duration,
+    /// the registration on its way, replaced by the one of a new socket
+    registering: Option<Task>,
+    /// the clock of the token and retry decisions, a parameter so tests set the time
+    clock: Box<dyn Fn() -> Instant + Send>,
 }
 
 fn discovery_of(dir: &Path) -> R<(Value, Instant)> {
@@ -170,8 +206,8 @@ impl Refusal {
         *self = Refusal::default();
     }
 
-    fn due(&self, now: Instant) -> bool {
-        self.refused.is_some() && self.tried.is_none_or(|t| now.saturating_duration_since(t) >= REGISTER_RETRY)
+    fn due(&self, now: Instant, every: Duration) -> bool {
+        self.refused.is_some() && self.tried.is_none_or(|t| now.saturating_duration_since(t) >= every)
     }
 
     fn tried(&mut self, now: Instant) {
@@ -188,56 +224,9 @@ impl Refusal {
     }
 }
 
-/// What a try to replace the refused token came to.
-#[derive(Debug, PartialEq)]
-enum Retry {
-    NotDue,
-    Replaced,
-    Same,
-}
-
-/// Asks for a fresh token when one is due, with the answer of `ask` (the token the host gave, None when it gave none).
-async fn retry_refusal(refusal: &mut Refusal, now: Instant, current: &mut String, ask: impl Future<Output = Option<String>>) -> Retry {
-    if !refusal.due(now) {
-        return Retry::NotDue;
-    }
-    refusal.tried(now);
-    if let Some(token) = ask.await {
-        *current = token;
-    }
-    if refusal.settled(current) { Retry::Replaced } else { Retry::Same }
-}
-
 async fn terminated(stop: &mut watch::Receiver<bool>) {
     if stop.wait_for(|v| *v).await.is_err() {
         std::future::pending::<()>().await;
-    }
-}
-
-/// Asks the light host for a fresh token (`send` of {refreshToken}) and waits `wait` for its {tokenUpdated}: the token of
-/// the discovery then, None when the host stays silent, the channel ends, `stop` is set or the discovery has none.
-/// Commands that arrive meanwhile go to `pending`.
-async fn ask_host(
-    send: impl Fn(Value),
-    inbox: &mut mpsc::UnboundedReceiver<Value>,
-    stop: &mut watch::Receiver<bool>,
-    state_dir: &Path,
-    wait: Duration,
-    pending: &mut Vec<Map<String, Value>>,
-) -> Option<(String, Instant)> {
-    send(json!({ "refreshToken": true }));
-    let end = tokio::time::Instant::now() + wait;
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep_until(end) => return None,
-            _ = terminated(stop) => return None,
-            msg = inbox.recv() => match msg {
-                Some(m) if m.get("tokenUpdated").is_some() => return granted(state_dir),
-                Some(Value::Object(m)) if m.contains_key("op") => pending.push(m),
-                Some(_) => {}
-                None => return None,
-            },
-        }
     }
 }
 
@@ -280,71 +269,76 @@ impl Worker {
         a
     }
 
-    /// The Skype token, renewed through the light host once it ends within 5 minutes, or at once when `force`; the token
-    /// the host gave, None when it gave none.
-    async fn fresh_token(&mut self, inbox: &mut mpsc::UnboundedReceiver<Value>, force: bool) -> Option<String> {
-        if !force && Instant::now() + Duration::from_secs(300) < self.token_expiry {
-            return None;
-        }
-        let out = &self.out;
-        let send = |v: Value| {
-            out.send(&v);
-        };
-        let (token, expiry) = ask_host(send, inbox, &mut self.stop, &self.state_dir, REFRESH_WAIT, &mut self.pending).await?;
+    /// Whether the light host is to be asked for a Skype token at `now`: no answer is awaited, and the token in use was
+    /// refused or ends within 5 minutes, idle or in a call: a call that rings needs it at once (attach, progress,
+    /// accept), and the lifetime of a Skype token follows the access token it came from (1260 s seen, 2026-11-15).
+    fn refresh_due(&self, now: Instant) -> bool {
+        let ending = now + Duration::from_secs(300) >= self.token_expiry;
+        self.asking.is_none() && (self.refusal.due(now, self.retry) || (ending && self.asked.is_none_or(|t| now.saturating_duration_since(t) >= self.retry)))
+    }
+
+    /// Asks the host; its {tokenUpdated} comes through the inbox, and `refresh_timed_out` ends the wait. Nothing waits here.
+    fn begin_refresh(&mut self, now: Instant) {
+        self.send(json!({ "refreshToken": true }));
+        self.asking = Some(tokio::time::Instant::now() + self.wait);
+        self.asked = Some(now);
+        self.refusal.tried(now);
+    }
+
+    /// The host answered, in time or not: the token of its discovery is the one in use from now.
+    fn token_arrived(&mut self) {
+        self.asking = None;
+        let Some((token, expiry)) = granted(&self.state_dir) else { return };
         self.e.set_token(&token);
         self.token_expiry = expiry;
-        Some(token)
-    }
-
-    /// The refused token asked for again when it is due: the answer of the host comes through the inbox like any other.
-    async fn retry_refused(&mut self, inbox: &mut mpsc::UnboundedReceiver<Value>) {
-        let mut refusal = std::mem::take(&mut self.refusal);
-        let mut current = self.e.token();
-        let outcome = retry_refusal(&mut refusal, Instant::now(), &mut current, self.fresh_token(inbox, true)).await;
-        self.refusal = refusal;
-        match outcome {
-            Retry::NotDue => {}
-            Retry::Replaced => eprintln!("calling: Skype token replaced"),
-            Retry::Same => eprintln!("calling: no new Skype token, next try in {} s", REGISTER_RETRY.as_secs()),
+        if self.refusal.settled(&token) {
+            eprintln!("calling: Skype token replaced");
+        } else if self.refusal.refused.is_some() {
+            eprintln!("calling: no new Skype token, next try in {} s", self.retry.as_secs());
         }
     }
 
-    /// A token the host sent after its wait was over.
-    fn late_token(&mut self) {
-        if let Some((token, expiry)) = granted(&self.state_dir) {
-            self.e.set_token(&token);
-            self.token_expiry = expiry;
-            self.refusal.settled(&token);
+    fn refresh_timed_out(&mut self) {
+        self.asking = None;
+        if self.refusal.refused.is_some() {
+            eprintln!("calling: no answer for the Skype token, next try in {} s", self.retry.as_secs());
         }
     }
 
-    /// Registers the current callback; a failure is logged, the endpoint tries again a minute later.
-    async fn register_now(&self, kind: &str) {
-        match self.e.register().await {
-            Ok(()) => eprintln!("calling: registered ({kind})"),
-            Err(err) => eprintln!("calling: registration failed ({})", crate::agent::text_of(&err)),
+    /// Registers the current callback from a task of its own; a failure is logged and the endpoint tries again a minute
+    /// later. A renewal leaves one that is on its way alone, a new socket replaces it.
+    fn register_in_background(&mut self, kind: &'static str, replace: bool) {
+        if !replace && self.registering.as_ref().is_some_and(Task::running) {
+            return;
         }
+        let e = self.e.clone();
+        self.registering = Some(Task::spawn(async move {
+            match e.register().await {
+                Ok(()) => eprintln!("calling: registered ({kind})"),
+                Err(err) => eprintln!("calling: registration failed ({})", crate::agent::text_of(&err)),
+            }
+        }));
     }
 
     /// A state change of the Trouter connection. A new socket needs the registration again and a call in progress its links
-    /// on that socket; neither depends on the other, and no change of the connection ends the call or the worker.
-    async fn on_link(&mut self, link: Link, inbox: &mut mpsc::UnboundedReceiver<Value>) {
+    /// on that socket, and neither waits for the other or for the loop; no change of the connection ends the call or the
+    /// worker.
+    fn on_link(&mut self, link: Link) {
         match link {
             Link::Up { reconnected, .. } => {
                 self.refusal.clear();
                 if !reconnected {
                     return;
                 }
-                self.register_now("reconnect").await;
+                self.register_in_background("reconnect", true);
                 let Some(call) = self.call.as_mut().filter(|c| c.state != State::Ended) else { return };
                 call.relink(CallLinks::new(&self.e));
-                call.conversation().keep_alive(&self.e, call.call_leg.as_deref(), &call.links).await;
+                call.keep_alive(&self.e);
             }
             Link::Lost { reason, retry_in } => {
                 eprintln!("calling: trouter lost ({reason}), next try in {} s", retry_in.as_secs());
                 if reason == "unauthorized" {
                     self.refusal.refused(self.e.token());
-                    self.retry_refused(inbox).await;
                 }
             }
         }
@@ -461,6 +455,7 @@ impl Worker {
             call_leg: None,
             started: Instant::now(),
             kept: Instant::now(),
+            keepalive: None,
         });
     }
 
@@ -513,6 +508,7 @@ impl Worker {
                     call_leg: None,
                     started: Instant::now(),
                     kept: Instant::now(),
+                    keepalive: None,
                 });
                 Ok(())
             }
@@ -595,7 +591,7 @@ impl Worker {
     /// Every 500 ms: the call reported, ended when its media failed or it rang too long, kept alive, cleared once ended.
     async fn tick(&mut self) {
         if self.e.registration_due_now() {
-            self.register_now("renewal").await;
+            self.register_in_background("renewal", false);
         }
         let Some(call) = self.call.as_mut() else { return };
         if call.state == State::Ringing && call.started.elapsed() > RING_FOR {
@@ -608,8 +604,7 @@ impl Worker {
             }
         }
         if call.state == State::Connected && call.kept.elapsed() > KEEP_ALIVE {
-            call.kept = Instant::now();
-            call.conversation().keep_alive(&self.e, call.call_leg.as_deref(), &call.links).await;
+            call.keep_alive(&self.e);
         }
         let report = call.report();
         self.out.send(&report);
@@ -642,6 +637,8 @@ impl Worker {
 
     /// The end of the worker: the call left, the registration removed with its marker.
     async fn stop(&mut self) {
+        self.registering = None;
+        self.asking = None;
         if let Some(call) = self.call.take() {
             if call.state != State::Ended {
                 let _ = match (&call.side, call.state) {
@@ -691,34 +688,57 @@ pub async fn serve() -> i32 {
         });
     }
     let mut links = Some(links);
-    let mut w = Worker {
-        e,
-        out,
-        state_dir,
-        call: None,
-        idle_since: Instant::now(),
-        token_expiry,
-        pending: vec![],
-        seen: HashMap::new(),
-        refusal: Refusal::default(),
-        stop: stop.clone(),
-    };
+    let mut w = Worker::new(Arc::new(e), out, state_dir, token_expiry);
     w.send(json!({ "stage": "worker-ready" }));
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    drive(&mut w, &mut requests, &mut links, &mut inbox, &mut stop, Duration::from_millis(500)).await;
+    w.stop().await;
+    0
+}
+
+impl Worker {
+    fn new(e: Arc<Endpoint>, out: Out, state_dir: PathBuf, token_expiry: Instant) -> Worker {
+        Worker {
+            e,
+            out,
+            state_dir,
+            call: None,
+            idle_since: Instant::now(),
+            token_expiry,
+            seen: HashMap::new(),
+            refusal: Refusal::default(),
+            asking: None,
+            asked: None,
+            wait: REFRESH_WAIT,
+            retry: REGISTER_RETRY,
+            registering: None,
+            clock: Box::new(Instant::now),
+        }
+    }
+}
+
+/// The loop of the worker, until SIGTERM, the end of the inbox or of the requests, a token that cannot be renewed or
+/// `RECYCLE` idle. Nothing in it waits for the light host, the registrar or the keepalive of a call: the host's answer is
+/// a deadline of this select, the registration and the keepalive run as tasks of the worker, so a command, a request, the
+/// ring timer and a stop are seen within a tick whatever those are doing.
+async fn drive(
+    w: &mut Worker,
+    requests: &mut mpsc::UnboundedReceiver<Request>,
+    links: &mut Option<mpsc::UnboundedReceiver<Link>>,
+    inbox: &mut mpsc::UnboundedReceiver<Value>,
+    stop: &mut watch::Receiver<bool>,
+    every: Duration,
+) {
+    let mut tick = tokio::time::interval(every);
     loop {
-        // the token renewed ahead of its end, idle or in a call: a call that rings needs it at once (attach, progress,
-        // accept), and the lifetime of a Skype token follows the access token it came from (1260 s seen, 2026-11-15)
-        if Instant::now() + Duration::from_secs(300) >= w.token_expiry {
-            w.fresh_token(&mut inbox, false).await;
-            if Instant::now() >= w.token_expiry {
-                eprintln!("calling: no fresh Skype token, worker ended");
-                break;
-            }
+        let now = (w.clock)();
+        if w.refresh_due(now) {
+            w.begin_refresh(now);
         }
-        w.retry_refused(&mut inbox).await;
-        for m in std::mem::take(&mut w.pending) {
-            w.run(&m).await;
+        if now >= w.token_expiry && w.asking.is_none() {
+            eprintln!("calling: no fresh Skype token, worker ended");
+            break;
         }
+        let deadline = w.asking;
         tokio::select! {
             req = requests.recv() => match req {
                 Some(r) => w.on_request(r).await,
@@ -727,10 +747,10 @@ pub async fn serve() -> i32 {
                     break;
                 }
             },
-            link = next_link(&mut links) => w.on_link(link, &mut inbox).await,
+            link = next_link(links) => w.on_link(link),
             msg = inbox.recv() => match msg {
                 Some(Value::Object(m)) if m.contains_key("op") => w.run(&m).await,
-                Some(m) if m.get("tokenUpdated").is_some() => w.late_token(),
+                Some(m) if m.get("tokenUpdated").is_some() => w.token_arrived(),
                 Some(_) => {}
                 None => break,
             },
@@ -740,18 +760,19 @@ pub async fn serve() -> i32 {
                     break;
                 }
             }
-            _ = terminated(&mut stop) => break,
+            _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending::<()>().await } } => w.refresh_timed_out(),
+            _ = terminated(stop) => break,
         }
     }
-    w.stop().await;
-    0
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::signaling::tests::{LocalRegistrar, LocalTrouter, local_registrar, local_trouter, started};
     use super::*;
-    use std::cell::Cell;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+    use tokio::net::UnixStream;
+    use tokio::task::LocalSet;
 
     fn incoming(call: &str, participant: &str) -> Incoming {
         Incoming {
@@ -797,6 +818,7 @@ mod tests {
             call_leg: Some("https://leg".into()),
             started: past,
             kept: past,
+            keepalive: None,
         }
     }
 
@@ -824,104 +846,19 @@ mod tests {
 
     #[test]
     fn a_refused_token_is_due_at_once_then_once_a_minute_until_another_one_is_current() {
-        let mut r = Refusal::default();
+        let (mut r, minute) = (Refusal::default(), Duration::from_secs(60));
         let t0 = Instant::now();
-        assert!(!r.due(t0));
+        assert!(!r.due(t0, minute));
         r.refused("old".into());
-        assert!(r.due(t0));
+        assert!(r.due(t0, minute));
         r.tried(t0);
-        assert!(!r.due(t0 + Duration::from_secs(59)));
-        assert!(r.due(t0 + Duration::from_secs(60)));
+        assert!(!r.due(t0 + Duration::from_secs(59), minute));
+        assert!(r.due(t0 + Duration::from_secs(60), minute));
         r.tried(t0 + Duration::from_secs(60));
         assert!(!r.settled("old"));
-        assert!(!r.due(t0 + Duration::from_secs(61)));
+        assert!(!r.due(t0 + Duration::from_secs(61), minute));
         assert!(r.settled("new"));
-        assert!(!r.due(t0 + Duration::from_secs(600)));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_host_is_asked_once_and_the_commands_that_come_meanwhile_are_kept() {
-        let dir = state_with("t-2");
-        let (tx, mut inbox) = mpsc::unbounded_channel();
-        let (_stop_tx, mut stop) = watch::channel(false);
-        let sent = Cell::new(0);
-        let send = |v: Value| {
-            assert_eq!(v, json!({ "refreshToken": true }));
-            sent.set(sent.get() + 1);
-        };
-        for m in [json!({ "id": 1, "op": "hangup" }), json!({ "noise": true }), json!("text"), json!({ "tokenUpdated": true })] {
-            tx.send(m).expect("open");
-        }
-        let mut pending = vec![];
-        let got = ask_host(send, &mut inbox, &mut stop, &dir, Duration::from_secs(20), &mut pending).await;
-        assert_eq!(got.map(|g| g.0), Some("t-2".to_string()));
-        assert_eq!(sent.get(), 1);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0]["op"], "hangup");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_silent_host_a_closed_inbox_a_bad_discovery_and_a_stop_give_no_token() {
-        let dir = state_with("t-2");
-        let (tx, mut inbox) = mpsc::unbounded_channel::<Value>();
-        let (stop_tx, mut stop) = watch::channel(false);
-        let mut pending = vec![];
-        let started = tokio::time::Instant::now();
-        assert!(ask_host(|_| {}, &mut inbox, &mut stop, &dir, Duration::from_secs(20), &mut pending).await.is_none());
-        assert!(started.elapsed() >= Duration::from_secs(20));
-
-        std::fs::write(dir.join("discovery.json"), "{}").expect("write");
-        tx.send(json!({ "tokenUpdated": true })).expect("open");
-        assert!(ask_host(|_| {}, &mut inbox, &mut stop, &dir, Duration::from_secs(20), &mut pending).await.is_none());
-
-        stop_tx.send_replace(true);
-        let started = tokio::time::Instant::now();
-        assert!(ask_host(|_| {}, &mut inbox, &mut stop, &dir, Duration::from_secs(20), &mut pending).await.is_none());
-        assert!(started.elapsed() < Duration::from_secs(1));
-
-        drop(tx);
-        let (_keep, mut stop) = watch::channel(false);
-        assert!(ask_host(|_| {}, &mut inbox, &mut stop, &dir, Duration::from_secs(20), &mut pending).await.is_none());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_or_unchanged_refresh_is_asked_again_a_minute_later_and_a_new_token_ends_it() {
-        let dir = state_with("old");
-        let (tx, mut inbox) = mpsc::unbounded_channel::<Value>();
-        let (_stop_tx, mut stop) = watch::channel(false);
-        let sent = Cell::new(0);
-        let send = |_: Value| sent.set(sent.get() + 1);
-        let mut pending = vec![];
-        let wait = Duration::from_secs(20);
-        let mut refusal = Refusal::default();
-        refusal.refused("old".into());
-        let mut current = "old".to_string();
-        let t0 = Instant::now();
-
-        // the host never answers
-        let ask = async { ask_host(&send, &mut inbox, &mut stop, &dir, wait, &mut pending).await.map(|g| g.0) };
-        assert_eq!(retry_refusal(&mut refusal, t0, &mut current, ask).await, Retry::Same);
-        assert_eq!((sent.get(), current.as_str()), (1, "old"));
-
-        // not due within the minute: the host is not asked
-        let ask = async { ask_host(&send, &mut inbox, &mut stop, &dir, wait, &mut pending).await.map(|g| g.0) };
-        assert_eq!(retry_refusal(&mut refusal, t0 + Duration::from_secs(59), &mut current, ask).await, Retry::NotDue);
-        assert_eq!(sent.get(), 1);
-
-        // the host answers with the token it already had
-        tx.send(json!({ "tokenUpdated": true })).expect("open");
-        let ask = async { ask_host(&send, &mut inbox, &mut stop, &dir, wait, &mut pending).await.map(|g| g.0) };
-        assert_eq!(retry_refusal(&mut refusal, t0 + Duration::from_secs(60), &mut current, ask).await, Retry::Same);
-        assert_eq!((sent.get(), current.as_str()), (2, "old"));
-        assert!(refusal.due(t0 + Duration::from_secs(120)));
-
-        // the host answers with another token
-        grant(&dir, "new");
-        tx.send(json!({ "tokenUpdated": true })).expect("open");
-        let ask = async { ask_host(&send, &mut inbox, &mut stop, &dir, wait, &mut pending).await.map(|g| g.0) };
-        assert_eq!(retry_refusal(&mut refusal, t0 + Duration::from_secs(120), &mut current, ask).await, Retry::Replaced);
-        assert_eq!((sent.get(), current.as_str()), (3, "new"));
-        assert!(!refusal.due(t0 + Duration::from_secs(600)));
+        assert!(!r.due(t0 + Duration::from_secs(600), minute));
     }
 
     #[test]
@@ -961,5 +898,421 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(3600), next_link(&mut links)).await.is_err());
         assert!(links.is_none());
         assert!(tokio::time::timeout(Duration::from_secs(3600), next_link(&mut links)).await.is_err());
+    }
+
+    /// Waits, in short looks and at most 3 s, until `done`.
+    async fn settled(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("not in 3 s: {what}");
+    }
+
+    #[tokio::test]
+    async fn a_task_ends_with_its_owner() {
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Flag(dropped.clone());
+        let task = Task::spawn(async move {
+            let _flag = flag;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(task.running());
+        drop(task);
+        settled("the work was dropped", || dropped.load(Ordering::SeqCst)).await;
+    }
+
+    /// The time of the worker's decisions: moved by the test.
+    #[derive(Clone)]
+    struct Clock {
+        base: Instant,
+        ms: Arc<AtomicU64>,
+    }
+
+    impl Clock {
+        fn now(&self) -> Instant {
+            self.base + Duration::from_millis(self.ms.load(Ordering::SeqCst))
+        }
+
+        fn advance(&self, by: Duration) {
+            self.ms.fetch_add(by.as_millis() as u64, Ordering::SeqCst);
+        }
+    }
+
+    /// A worker on fake services: a registrar, a second server that stands for the call controller (a keepalive posts to
+    /// it), and the light host at the other end of the IPC channel.
+    struct Rig {
+        w: Worker,
+        endpoint: Arc<Endpoint>,
+        requests: mpsc::UnboundedReceiver<Request>,
+        links: Option<mpsc::UnboundedReceiver<Link>>,
+        links_tx: mpsc::UnboundedSender<Link>,
+        inbox: mpsc::UnboundedReceiver<Value>,
+        from_worker: mpsc::UnboundedReceiver<Value>,
+        to_worker: crate::agent::ipc::Sender,
+        registrar: Arc<LocalRegistrar>,
+        controller: Arc<LocalRegistrar>,
+        dir: PathBuf,
+        clock: Clock,
+        stop_tx: Arc<watch::Sender<bool>>,
+        stop: watch::Receiver<bool>,
+        _trouter: LocalTrouter,
+    }
+
+    async fn new_rig() -> Rig {
+        let (trouter, registrar, controller) = (local_trouter().await, local_registrar(200).await, local_registrar(200).await);
+        let (e, requests, _links) = started(&trouter, &registrar).await.expect("started");
+        let (worker_end, host_end) = UnixStream::pair().expect("pair");
+        let (out, inbox) = crate::agent::ipc::open(worker_end);
+        let (to_worker, from_worker) = crate::agent::ipc::open(host_end);
+        let dir = state_with("tok-1");
+        let endpoint = Arc::new(e);
+        let clock = Clock { base: Instant::now(), ms: Arc::new(AtomicU64::new(0)) };
+        let mut w = Worker::new(endpoint.clone(), out, dir.clone(), clock.base + Duration::from_secs(3600));
+        w.wait = Duration::from_millis(50);
+        w.clock = Box::new({
+            let clock = clock.clone();
+            move || clock.now()
+        });
+        let (links_tx, links) = mpsc::unbounded_channel();
+        let (stop_tx, stop) = watch::channel(false);
+        Rig {
+            w,
+            endpoint,
+            requests,
+            links: Some(links),
+            links_tx,
+            inbox,
+            from_worker,
+            to_worker,
+            registrar: Arc::new(registrar),
+            controller: Arc::new(controller),
+            dir,
+            clock,
+            stop_tx: Arc::new(stop_tx),
+            stop,
+            _trouter: trouter,
+        }
+    }
+
+    /// The light host and the services, as the scenario of a test sees them.
+    struct Host {
+        to_worker: crate::agent::ipc::Sender,
+        from_worker: mpsc::UnboundedReceiver<Value>,
+        log: Vec<Value>,
+        links: mpsc::UnboundedSender<Link>,
+        endpoint: Arc<Endpoint>,
+        registrar: Arc<LocalRegistrar>,
+        controller: Arc<LocalRegistrar>,
+        dir: PathBuf,
+        clock: Clock,
+        ids: u64,
+    }
+
+    fn asks(m: &Value) -> bool {
+        m.get("refreshToken").is_some()
+    }
+
+    impl Host {
+        fn send(&self, v: Value) {
+            self.to_worker.send(&v);
+        }
+
+        fn up(&self) {
+            self.links.send(Link::Up { surl: "https://s/v4/f/9/".into(), reconnected: true }).expect("open");
+        }
+
+        fn unauthorized(&self) {
+            self.links.send(Link::Lost { reason: "unauthorized".into(), retry_in: Duration::from_secs(1) }).expect("open");
+        }
+
+        /// The next message of the worker that `pred` accepts, within 3 s.
+        async fn message(&mut self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+            loop {
+                if let Some(i) = self.log.iter().position(&pred) {
+                    return self.log.remove(i);
+                }
+                match tokio::time::timeout(Duration::from_secs(3), self.from_worker.recv()).await {
+                    Ok(Some(v)) => self.log.push(v),
+                    _ => panic!("no message in 3 s: {what}"),
+                }
+            }
+        }
+
+        /// How many requests for a token have come since the last count.
+        fn take_asks(&mut self) -> usize {
+            while let Ok(v) = self.from_worker.try_recv() {
+                self.log.push(v);
+            }
+            let before = self.log.len();
+            self.log.retain(|m| !asks(m));
+            before - self.log.len()
+        }
+
+        /// A command the worker answers at once (a stale answer): it did, so its loop is running.
+        async fn round_trip(&mut self) {
+            self.ids += 1;
+            let id = json!(self.ids);
+            self.send(json!({ "id": id, "op": "answer", "since": 0 }));
+            let reply = self.message("the answer to a command", |m| m.get("command") == Some(&id)).await;
+            assert_eq!(reply["ok"], false);
+        }
+
+        /// Two round trips: the loop went round at least once after what came before.
+        async fn sync(&mut self) {
+            self.round_trip().await;
+            self.round_trip().await;
+        }
+
+        /// Closes the channel to the worker, as a light host that ended does.
+        fn close(self) {
+            drop(self.to_worker);
+        }
+    }
+
+    /// Runs the loop of the rig while `scenario` plays the host; true when the loop ended by itself before the scenario
+    /// did. Otherwise the loop is stopped as SIGTERM does and must end at once.
+    async fn play<Fut: Future<Output = ()>>(rig: Rig, scenario: impl FnOnce(Host) -> Fut) -> (bool, Worker) {
+        let Rig {
+            mut w,
+            endpoint,
+            mut requests,
+            mut links,
+            links_tx,
+            mut inbox,
+            from_worker,
+            to_worker,
+            registrar,
+            controller,
+            dir,
+            clock,
+            stop_tx,
+            mut stop,
+            _trouter,
+        } = rig;
+        let host = Host { to_worker, from_worker, log: vec![], links: links_tx, endpoint, registrar, controller, dir, clock, ids: 0 };
+        let ended = {
+            let mut driving = std::pin::pin!(drive(&mut w, &mut requests, &mut links, &mut inbox, &mut stop, Duration::from_millis(10)));
+            let ended = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = &mut driving => true,
+                    _ = scenario(host) => false,
+                }
+            })
+            .await
+            .expect("the scenario and the loop ended in time");
+            if !ended {
+                stop_tx.send_replace(true);
+                tokio::time::timeout(Duration::from_secs(3), &mut driving).await.expect("the loop ends on SIGTERM at once");
+            }
+            ended
+        };
+        (ended, w)
+    }
+
+    async fn in_local<F: Future>(f: F) -> F::Output {
+        LocalSet::new().run_until(f).await
+    }
+
+    fn ringing_for(mut call: Call, secs: u64) -> Call {
+        call.started = Instant::now().checked_sub(Duration::from_secs(secs)).expect("uptime");
+        call
+    }
+
+    #[tokio::test]
+    async fn a_new_socket_registers_and_keeps_alive_without_stalling_the_loop() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let mut call = call_of(State::Connected);
+            call.call_leg = Some(rig.controller.url.clone());
+            rig.w.call = Some(call);
+            let (registrar, controller) = (rig.registrar.clone(), rig.controller.clone());
+            let (ended, mut w) = play(rig, |mut h| async move {
+                h.registrar.hold();
+                h.controller.hold();
+                let (r0, k0) = (h.registrar.count(), h.controller.count());
+                h.up();
+                settled("the registration and the keepalive sent, neither answered", || h.registrar.count() == r0 + 1 && h.controller.count() == k0 + 1).await;
+                // neither is answered: the loop answers commands, reports the call and takes a second socket
+                h.sync().await;
+                h.message("the report of the call", |m| m["call"]["active"] == true).await;
+                h.up();
+                settled("the work of the new socket sent again", || h.registrar.count() == r0 + 2 && h.controller.count() == k0 + 2).await;
+                h.sync().await;
+            })
+            .await;
+            assert!(!ended);
+            registrar.release();
+            controller.release();
+            w.stop().await;
+            assert!(w.registering.is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_ringing_call_expires_while_its_registration_and_keepalive_are_held() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let mut call = ringing_for(call_of(State::Ringing), 61);
+            call.call_leg = Some(rig.controller.url.clone());
+            rig.w.call = Some(call);
+            let (registrar, controller) = (rig.registrar.clone(), rig.controller.clone());
+            let (ended, mut w) = play(rig, |mut h| async move {
+                h.registrar.hold();
+                h.controller.hold();
+                h.up();
+                h.message("the ring ended", |m| m["call"]["ended"] == true).await;
+                h.sync().await;
+            })
+            .await;
+            assert!(!ended);
+            assert!(w.call.is_none());
+            registrar.release();
+            controller.release();
+            w.stop().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_asked_for_without_stopping_the_loop_and_again_each_minute_until_replaced() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            rig.w.wait = Duration::from_secs(3600);
+            rig.w.call = Some(ringing_for(call_of(State::Ringing), 61));
+            let (ended, _w) = play(rig, |mut h| async move {
+                h.unauthorized();
+                h.message("the request for a token", asks).await;
+                // the host has not answered: a command, the ring timer and the next tick are served meanwhile
+                h.sync().await;
+                h.message("the ring ended", |m| m["call"]["ended"] == true).await;
+                assert_eq!(h.take_asks(), 0, "one request is on its way");
+                // the host answers with the token the worker had
+                h.send(json!({ "tokenUpdated": true }));
+                h.sync().await;
+                assert_eq!((h.take_asks(), h.endpoint.token().as_str()), (0, "tok-1"));
+                h.clock.advance(Duration::from_secs(59));
+                h.sync().await;
+                assert_eq!(h.take_asks(), 0, "not within the minute");
+                h.clock.advance(Duration::from_secs(1));
+                h.message("the second request", asks).await;
+                h.send(json!({ "tokenUpdated": true }));
+                h.sync().await;
+                h.clock.advance(Duration::from_secs(60));
+                h.message("the third request", asks).await;
+                // the host answers with another token
+                grant(&h.dir, "tok-2");
+                h.send(json!({ "tokenUpdated": true }));
+                settled("the new token in use", || h.endpoint.token() == "tok-2").await;
+                h.clock.advance(Duration::from_secs(600));
+                h.sync().await;
+                assert_eq!(h.take_asks(), 0, "a replaced token is not asked for again");
+            })
+            .await;
+            assert!(!ended);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_host_that_stays_silent_is_asked_again_a_minute_after_the_first_request() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            rig.w.wait = Duration::from_millis(50);
+            let (ended, _w) = play(rig, |mut h| async move {
+                h.unauthorized();
+                h.message("the request for a token", asks).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                h.clock.advance(Duration::from_secs(59));
+                h.sync().await;
+                assert_eq!(h.take_asks(), 0, "not within the minute");
+                h.clock.advance(Duration::from_secs(1));
+                h.message("the second request", asks).await;
+                grant(&h.dir, "tok-2");
+                h.send(json!({ "tokenUpdated": true }));
+                settled("the new token in use", || h.endpoint.token() == "tok-2").await;
+            })
+            .await;
+            assert!(!ended);
+        })
+        .await;
+    }
+    #[tokio::test]
+    async fn a_token_near_its_end_is_asked_for_without_stopping_the_loop() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            rig.w.token_expiry = rig.clock.base + Duration::from_secs(200);
+            rig.w.wait = Duration::from_secs(3600);
+            let (ended, _w) = play(rig, |mut h| async move {
+                h.message("the request for a token", asks).await;
+                h.sync().await;
+                grant(&h.dir, "tok-2");
+                h.send(json!({ "tokenUpdated": true }));
+                settled("the new token in use", || h.endpoint.token() == "tok-2").await;
+                h.sync().await;
+                assert_eq!(h.take_asks(), 0);
+            })
+            .await;
+            assert!(!ended);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_ended_token_ends_the_worker_only_after_the_host_had_its_time_to_answer() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            rig.w.token_expiry = rig.clock.base;
+            let (ended, _w) = play(rig, |mut h| async move {
+                h.message("the request for a token", asks).await;
+                std::future::pending::<()>().await;
+            })
+            .await;
+            assert!(ended);
+
+            let mut rig = new_rig().await;
+            rig.w.token_expiry = rig.clock.base;
+            let (ended, _w) = play(rig, |mut h| async move {
+                h.message("the request for a token", asks).await;
+                grant(&h.dir, "tok-2");
+                h.send(json!({ "tokenUpdated": true }));
+                settled("the new token in use", || h.endpoint.token() == "tok-2").await;
+                h.sync().await;
+            })
+            .await;
+            assert!(!ended);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_inbox_ends_the_loop_while_the_registration_is_held() {
+        in_local(async {
+            let rig = new_rig().await;
+            let registrar = rig.registrar.clone();
+            let (ended, mut w) = play(rig, |h| async move {
+                h.registrar.hold();
+                let r0 = h.registrar.count();
+                h.up();
+                settled("the registration sent", || h.registrar.count() == r0 + 1).await;
+                h.close();
+                std::future::pending::<()>().await;
+            })
+            .await;
+            assert!(ended);
+            registrar.release();
+            w.stop().await;
+        })
+        .await;
     }
 }

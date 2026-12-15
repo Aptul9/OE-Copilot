@@ -546,15 +546,48 @@ impl Conversation {
     }
 
     /// The keepalives of a call, every 35 minutes (the service drops a call after 2700 s without them): the call leg
-    /// (POST callParticipantUpdate) and the conversation (POST notificationLinks).
-    pub async fn keep_alive(&self, e: &Endpoint, call_leg: Option<&str>, links: &CallLinks) {
-        if let Some(leg) = call_leg {
-            let _ = self.headers(e, e.http.post(leg)).body(json!({ "callParticipantUpdate": {} }).to_string()).send().await;
-        }
-        if let Ok(url) = self.link("notificationLinks") {
-            let _ = self.headers(e, e.http.post(url)).body(conversation_keepalive(e, self, links).to_string()).send().await;
+    /// (POST callParticipantUpdate) and the conversation (POST notificationLinks), each tried whatever the other did.
+    /// What each of the two came to, which the callers report: a failure here does not end the call.
+    pub async fn keep_alive(&self, e: &Endpoint, call_leg: Option<&str>, links: &CallLinks) -> Kept {
+        let leg = match call_leg {
+            Some(leg) => sent(self.headers(e, e.http.post(leg)).body(json!({ "callParticipantUpdate": {} }).to_string()).send().await),
+            None => Sent::Absent,
+        };
+        let conversation = match self.link("notificationLinks") {
+            Ok(url) => sent(self.headers(e, e.http.post(url)).body(conversation_keepalive(e, self, links).to_string()).send().await),
+            Err(_) => Sent::Absent,
+        };
+        Kept { leg, conversation }
+    }
+}
+
+/// What a request of a keepalive came to: the status of the service, no answer, or nothing to send it to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sent {
+    Absent,
+    Status(u16),
+    Transport,
+}
+
+impl std::fmt::Display for Sent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Sent::Absent => f.write_str("absent"),
+            Sent::Status(s) => write!(f, "{s}"),
+            Sent::Transport => f.write_str("transport"),
         }
     }
+}
+
+/// The outcome of the keepalive on the call leg and on the conversation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kept {
+    pub leg: Sent,
+    pub conversation: Sent,
+}
+
+fn sent(r: Result<reqwest::Response, reqwest::Error>) -> Sent {
+    r.map_or(Sent::Transport, |r| Sent::Status(r.status().as_u16()))
 }
 
 /// The event of Trouter that announces a call.
@@ -580,52 +613,62 @@ pub struct Incoming {
     pub video: bool,
 }
 
-/// The payload of a call event: gp, base64 JSON or the object itself; cp, base64 zlib, raw deflate or gzip (decodeIncomingPayload).
-pub fn notification_payload(body: &Value) -> R<Value> {
-    use base64::Engine;
+/// A compressed payload read as text, by the first of zlib, raw deflate and gzip that reads it; at most 1 MiB of it.
+fn inflate(bytes: &[u8]) -> Option<String> {
     use std::io::Read;
+    let mut decoders: [Box<dyn Read + '_>; 3] =
+        [Box::new(flate2::read::ZlibDecoder::new(bytes)), Box::new(flate2::read::DeflateDecoder::new(bytes)), Box::new(flate2::read::GzDecoder::new(bytes))];
+    decoders.iter_mut().find_map(|d| {
+        let mut s = String::new();
+        d.by_ref().take(1 << 20).read_to_string(&mut s).ok().map(|_| s)
+    })
+}
+
+/// The payload of a call event, or why it cannot be read: one of a fixed few words, nothing of the event itself.
+fn payload_of(body: &Value) -> Result<Value, &'static str> {
+    use base64::Engine;
     if body["gp"].is_object() {
         return Ok(body["gp"].clone());
     }
     let (source, deflated) = match (body["gp"].as_str(), body["cp"].as_str()) {
         (Some(gp), _) => (gp, false),
         (None, Some(cp)) => (cp, true),
-        _ => return Err(other("no call payload")),
+        _ => return Err("no call payload"),
     };
     if source.len() > 1_400_000 {
-        return Err(other("call payload too large"));
+        return Err("call payload too large");
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(source).map_err(other)?;
-    let text = if deflated {
-        let mut s = String::new();
-        let zlib = flate2::read::ZlibDecoder::new(&bytes[..]).take(1 << 20).read_to_string(&mut s);
-        if zlib.is_err() {
-            s.clear();
-            let raw = flate2::read::DeflateDecoder::new(&bytes[..]).take(1 << 20).read_to_string(&mut s);
-            if raw.is_err() {
-                s.clear();
-                flate2::read::GzDecoder::new(&bytes[..]).take(1 << 20).read_to_string(&mut s).map_err(other)?;
-            }
-        }
-        s
-    } else {
-        String::from_utf8(bytes).map_err(other)?
-    };
-    serde_json::from_str(&text).map_err(other)
+    let bytes = base64::engine::general_purpose::STANDARD.decode(source).map_err(|_| "payload is not base64")?;
+    let text = if deflated { inflate(&bytes).ok_or("payload does not inflate")? } else { String::from_utf8(bytes).map_err(|_| "payload is not text")? };
+    serde_json::from_str(&text).map_err(|_| "payload is not json")
+}
+
+/// The payload of a call event: gp, base64 JSON or the object itself; cp, base64 zlib, raw deflate or gzip (decodeIncomingPayload).
+pub fn notification_payload(body: &Value) -> R<Value> {
+    payload_of(body).map_err(other)
 }
 
 impl Incoming {
-    /// The call a 107 or 109 event announces; None for another event.
+    /// The call a 107 or 109 event announces; None for another event, and for a call event that cannot be read.
     pub fn of(body: &Value) -> Option<Incoming> {
+        Incoming::read(body)?.ok()
+    }
+
+    /// None for an event that is not a call event; for one, the call or why it cannot be read, in a fixed phrase.
+    pub fn read(body: &Value) -> Option<Result<Incoming, &'static str>> {
         let evt = body["evt"].as_i64()?;
         if evt != EVT_CALL && evt != EVT_GROUP_VIDEO_CALL {
             return None;
         }
-        let p = notification_payload(body).ok()?;
+        Some(Incoming::from_event(evt, body))
+    }
+
+    fn from_event(evt: i64, body: &Value) -> Result<Incoming, &'static str> {
+        let p = payload_of(body)?;
         let n = &p["callNotification"];
         let s = |v: &Value| v.as_str().unwrap_or("").to_string();
-        let links = n["links"].as_object().cloned()?;
-        Some(Incoming {
+        let links = n["links"].as_object().cloned().ok_or("payload has no call links")?;
+        Ok(Incoming {
             call_id: s(&p["debugContent"]["callId"]),
             caller: s(&n["from"]["id"]),
             caller_name: s(&n["from"]["displayName"]),
@@ -1000,6 +1043,46 @@ pub(super) mod tests {
     #[test]
     fn other_events_do_not_ring() {
         assert!(Incoming::of(&json!({ "evt": 115, "gp": b64(payload().to_string().as_bytes()) })).is_none());
+        assert!(Incoming::read(&json!({ "evt": 115, "gp": b64(payload().to_string().as_bytes()) })).is_none());
+        assert!(Incoming::read(&json!({ "gp": "x" })).is_none());
+    }
+
+    #[test]
+    fn a_call_event_that_cannot_be_read_says_why_in_a_fixed_phrase() {
+        let hostile = "https://evil.example/?token=abc";
+        let mut no_links = payload();
+        no_links["callNotification"].as_object_mut().expect("notification").remove("links");
+        let over_limit = json!({ "callNotification": { "links": {}, "pad": "x".repeat(2 << 20) } });
+        let cases = [
+            (json!({ "evt": 107 }), "no call payload"),
+            (json!({ "evt": 109, "gp": "x".repeat(1_400_001) }), "call payload too large"),
+            (json!({ "evt": 107, "gp": hostile }), "payload is not base64"),
+            (json!({ "evt": 107, "gp": b64(&[0xff, 0xfe, 0xfd]) }), "payload is not text"),
+            (json!({ "evt": 109, "gp": b64(hostile.as_bytes()) }), "payload is not json"),
+            (json!({ "evt": 107, "cp": b64(&[0xff; 16]) }), "payload does not inflate"),
+            (json!({ "evt": 107, "cp": b64(&zlib(&over_limit)) }), "payload is not json"),
+            (json!({ "evt": 107, "gp": b64(no_links.to_string().as_bytes()) }), "payload has no call links"),
+        ];
+        for (body, why) in cases {
+            assert_eq!(Incoming::read(&body).expect("a call event").err(), Some(why), "{why}");
+            assert!(Incoming::of(&body).is_none());
+        }
+    }
+
+    #[test]
+    fn a_compressed_payload_is_read_up_to_one_mebibyte_and_not_beyond() {
+        let padded = |n: usize| {
+            let mut p = payload();
+            p["pad"] = json!("x".repeat(n));
+            p
+        };
+        for pack in [zlib, deflate, gzip] {
+            let inside = pack(&padded(900_000));
+            let beyond = pack(&padded(1_100_000));
+            assert!(Incoming::of(&json!({ "evt": 107, "cp": b64(&inside) })).is_some());
+            assert!(Incoming::of(&json!({ "evt": 107, "cp": b64(&beyond) })).is_none());
+        }
+        assert!(notification_payload(&json!({ "evt": 107, "cp": b64(&[1, 2, 3]) })).is_err());
     }
 
     #[test]
@@ -1029,7 +1112,7 @@ pub(super) mod tests {
     pub(crate) struct LocalTrouter {
         url: String,
         uris: Seen,
-        frames: Seen,
+        pub(crate) frames: Seen,
         kill: Arc<tokio::sync::Notify>,
     }
 
@@ -1114,7 +1197,7 @@ pub(super) mod tests {
             self.gate.send_replace(true);
         }
 
-        fn set(&self, status: u16) {
+        pub(crate) fn set(&self, status: u16) {
             self.status.store(status, std::sync::atomic::Ordering::SeqCst);
         }
 

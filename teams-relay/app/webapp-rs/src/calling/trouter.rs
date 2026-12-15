@@ -50,6 +50,14 @@ impl Request {
     }
 }
 
+#[cfg(test)]
+impl Request {
+    /// A request of the socket `generation`, as the worker's tests have the service send one.
+    pub(super) fn arriving(id: u64, generation: u64, url: &str, body: &str) -> Request {
+        Request { id, method: "POST".into(), url: url.into(), headers: Map::new(), body: body.into(), generation, received: Instant::now() }
+    }
+}
+
 /// The body of a request: base64 of gzip when the service says so.
 pub fn decode_body(body: &str, gzip: bool) -> R<String> {
     if !gzip {
@@ -119,9 +127,9 @@ pub fn parse_frame(data: &str) -> Frame {
 /// The clocks of the supervisor; a parameter so tests run in milliseconds.
 #[derive(Clone, Debug)]
 pub struct Timing {
-    /// between two pings, and between two looks at the silence
+    /// between two pings
     pub ping: Duration,
-    /// without any frame for this long a socket is replaced
+    /// without any frame for this long, counted from the last one whatever the ping, a socket is replaced
     pub silence: Duration,
     /// the wait before each new attempt, the last step repeating
     pub backoff: Vec<Duration>,
@@ -415,7 +423,8 @@ impl Supervisor {
         let mut tick = tokio::time::interval(self.timing.ping);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
-        let mut last_frame = Instant::now();
+        let silence = tokio::time::sleep(self.timing.silence);
+        tokio::pin!(silence);
         let end = loop {
             tokio::select! {
                 biased;
@@ -423,15 +432,12 @@ impl Supervisor {
                 done = &mut s.writer => break End::Lost(done.ok().flatten().unwrap_or(Failure::Closed)),
                 _ = s.backlog.notified() => break End::Lost(Failure::Error("write backlog".into())),
                 _ = tick.tick() => {
-                    if last_frame.elapsed() > self.timing.silence {
-                        break End::Lost(Failure::Silent);
-                    }
                     if let Err(f) = push(&s.out, self.shared.ping()) {
                         break End::Lost(f);
                     }
                 }
                 m = s.read.next() => {
-                    last_frame = Instant::now();
+                    silence.as_mut().reset(tokio::time::Instant::now() + self.timing.silence);
                     match m {
                         None | Some(Ok(Message::Close(_))) => break End::Lost(Failure::Closed),
                         Some(Err(e)) => break End::Lost(failure_of(&e)),
@@ -443,6 +449,7 @@ impl Supervisor {
                         Some(Ok(_)) => {}
                     }
                 }
+                _ = &mut silence => break End::Lost(Failure::Silent),
             }
         };
         if matches!(end, End::Stopped) {
@@ -1137,6 +1144,84 @@ mod tests {
         let running = tokio::time::timeout(Duration::from_millis(300), sup.session(second, 2)).await;
         assert!(running.is_err(), "the old socket ended the new one");
         assert_eq!(t.shared.current().out.as_ref().expect("writer").capacity(), WRITE_BACKLOG);
+    }
+
+    #[test]
+    fn the_default_timing_is_the_one_of_the_design() {
+        let t = Timing::default();
+        let secs = |d: &[Duration]| d.iter().map(Duration::as_secs).collect::<Vec<_>>();
+        assert_eq!((t.ping, t.silence, t.connect), (Duration::from_secs(30), Duration::from_secs(100), Duration::from_secs(20)));
+        assert_eq!(secs(&t.backoff), [1, 2, 4, 8, 16, 30]);
+    }
+
+    #[tokio::test]
+    async fn the_wait_doubles_up_to_the_last_step_and_starts_again_after_a_socket_that_connected() {
+        // connection 1 connects and closes, 2 to 4 end before trouter.connected, 5 connects and closes, 6 stays
+        let fake = fake(|n, mut ws, tokens| async move {
+            if (2..=4).contains(&n) {
+                return;
+            }
+            if !handshake(&mut ws, &tokens).await {
+                return;
+            }
+            connected(&mut ws, n).await;
+            if n == 1 || n == 5 {
+                let _ = ws.close(None).await;
+            } else {
+                hold(&mut ws, &Log::default()).await;
+            }
+        })
+        .await;
+        let backoff = [10, 20, 40].map(Duration::from_millis).to_vec();
+        let timing = Timing { backoff: backoff.clone(), ..quick() };
+        let (_t, _requests, mut links) = Trouter::start(&fake.url, "ep-1", token("tok"), timing).await.expect("start");
+        let mut waits = vec![];
+        let mut up = vec![];
+        while up.len() < 2 {
+            match link(&mut links).await {
+                Link::Lost { retry_in, .. } => waits.push(retry_in),
+                Link::Up { surl, reconnected } => up.push((surl, reconnected)),
+            }
+            if waits.len() > 8 {
+                panic!("no second socket after {waits:?}");
+            }
+        }
+        let ms = |n: u64| Duration::from_millis(n);
+        // 1 closed: first step; 2, 3, 4 refused: second, third, third again; 5 connected, so 5 closed: first step again
+        assert_eq!(waits, [ms(10), ms(20), ms(40), ms(40), ms(10)]);
+        assert_eq!(up, [("https://s/v4/f/5/".to_string(), true), ("https://s/v4/f/6/".to_string(), true)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_is_counted_from_the_last_frame_and_not_from_the_next_ping() {
+        let (mut sup, _requests, _stop) = supervisor(Timing::default());
+        let (peer, rx) = mpsc::unbounded_channel();
+        let ready = Ready { socket: Pipe { peer: rx, stalled: false }, surl: "https://s/v4/f/1/".into(), token: "tok".into() };
+        let session = sup.install(ready, 1);
+        let t0 = tokio::time::Instant::now();
+        let frame = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(70)).await;
+            let _ = peer.send(Message::Text("2::".into()));
+            // the peer stays connected and says nothing more
+            std::future::pending::<()>().await;
+        });
+        let end = sup.session(session, 1).await;
+        frame.abort();
+        assert!(matches!(end, End::Lost(f) if f.reason() == "silent"));
+        // the frame at 70 s moves the limit to 170 s; the pings of 30 s would have found it at 180 s
+        assert_eq!(t0.elapsed(), Duration::from_secs(170));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_without_any_frame_is_silent_after_the_limit_whatever_the_ping() {
+        let (mut sup, _requests, _stop) = supervisor(Timing::default());
+        let (_peer, rx) = mpsc::unbounded_channel();
+        let ready = Ready { socket: Pipe { peer: rx, stalled: false }, surl: "https://s/v4/f/1/".into(), token: "tok".into() };
+        let session = sup.install(ready, 1);
+        let t0 = tokio::time::Instant::now();
+        let end = sup.session(session, 1).await;
+        assert!(matches!(end, End::Lost(f) if f.reason() == "silent"));
+        assert_eq!(t0.elapsed(), Duration::from_secs(100));
     }
 
     #[test]

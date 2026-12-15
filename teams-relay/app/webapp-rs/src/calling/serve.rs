@@ -154,6 +154,8 @@ struct Call {
     kept: Instant,
     /// the keepalive on its way, replaced by the next one
     keepalive: Option<Task>,
+    /// what the keepalives came to, handed over by their tasks and moved into the report by the loop
+    outcomes: Arc<Mutex<Vec<String>>>,
     /// the relay of an incoming call, fetched while it rings
     prefetch: Option<Prefetch>,
     report: Report,
@@ -190,12 +192,29 @@ impl Call {
         self.kept = Instant::now();
     }
 
-    /// The keepalives of the call, sent from a task of their own; one still on its way is replaced.
-    fn keep_alive(&mut self, e: &Arc<Endpoint>, why: &str) {
+    /// The keepalives of the call, sent from a task of their own; one still on its way is replaced. The task logs what the
+    /// call leg and the conversation each came to, a status or `absent` or `transport`, and leaves it for `collect`.
+    fn keep_alive(&mut self, e: &Arc<Endpoint>, why: &'static str) {
         let (e, conversation, leg, links) = (e.clone(), self.conversation().clone(), self.call_leg.clone(), self.links.clone());
-        self.keepalive = Some(Task::spawn(async move { conversation.keep_alive(&e, leg.as_deref(), &links).await }));
+        let outcomes = self.outcomes.clone();
+        self.keepalive = Some(Task::spawn(async move {
+            let kept = conversation.keep_alive(&e, leg.as_deref(), &links).await;
+            let detail = format!("leg {}, conversation {}", kept.leg, kept.conversation);
+            eprintln!("calling: keepalive ({why}): {detail}");
+            if let Ok(mut o) = outcomes.lock() {
+                o.push(detail);
+            }
+        }));
         self.kept = Instant::now();
         self.report.step("keepalive", why);
+    }
+
+    /// The outcomes of the keepalives that have completed, into the report.
+    fn collect(&mut self) {
+        let done = self.outcomes.lock().map(|mut o| std::mem::take(&mut *o)).unwrap_or_default();
+        for detail in done {
+            self.report.step("keepalive-result", &detail);
+        }
     }
 
     /// The call ends for `reason`; the first reason stays, whatever ends it after.
@@ -309,6 +328,22 @@ fn first_time(seen: &mut HashMap<(String, String), Instant>, inc: &Incoming, now
     }
 }
 
+/// What the worker does with a request of the service that may announce a call.
+enum Push {
+    /// not a call event
+    Other,
+    /// a call event that cannot be read; acknowledged and handled like any other request, with the line to log
+    Unreadable(String),
+    /// a call it does not ring for, with the line to log
+    Skipped(String),
+    Ring(Box<Incoming>),
+}
+
+/// The line logged for a call event that does not ring: its number and a fixed cause, nothing of the event itself.
+fn not_rung(evt: i64, cause: &str) -> String {
+    format!("calling: push {evt} not rung: {cause}")
+}
+
 /// The token Trouter refused: asked for again from the light host once a minute until the token in use is another one.
 #[derive(Default)]
 struct Refusal {
@@ -419,6 +454,17 @@ fn lost_reason(reason: &str) -> &'static str {
     }
 }
 
+/// The log line of a Trouter connection lost. A refused token is not sent again before the host has given another one, so
+/// the wait of such a loss is the earliest next try and not the time of it.
+fn lost_line(kind: &str, retry_in: Duration) -> String {
+    let secs = retry_in.as_secs();
+    if kind == "unauthorized" {
+        format!("calling: trouter lost ({kind}), next try in {secs} s at the earliest, once the Skype token is replaced")
+    } else {
+        format!("calling: trouter lost ({kind}), next try in {secs} s")
+    }
+}
+
 /// Writes the report of a call that is over; one that fails to write is logged, with the kind of the error, and does not stop
 /// the worker.
 fn write_report(report: &Report, state_dir: &Path, end: &str, answered: bool, media: Value) {
@@ -524,7 +570,7 @@ impl Worker {
             }
             Link::Lost { reason, retry_in } => {
                 let kind = lost_reason(&reason);
-                eprintln!("calling: trouter lost ({kind}), next try in {} s", retry_in.as_secs());
+                eprintln!("{}", lost_line(kind, retry_in));
                 if reason == "unauthorized" {
                     self.refusal.refused(self.e.token());
                 }
@@ -573,15 +619,39 @@ impl Worker {
         }));
     }
 
+    /// What a request is to the worker: a call that rings, a call event that does not (a call is on, the push is a repeat)
+    /// or cannot be read, or something else. A push that rings is entered in `seen`.
+    fn judge(&mut self, body: &Value, now: Instant) -> Push {
+        let evt = body["evt"].as_i64().unwrap_or(0);
+        match Incoming::read(body) {
+            None => Push::Other,
+            Some(Err(cause)) => Push::Unreadable(not_rung(evt, cause)),
+            Some(Ok(_)) if self.call.is_some() => Push::Skipped(not_rung(evt, "busy")),
+            Some(Ok(inc)) if !first_time(&mut self.seen, &inc, now) => Push::Skipped(not_rung(evt, "repeat")),
+            Some(Ok(inc)) => Push::Ring(Box::new(inc)),
+        }
+    }
+
     /// A request of the service on Trouter: answered at once, then acted on.
     async fn on_request(&mut self, req: Request) {
         let body = req.json();
-        if let Some(inc) = Incoming::of(&body) {
-            self.e.trouter.answer(&req, 200, "");
-            if self.call.is_none() && first_time(&mut self.seen, &inc, Instant::now()) {
-                self.ring(inc).await;
+        match self.judge(&body, Instant::now()) {
+            Push::Ring(inc) => {
+                self.e.trouter.answer(&req, 200, "");
+                let key = (inc.call_id.clone(), inc.participant.clone());
+                // a delivery that left no call can be tried again by the next one
+                if !self.ring(*inc).await {
+                    self.seen.remove(&key);
+                }
+                return;
             }
-            return;
+            Push::Skipped(line) => {
+                eprintln!("{line}");
+                self.e.trouter.answer(&req, 200, "");
+                return;
+            }
+            Push::Unreadable(line) => eprintln!("{line}"),
+            Push::Other => {}
         }
         let ev = event_of(&req);
         let ack = if matches!(ev, Event::Accepted { .. }) { CallLinks::acknowledgement(&self.e).to_string() } else { String::new() };
@@ -620,8 +690,9 @@ impl Worker {
         }
     }
 
-    /// An incoming call: attached, ringing, reported until answered, declined, or gone.
-    async fn ring(&mut self, inc: Incoming) {
+    /// An incoming call: attached, ringing, reported until answered, declined, or gone. False when the attach failed and
+    /// no call was made.
+    async fn ring(&mut self, inc: Incoming) -> bool {
         let since = crate::agent::now_ms();
         let mut report = Report::new(since, "in", &inc.caller, inc.group, inc.video);
         report.step("ring", "");
@@ -634,7 +705,7 @@ impl Worker {
                 report.step("attached", &format!("failed: {why}"));
                 report.step("end", "attach failed");
                 write_report(&report, &self.state_dir, "attach failed", false, Value::Null);
-                return;
+                return false;
             }
         };
         report.step("attached", "");
@@ -667,11 +738,13 @@ impl Worker {
             started: Instant::now(),
             kept: Instant::now(),
             keepalive: None,
+            outcomes: Arc::default(),
             prefetch,
             report,
             ended: None,
             surl: self.e.trouter.surl(),
         });
+        true
     }
 
     /// An answer that failed: the media and the hub it started are released, and when `end` the call ends here without a
@@ -748,6 +821,7 @@ impl Worker {
                     started: Instant::now(),
                     kept: Instant::now(),
                     keepalive: None,
+                    outcomes: Arc::default(),
                     prefetch: None,
                     report,
                     ended: None,
@@ -844,6 +918,7 @@ impl Worker {
             self.register_in_background("renewal", false);
         }
         let Some(call) = self.call.as_mut() else { return };
+        call.collect();
         if call.state == State::Ringing && call.started.elapsed() > RING_FOR {
             call.end("ring expired");
         }
@@ -874,6 +949,7 @@ impl Worker {
                     c.decoded_samples.load(Ordering::Relaxed) / 48
                 );
             }
+            call.collect();
             call.finish(&self.state_dir).await;
             if let Some(h) = &call.hub {
                 h.close();
@@ -898,6 +974,7 @@ impl Worker {
                 };
                 call.end("worker stopped");
             }
+            call.collect();
             call.finish(&self.state_dir).await;
             if let Some(m) = &call.media {
                 m.close().await;
@@ -1072,6 +1149,7 @@ mod tests {
             started: past,
             kept: past,
             keepalive: None,
+            outcomes: Arc::default(),
             prefetch: None,
             report: Report::new(7, "in", "8:orgid:caller", false, false),
             ended: None,
@@ -1926,11 +2004,9 @@ mod tests {
             rig.w.on_link(Link::Lost { reason: "closed".into(), retry_in: Duration::from_secs(1) });
             rig.w.tick().await;
             let path = reports.join("1700000000000-in.json");
-            println!("REPORT {}", std::fs::read_to_string(&path).expect("report"));
             let entries = std::fs::read_dir(&reports).expect("dir");
             let mut left: Vec<String> = entries.map(|e| e.expect("entry").file_name().into_string().expect("name")).collect();
             left.sort();
-            println!("FILES {} first {} last {}", left.len(), left[0], left[left.len() - 1]);
             assert_eq!(left.len(), 31);
             assert!(left.contains(&"notes.json".to_string()));
             assert!(!left.contains(&"1000-in.json".to_string()));
@@ -1998,6 +2074,276 @@ mod tests {
             rig.w.tick().await;
             rig.w.stop().await;
             assert_eq!(written(&dir).len(), 1);
+        })
+        .await;
+    }
+
+    /// A push of `evt` for `call`, as Trouter delivers it, whose attach link is `attach`.
+    fn push(evt: i64, call: &str, attach: &str) -> Value {
+        use base64::Engine;
+        let payload = json!({
+            "callNotification": { "from": { "id": "8:orgid:caller", "displayName": "Caller" }, "to": { "participantId": "p-1" }, "links": { "attach": attach } },
+            "conversationInvitation": { "conversationController": "https://127.0.0.1:1/join" },
+            "debugContent": { "callId": call },
+        });
+        json!({ "evt": evt, "gp": base64::engine::general_purpose::STANDARD.encode(payload.to_string()) })
+    }
+
+    /// The request `id` of the first socket of a rig that carries `body`.
+    fn request(id: u64, body: &Value) -> Request {
+        Request::arriving(id, 1, "/v4/f/x/call/progress/", &body.to_string())
+    }
+
+    /// Whether the local Trouter has received the answer of request `id` with status 200.
+    fn answered(rig: &Rig, id: u64) -> bool {
+        let frames = rig._trouter.frames.lock().expect("frames");
+        frames.iter().any(|f| f.starts_with("3:::") && f.contains(&format!("\"id\":{id},")) && f.contains("\"status\":200"))
+    }
+
+    #[tokio::test]
+    async fn a_call_event_that_does_not_ring_is_named_by_its_number_and_a_fixed_cause() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let now = Instant::now();
+            let hostile = "https://evil.example/join?token=abc";
+            let line = |p: Push| match p {
+                Push::Unreadable(l) | Push::Skipped(l) => l,
+                Push::Ring(_) => "ring".to_string(),
+                Push::Other => "other".to_string(),
+            };
+            let mut lines = vec![];
+            for (body, expected) in [
+                (json!({ "evt": 107, "gp": hostile }), "calling: push 107 not rung: payload is not base64"),
+                (json!({ "evt": 109, "cp": hostile }), "calling: push 109 not rung: payload is not base64"),
+                (json!({ "evt": 109 }), "calling: push 109 not rung: no call payload"),
+                (json!({ "evt": 115, "gp": hostile }), "other"),
+            ] {
+                let got = line(rig.w.judge(&body, now));
+                assert_eq!(got, expected);
+                lines.push(got);
+            }
+            assert!(rig.w.seen.is_empty());
+            assert_eq!(line(rig.w.judge(&push(109, "call-1", "https://x/attach"), now)), "ring");
+            lines.push(line(rig.w.judge(&push(109, "call-1", "https://x/attach"), now + Duration::from_secs(1))));
+            assert_eq!(lines[4], "calling: push 109 not rung: repeat");
+            rig.w.call = Some(call_of(State::Ringing));
+            lines.push(line(rig.w.judge(&push(107, "call-2", "https://x/attach"), now + Duration::from_secs(2))));
+            assert_eq!(lines[5], "calling: push 107 not rung: busy");
+            assert_eq!(rig.w.seen.len(), 1, "a push that found the worker busy is not entered");
+            assert!(lines.iter().all(|l| !l.contains("evil") && !l.contains("token") && !l.contains("call-")));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_push_that_does_not_ring_is_still_acknowledged_and_starts_nothing() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let dir = rig.dir.clone();
+            rig.w.on_request(request(7, &json!({ "evt": 107, "gp": "https://evil.example/?token=abc" }))).await;
+            settled("the answer to the unreadable push", || answered(&rig, 7)).await;
+            assert!(rig.w.call.is_none() && rig.w.seen.is_empty());
+            rig.w.call = Some(call_of(State::Connected));
+            rig.w.on_request(request(8, &push(107, "call-2", "https://127.0.0.1:1/attach"))).await;
+            settled("the answer to the push of a busy worker", || answered(&rig, 8)).await;
+            let call = rig.w.call.as_ref().expect("the call goes on");
+            assert_eq!((call.since, call.state), (7, State::Connected));
+            assert!(rig.w.seen.is_empty());
+            assert!(written(&dir).is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_delivery_whose_attach_failed_may_be_tried_again_and_a_push_that_rang_may_not() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let dir = rig.dir.clone();
+            let body = push(107, "call-1", "https://127.0.0.1:1/attach");
+            rig.w.on_request(request(7, &body)).await;
+            assert!(rig.w.call.is_none() && rig.w.seen.is_empty());
+            assert_eq!(written(&dir).len(), 1);
+            // another millisecond, so the second attempt has a report file of its own
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            rig.w.on_request(request(8, &body)).await;
+            assert!(rig.w.call.is_none() && rig.w.seen.is_empty());
+            assert_eq!(written(&dir).len(), 2, "the second delivery was attached to as well");
+            settled("both deliveries answered", || answered(&rig, 7) && answered(&rig, 8)).await;
+            // a push that rang stays entered, also after its call ended
+            assert!(matches!(rig.w.judge(&body, Instant::now()), Push::Ring(_)));
+            rig.w.call = Some(call_of(State::Ringing));
+            rig.w.call.as_mut().expect("call").end("remote end");
+            rig.w.tick().await;
+            assert!(rig.w.call.is_none());
+            assert!(matches!(rig.w.judge(&body, Instant::now()), Push::Skipped(line) if line.ends_with("repeat")));
+            assert_eq!(rig.w.seen.len(), 1);
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_lost_connection_with_a_refused_token_does_not_promise_the_next_try() {
+        let secs = Duration::from_secs(4);
+        assert_eq!(lost_line("closed", secs), "calling: trouter lost (closed), next try in 4 s");
+        assert_eq!(lost_line("error", secs), "calling: trouter lost (error), next try in 4 s");
+        assert_eq!(lost_line("unauthorized", secs), "calling: trouter lost (unauthorized), next try in 4 s at the earliest, once the Skype token is replaced");
+    }
+
+    #[tokio::test]
+    async fn a_keepalive_reports_what_each_leg_came_to_and_a_ringing_call_is_no_exception() {
+        in_local(async {
+            let failing = local_registrar(500).await;
+            let cases = [
+                (State::Connected, "failing", true, "leg 500, conversation transport"),
+                (State::Connected, "answering", false, "leg 200, conversation absent"),
+                (State::Ringing, "none", false, "leg absent, conversation absent"),
+                (State::Ringing, "none", true, "leg absent, conversation transport"),
+            ];
+            for (state, leg, notify, expected) in cases {
+                let mut rig = new_rig().await;
+                let dir = rig.dir.clone();
+                let mut links = Map::new();
+                if notify {
+                    links.insert("notificationLinks".into(), json!("https://127.0.0.1:1/notify"));
+                }
+                let mut call = call_of(state);
+                call.call_leg = match leg {
+                    "failing" => Some(failing.url.clone()),
+                    "answering" => Some(rig.controller.url.clone()),
+                    _ => None,
+                };
+                call.side = Side::Outgoing { conv: Conversation::joined("chain", "p-1", links) };
+                rig.w.call = Some(call);
+                rig.w.on_link(Link::Up { surl: "https://s/v4/f/9/".into(), reconnected: true });
+                settled("the keepalive completed", || rig.w.call.as_ref().is_some_and(|c| c.outcomes.lock().is_ok_and(|o| o.len() == 1))).await;
+                rig.w.tick().await;
+                rig.w.call.as_mut().expect("call").end("remote end");
+                rig.w.tick().await;
+                let all = written(&dir);
+                assert_eq!(all.len(), 1);
+                assert_eq!(step_names(&all[0]), ["trouter-up", "keepalive", "keepalive-result", "end"], "{expected}");
+                assert_eq!(all[0]["steps"][2][2], expected);
+                assert!(!all[0].to_string().contains("127.0.0.1"));
+            }
+        })
+        .await;
+    }
+
+    /// An incoming call that rings, whose attach answer and whose push carry the offers given.
+    fn ringing_in(attach_offer: Option<&str>, push_offer: &str) -> Call {
+        let mut call = call_of(State::Ringing);
+        let mut inc = incoming("call-1", "p-1");
+        inc.offer = push_offer.into();
+        inc.media_leg = "push-leg".into();
+        let attached = Attached {
+            call: Map::new(),
+            conversation: Conversation::joined("call-1", "p-1", Map::new()),
+            offer: attach_offer.map(String::from),
+            media_leg: None,
+        };
+        call.side = Side::Incoming { inc: Box::new(inc), attached: Box::new(attached) };
+        call
+    }
+
+    fn answer_op(since: i64) -> Map<String, Value> {
+        json!({ "id": 1, "op": "answer", "since": since }).as_object().cloned().expect("command")
+    }
+
+    /// The next message of the worker to the light host.
+    async fn reply(rig: &mut Rig) -> Value {
+        tokio::time::timeout(Duration::from_secs(3), rig.from_worker.recv()).await.expect("a reply in time").expect("channel")
+    }
+
+    #[tokio::test]
+    async fn the_answer_command_refuses_a_call_it_cannot_answer_and_leaves_it_as_it_was() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let dir = rig.dir.clone();
+            let mut call = ringing_in(None, "");
+            let (_late, fetch) = held();
+            call.prefetch = Some(Prefetch::start(fetch));
+            rig.w.call = Some(call);
+            rig.w.run(&answer_op(7)).await;
+            assert_eq!(reply(&mut rig).await, json!({ "command": 1, "ok": false, "error": "no offer to answer" }));
+            let call = rig.w.call.as_mut().expect("call");
+            assert_eq!(call.state, State::Ringing);
+            assert!(call.prefetch.is_some() && call.media.is_none() && call.hub.is_none());
+            rig.w.run(&answer_op(8)).await;
+            assert_eq!(reply(&mut rig).await["error"], "stale call");
+            rig.w.call.as_mut().expect("call").state = State::Connected;
+            rig.w.run(&answer_op(7)).await;
+            assert_eq!(reply(&mut rig).await["error"], "call not ringing");
+            rig.w.call = Some(call_of(State::Ringing));
+            rig.w.run(&answer_op(7)).await;
+            assert_eq!(reply(&mut rig).await["error"], "not an incoming call");
+            rig.w.call = Some(ringing_in(None, ""));
+            rig.w.stop().await;
+            let all = written(&dir);
+            assert_eq!(all.len(), 1);
+            assert_eq!(step_names(&all[0]), ["end"]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_media_failure_keeps_the_call_ringing_frees_its_prefetch_and_the_expiry_is_reported() {
+        in_local(async {
+            let dead = reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:1").expect("proxy")).build().expect("client");
+            let mut rig = new_rig_with(Some(dead)).await;
+            let dir = rig.dir.clone();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let flag = Flag(dropped.clone());
+            let (_late, fetch) = held();
+            let mut call = ringing_in(Some("v=0\r\n"), "");
+            call.prefetch = Some(Prefetch::start(async move {
+                let _flag = flag;
+                fetch.await
+            }));
+            rig.w.call = Some(call);
+            tokio::task::yield_now().await;
+            rig.w.run(&answer_op(7)).await;
+            assert_eq!(reply(&mut rig).await, json!({ "command": 1, "ok": false, "error": "answer failed: media" }));
+            let call = rig.w.call.as_mut().expect("call");
+            assert_eq!(call.state, State::Ringing);
+            assert!(call.prefetch.is_none() && call.media.is_none() && call.hub.is_none());
+            settled("the pending fetch was dropped", || dropped.load(Ordering::SeqCst)).await;
+            call.started = Instant::now().checked_sub(Duration::from_secs(61)).expect("uptime");
+            rig.w.tick().await;
+            assert!(rig.w.call.is_none());
+            let all = written(&dir);
+            assert_eq!(all.len(), 1);
+            let v = &all[0];
+            assert_eq!(step_names(v), ["answer", "answer", "end"]);
+            let details: Vec<&str> = v["steps"].as_array().expect("steps").iter().map(|s| s[2].as_str().expect("detail")).collect();
+            assert_eq!(details, ["requested", "answer failed: media", "ring expired"]);
+            assert_eq!((v["end"].clone(), v["answered"].clone(), v["media"].clone()), (json!("ring expired"), json!(false), Value::Null));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_the_offer_of_the_attach_that_fails_after_the_relay_was_chosen_ends_the_call_locally() {
+        in_local(async {
+            let mut rig = new_rig().await;
+            let dir = rig.dir.clone();
+            let mut call = ringing_in(Some("not an sdp"), "");
+            call.prefetch = Some(Prefetch::start(async { Ok(relay("turn.example")) }));
+            settled("the relay was kept", || call.prefetch.as_ref().is_some_and(|p| p.fresh(Instant::now()).is_some())).await;
+            rig.w.call = Some(call);
+            rig.w.run(&answer_op(7)).await;
+            assert_eq!(reply(&mut rig).await, json!({ "command": 1, "ok": false, "error": "answer failed: offer" }));
+            let call = rig.w.call.as_ref().expect("call");
+            assert!(call.state == State::Ended && call.prefetch.is_none() && call.media.is_none() && call.hub.is_none());
+            rig.w.tick().await;
+            assert!(rig.w.call.is_none());
+            let all = written(&dir);
+            assert_eq!(all.len(), 1);
+            let v = &all[0];
+            assert_eq!(step_names(v), ["answer", "relay", "answer", "end"]);
+            let details: Vec<&str> = v["steps"].as_array().expect("steps").iter().map(|s| s[2].as_str().expect("detail")).collect();
+            assert_eq!(details, ["requested", "cached", "answer failed: offer", "answer failed: offer"]);
+            assert_eq!((v["end"].clone(), v["answered"].clone(), v["media"].clone()), (json!("answer failed: offer"), json!(false), Value::Null));
+            assert!(!v.to_string().contains("not an sdp"));
         })
         .await;
     }

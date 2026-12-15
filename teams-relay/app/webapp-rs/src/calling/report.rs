@@ -246,6 +246,20 @@ mod tests {
     }
 
     #[test]
+    fn a_long_call_keeps_every_step_and_each_detail_stays_cut() {
+        let dir = crate::agent::testing::temp_dir();
+        let mut r = Report::new(1, "in", "8:orgid:abc", false, false);
+        for n in 0..2_000 {
+            r.step("keepalive", &format!("{n}{}", "x".repeat(300)));
+        }
+        let v = read(&r.finish(&dir, "callEnd", true, Value::Null).unwrap());
+        let steps = v["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2_000);
+        assert!(steps.iter().all(|s| s[2].as_str().unwrap().chars().count() == 200));
+        assert!(steps[1_999][2].as_str().unwrap().starts_with("1999x"));
+    }
+
+    #[test]
     fn a_report_names_a_step_per_call_in_order_with_growing_times() {
         let dir = crate::agent::testing::temp_dir();
         let mut r = Report::new(1, "in", "8:orgid:abc", false, false);

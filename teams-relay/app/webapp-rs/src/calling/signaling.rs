@@ -88,6 +88,7 @@ async fn body_of(r: reqwest::Response) -> (u16, String) {
 
 /// The TURN relay of the tenant and its credentials: fqdn, UDP port, TCP port, username, password; `udp_host`, the
 /// relay server that allocates over UDP (the gateway at `fqdn` sends every Allocate on to one, see `allocating`).
+#[derive(Clone)]
 pub struct Relay {
     pub fqdn: String,
     pub udp_host: String,

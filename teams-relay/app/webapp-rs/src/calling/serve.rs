@@ -7,14 +7,16 @@
 use super::bridge::Hub;
 use super::codec::FRAME_20;
 use super::media::{Media, relay_servers};
-use super::signaling::{Account, Attached, CallLinks, Conversation, EarlyAnswers, Endpoint, Event, Incoming, REGISTER_RETRY, attach, event_of, relay, uuid};
+use super::signaling::{
+    Account, Attached, CallLinks, Conversation, EarlyAnswers, Endpoint, Event, Incoming, REGISTER_RETRY, Relay, attach, event_of, relay, uuid,
+};
 use super::trouter::{Link, Request};
 use super::{Fail, R};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
@@ -70,6 +72,61 @@ impl Drop for Task {
     }
 }
 
+/// A relay fetched while a call rings is served to its answer this long, counted from the fetch
+pub const RELAY_FRESH: Duration = Duration::from_secs(120);
+
+/// The relay of `cached` while it is younger than `RELAY_FRESH` at `now`.
+fn fresh_relay(cached: &Option<(Relay, Instant)>, now: Instant) -> Option<Relay> {
+    let (relay, at) = cached.as_ref()?;
+    (now.saturating_duration_since(*at) < RELAY_FRESH).then(|| relay.clone())
+}
+
+/// Where the relay of a media session came from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RelaySource {
+    Cached,
+    Fetched,
+}
+
+/// The cached relay when there is one, else the one `fetch` finds; `fetch` is not polled when the cache serves.
+async fn relay_or(cached: Option<Relay>, fetch: impl Future<Output = R<Relay>>) -> R<(Relay, RelaySource)> {
+    match cached {
+        Some(r) => Ok((r, RelaySource::Cached)),
+        None => Ok((fetch.await?, RelaySource::Fetched)),
+    }
+}
+
+/// The relay of one incoming call, fetched while it rings. The result lands in a slot of this call alone and the fetch
+/// ends with the call (`Task`), so no other ring or an earlier fetch can reach it.
+struct Prefetch {
+    slot: Arc<Mutex<Option<(Relay, Instant)>>>,
+    _task: Task,
+}
+
+impl Prefetch {
+    fn start(fetch: impl Future<Output = R<Relay>> + Send + 'static) -> Prefetch {
+        let slot = Arc::new(Mutex::new(None));
+        let kept = slot.clone();
+        let task = Task::spawn(async move {
+            match fetch.await {
+                Ok(relay) => {
+                    if let Ok(mut s) = kept.lock() {
+                        *s = Some((relay, Instant::now()));
+                    }
+                }
+                Err(_) => eprintln!("calling: relay prefetch failed"),
+            }
+        });
+        Prefetch { slot, _task: task }
+    }
+
+    /// The relay once the fetch has completed, while it is fresh at `now`.
+    fn fresh(&self, now: Instant) -> Option<Relay> {
+        let kept = self.slot.lock().ok()?;
+        fresh_relay(&kept, now)
+    }
+}
+
 struct Call {
     caller: String,
     since: i64,
@@ -87,6 +144,8 @@ struct Call {
     kept: Instant,
     /// the keepalive on its way, replaced by the next one
     keepalive: Option<Task>,
+    /// the relay of an incoming call, fetched while it rings
+    prefetch: Option<Prefetch>,
 }
 
 impl Call {
@@ -344,9 +403,10 @@ impl Worker {
         }
     }
 
-    /// A media session through the relay of the tenant; the speaker goes to the hub of the call.
-    async fn media(&self, hub: Option<Arc<Hub>>) -> R<Arc<Media>> {
-        let r = relay(&self.e.http, &self.account_now()).await?;
+    /// A media session through the relay of the tenant, `cached` when given, else fetched now; the speaker goes to the
+    /// hub of the call.
+    async fn media(&self, hub: Option<Arc<Hub>>, cached: Option<Relay>) -> R<(Arc<Media>, RelaySource)> {
+        let (r, source) = relay_or(cached, relay(&self.e.http, &self.account_now())).await?;
         let (speaker, mut heard) = mpsc::unbounded_channel::<Vec<i16>>();
         let media = Arc::new(Media::new(relay_servers(&r), speaker).await?);
         tokio::spawn(async move {
@@ -356,7 +416,8 @@ impl Worker {
                 }
             }
         });
-        Ok(media)
+        eprintln!("calling: relay {source:?}");
+        Ok((media, source))
     }
 
     async fn hub() -> Option<Arc<Hub>> {
@@ -437,9 +498,14 @@ impl Worker {
                 return;
             }
         };
-        if let Err(e) = attached.ringing(&self.e).await {
+        let rang = attached.ringing(&self.e).await;
+        if let Err(e) = &rang {
             eprintln!("calling: ringing: {e}");
         }
+        let prefetch = rang.is_ok().then(|| {
+            let (http, account) = (self.e.http.clone(), self.account_now());
+            Prefetch::start(async move { relay(&http, &account).await })
+        });
         let caller = if inc.caller.is_empty() { "Incoming call".to_string() } else { inc.caller.clone() };
         self.call = Some(Call {
             caller,
@@ -456,6 +522,7 @@ impl Worker {
             started: Instant::now(),
             kept: Instant::now(),
             keepalive: None,
+            prefetch,
         });
     }
 
@@ -488,7 +555,7 @@ impl Worker {
                     return Err(other("invalid peer"));
                 }
                 let hub = Self::hub().await;
-                let media = self.media(hub.clone()).await?;
+                let (media, _) = self.media(hub.clone(), None).await?;
                 let offer = media.offer().await?;
                 let links = CallLinks::new(&self.e);
                 let conv = Conversation::create(&self.e, &links, &[json!({ "id": peer, "participantId": uuid() })], &offer).await?;
@@ -509,6 +576,7 @@ impl Worker {
                     started: Instant::now(),
                     kept: Instant::now(),
                     keepalive: None,
+                    prefetch: None,
                 });
                 Ok(())
             }
@@ -523,8 +591,9 @@ impl Worker {
                 }
                 let (offer, leg) = attached.media_for(inc).ok_or_else(|| other("no offer to answer"))?;
                 let hub = Self::hub().await;
-                let media = match self.media(hub.clone()).await {
-                    Ok(m) => m,
+                let cached = self.call.as_ref().and_then(|c| c.prefetch.as_ref()).and_then(|p| p.fresh(Instant::now()));
+                let media = match self.media(hub.clone(), cached).await {
+                    Ok((m, _)) => m,
                     Err(err) => return Err(self.answer_failed(hub, None, "media", &err, false).await),
                 };
                 let answer = match media.accept_offer(&offer).await {
@@ -819,6 +888,7 @@ mod tests {
             started: past,
             kept: past,
             keepalive: None,
+            prefetch: None,
         }
     }
 
@@ -929,6 +999,110 @@ mod tests {
         assert!(task.running());
         drop(task);
         settled("the work was dropped", || dropped.load(Ordering::SeqCst)).await;
+    }
+
+    fn relay(fqdn: &str) -> Relay {
+        Relay { fqdn: fqdn.into(), udp_host: "udp.example".into(), udp: 3478, tcp: 443, username: "user".into(), credential: "secret".into() }
+    }
+
+    /// A fetch that ends when the test sends its result, or fails when the sender is dropped.
+    fn held() -> (tokio::sync::oneshot::Sender<R<Relay>>, impl Future<Output = R<Relay>> + Send + 'static) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (tx, async move { rx.await.map_err(other)? })
+    }
+
+    #[test]
+    fn a_relay_fetched_while_ringing_serves_the_answer_for_two_minutes() {
+        let t0 = Instant::now();
+        let cached = Some((relay("turn.example"), t0));
+        assert_eq!(fresh_relay(&cached, t0 + Duration::from_secs(119)).map(|r| r.fqdn), Some("turn.example".into()));
+        assert!(fresh_relay(&cached, t0 + Duration::from_secs(121)).is_none());
+        assert!(fresh_relay(&None, t0).is_none());
+    }
+
+    #[test]
+    fn a_relay_is_fresh_only_while_younger_than_the_limit() {
+        let t0 = Instant::now();
+        let cached = Some((relay("turn.example"), t0));
+        assert!(fresh_relay(&cached, t0).is_some());
+        assert!(fresh_relay(&cached, t0 + RELAY_FRESH - Duration::from_millis(1)).is_some());
+        assert!(fresh_relay(&cached, t0 + RELAY_FRESH).is_none());
+        assert!(fresh_relay(&cached, t0 - Duration::from_secs(1)).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_answer_takes_the_cached_relay_without_fetching_and_otherwise_fetches() {
+        let polled = Arc::new(AtomicBool::new(false));
+        let seen = polled.clone();
+        let fetch = async move {
+            seen.store(true, Ordering::SeqCst);
+            Ok(relay("fetched.example"))
+        };
+        let (r, source) = relay_or(Some(relay("cached.example")), fetch).await.expect("relay");
+        assert_eq!((r.fqdn.as_str(), source), ("cached.example", RelaySource::Cached));
+        assert!(!polled.load(Ordering::SeqCst));
+        let (r, source) = relay_or(None, async { Ok(relay("fetched.example")) }).await.expect("relay");
+        assert_eq!((r.fqdn.as_str(), source), ("fetched.example", RelaySource::Fetched));
+        assert!(relay_or(None, async { Err(other("down")) }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_prefetch_serves_its_own_ring_once_it_has_completed() {
+        let (done, fetch) = held();
+        let prefetch = Prefetch::start(fetch);
+        tokio::task::yield_now().await;
+        assert!(prefetch.fresh(Instant::now()).is_none());
+        done.send(Ok(relay("ring.example"))).ok();
+        settled("the relay was kept", || prefetch.fresh(Instant::now()).is_some()).await;
+        assert_eq!(prefetch.fresh(Instant::now()).map(|r| r.fqdn), Some("ring.example".into()));
+        assert!(prefetch.fresh(Instant::now() + RELAY_FRESH + Duration::from_secs(1)).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_prefetch_keeps_nothing() {
+        let prefetch = Prefetch::start(async { Err(other("relay 500 secret")) });
+        settled("the fetch ended", || Arc::strong_count(&prefetch.slot) == 1).await;
+        assert!(prefetch.slot.lock().expect("slot").is_none());
+        assert!(prefetch.fresh(Instant::now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_prefetch_dropped_with_its_ring_leaves_no_late_result() {
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Flag(dropped.clone());
+        let (done, fetch) = held();
+        let prefetch = Prefetch::start(async move {
+            let _flag = flag;
+            fetch.await
+        });
+        let slot = prefetch.slot.clone();
+        tokio::task::yield_now().await;
+        drop(prefetch);
+        settled("the fetch was dropped", || dropped.load(Ordering::SeqCst)).await;
+        assert!(done.send(Ok(relay("late.example"))).is_err());
+        tokio::task::yield_now().await;
+        assert!(slot.lock().expect("slot").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_new_ring_does_not_see_the_relay_of_an_earlier_ring() {
+        let (first_done, first) = held();
+        let (second_done, second) = held();
+        let earlier = Prefetch::start(first);
+        let later = Prefetch::start(second);
+        first_done.send(Ok(relay("first.example"))).ok();
+        settled("the first relay was kept", || earlier.fresh(Instant::now()).is_some()).await;
+        assert!(later.fresh(Instant::now()).is_none());
+        second_done.send(Ok(relay("second.example"))).ok();
+        settled("the second relay was kept", || later.fresh(Instant::now()).is_some()).await;
+        assert_eq!(earlier.fresh(Instant::now()).map(|r| r.fqdn), Some("first.example".into()));
+        assert_eq!(later.fresh(Instant::now()).map(|r| r.fqdn), Some("second.example".into()));
     }
 
     /// The time of the worker's decisions: moved by the test.

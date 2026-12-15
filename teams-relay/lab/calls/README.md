@@ -6,7 +6,7 @@ Tools for live tests of the Rust calling worker (`teamsrelay-calling`) against r
 
 - oe-vm scripts are piped over ssh: `Get-Content -Raw <script> | ssh oe-vm "tr -d '\r' | VAR=value bash -s"`.
 - Their helpers are copied to `/tmp` on oe-vm first: `scp pcap.py stuntrace.py firstrtp.py answered.py cbs.py harness.js calls-flag.js oe-vm:/tmp/`.
-- The worker under test is the static build of `build.sh`, copied as `/tmp/teamsrelay-calling-dbg`; `CALLING_DEBUG=1` makes it log callbacks, SDP, candidates and ICE states.
+- The worker under test is the static build of `build.sh`, copied as `/tmp/teamsrelay-calling-dbg`; `CALLING_DEBUG=1` makes it log, one JSON line on stderr per event, the ICE candidates it gathers (`candidate`: type, protocol, address, port), the ICE and peer connection states (`iceState`, `pcState`) and the candidate lines of its offer or answer once gathering ends (`ice`). It logs no callback body and no SDP; each call also leaves a report in `<HOST_STATE>/call-reports/`.
 - Token copies go to `/var/tmp/calltest` (root, 700). `cleanup.sh` removes them, the network `calltest` and the `/tmp` helpers, and prints the calls flag of every slot.
 
 ## Scripts
@@ -42,7 +42,7 @@ Analysis:
 | `hello.py` | capture | the first ClientHello decoded |
 | `dtlscert.py` | capture | DTLS handshake details, peer certificate |
 | `turn.py` | discovery | a TURN Allocate against the Teams relay |
-| `cbs.py`, `cb.py` | debug log | callbacks of an echo-mode and of a serve-mode log |
+| `cbs.py`, `cb.py` | debug log | callbacks of an echo-mode and of a serve-mode log; they read the callback bodies that builds before the call reports logged, and find none in the log of a current build |
 | `lastlog.sh` | debug log | the latest echo-mode log without callback bodies |
 | `gtdecode.py`, `gtcreate.py`, `gtcb.py` | `pw-hook.js` trace | traffic in order, the call-create body, one callback |
 | `receipt.py` | webrtc-internals dump | peer connections and their last stats |

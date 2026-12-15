@@ -5,6 +5,7 @@
 pub mod bridge;
 pub mod codec;
 pub mod media;
+pub mod report;
 pub mod sdp;
 pub mod serve;
 pub mod signaling;
@@ -34,8 +35,8 @@ pub async fn echo(discovery: &Value, peer: Option<&str>, seconds: u64) -> R<Valu
     let http = signaling::http();
     let r = relay(&http, &account).await?;
     step("relay", json!({ "turn": r.fqdn, "allocating": r.udp_host }));
-    let (e, mut requests) = Endpoint::start(account).await?;
-    step("registered", json!({ "surl": url::Url::parse(&e.trouter.surl).ok().and_then(|u| u.host_str().map(String::from)) }));
+    let (e, mut requests, _links) = Endpoint::start(account).await?;
+    step("registered", json!({ "surl": url::Url::parse(&e.trouter.surl()).ok().and_then(|u| u.host_str().map(String::from)) }));
     let (speaker, mut heard) = mpsc::unbounded_channel::<Vec<i16>>();
     let outcome = async {
         let media = media::Media::new(media::relay_servers(&r), speaker).await?;
@@ -75,18 +76,12 @@ pub async fn echo(discovery: &Value, peer: Option<&str>, seconds: u64) -> R<Valu
             step("callback", json!({ "name": req.name() }));
             match ev {
                 Event::MediaAnswer { endpoint, answer, ack } => {
-                    if std::env::var("CALLING_DEBUG").is_ok() {
-                        eprintln!("{}", json!({ "mediaAnswer": answer, "standard": sdp::from_ngc(&answer).map(|a| a.sdp) }));
-                    }
                     early.add(&endpoint, &answer);
                     let status = conv.acknowledge_media(&e, &ack).await?;
                     step("media-answer", json!({ "endpoint": endpoint, "acknowledged": status }));
                 }
                 Event::Accepted { by, endpoint, answer } => {
                     let answer = early.of_acceptance(&endpoint, &answer);
-                    if std::env::var("CALLING_DEBUG").is_ok() {
-                        eprintln!("{}", json!({ "answer": answer }));
-                    }
                     media.answer(&answer).await?;
                     accepted = Some(Instant::now());
                     step("accepted", json!({ "by": by, "endpoint": endpoint, "codec": media.sending() }));

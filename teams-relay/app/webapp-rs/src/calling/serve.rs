@@ -363,29 +363,50 @@ async fn next_link(links: &mut Option<mpsc::UnboundedReceiver<Link>>) -> Link {
     std::future::pending().await
 }
 
-/// A failure as a log line and a report carry it: up to three lowercase words and a three-digit status from the start of
-/// the error, nothing a server or a library wrote after them.
+/// The stages of a failure that a log line or a report may name, longer ones before the shorter they start with. They are
+/// the fixed beginnings of the errors of the calling code; nothing after one is kept but a three-digit status.
+const STAGES: &[&str] = &[
+    "registrar unreachable",
+    "registrar",
+    "attach",
+    "ringing",
+    "accept",
+    "decline",
+    "call create",
+    "relay token",
+    "ECS relay config",
+    "mute",
+    "leave",
+    "webrtc",
+    "no relay token service in ECS",
+    "no TURN relay in ECS",
+    "no local description",
+    "offer without audio or candidates",
+    "answer without audio",
+    "no Skype token",
+    "call payload too large",
+    "no call payload",
+];
+
+/// A failure as a log line and a report carry it: a known stage and, for a service answer, its numeric status, else
+/// `error`. Never the text of the error, which can carry a link, a body or whatever a server or a library wrote.
 fn safe(err: &Fail) -> String {
-    if let Fail::Status { status, .. } = err {
-        return format!("http {status}");
-    }
-    let text = crate::agent::text_of(err);
-    let mut kept: Vec<&str> = vec![];
-    for token in text.split_whitespace() {
-        let (word, more) = token.strip_suffix(':').map_or((token, true), |w| (w, false));
-        if word.len() == 3 && word.bytes().all(|b| b.is_ascii_digit()) {
-            kept.push(word);
-            break;
-        }
-        if kept.len() == 3 || word.is_empty() || !word.bytes().all(|b| b.is_ascii_lowercase()) {
-            break;
-        }
-        kept.push(word);
-        if !more {
-            break;
-        }
-    }
-    if kept.is_empty() { "error".into() } else { kept.join(" ") }
+    let text = match err {
+        Fail::Status { status, .. } => return format!("http {status}"),
+        Fail::SignedOut(_) => return "signed out".into(),
+        Fail::NeedsSignIn(_) => return "needs sign in".into(),
+        Fail::Other(text) => text.lines().next().unwrap_or(""),
+    };
+    let known = STAGES.iter().find_map(|stage| {
+        let rest = text.strip_prefix(stage)?;
+        (rest.is_empty() || rest.starts_with([' ', ':'])).then_some((*stage, rest))
+    });
+    let Some((stage, rest)) = known else {
+        let link = text.starts_with("no ") && text.ends_with(" link") && !text.contains([':', '/']);
+        return if link { "missing link" } else { "error" }.into();
+    };
+    let status: String = rest.strip_prefix(' ').unwrap_or("").chars().take_while(char::is_ascii_digit).collect();
+    if status.len() == 3 { format!("{stage} {status}") } else { stage.to_string() }
 }
 
 /// The Trouter loss as a report names it: one of four words, never the text of a socket error.
@@ -1309,8 +1330,16 @@ mod tests {
     }
 
     async fn new_rig() -> Rig {
+        new_rig_with(None).await
+    }
+
+    /// A rig whose endpoint sends its HTTP requests through `http` when given.
+    async fn new_rig_with(http: Option<reqwest::Client>) -> Rig {
         let (trouter, registrar, controller) = (local_trouter().await, local_registrar(200).await, local_registrar(200).await);
-        let (e, requests, _links) = started(&trouter, &registrar).await.expect("started");
+        let (mut e, requests, _links) = started(&trouter, &registrar).await.expect("started");
+        if let Some(http) = http {
+            e.http = http;
+        }
         let (worker_end, host_end) = UnixStream::pair().expect("pair");
         let (out, inbox) = crate::agent::ipc::open(worker_end);
         let (to_worker, from_worker) = crate::agent::ipc::open(host_end);
@@ -1677,16 +1706,49 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_is_reduced_to_a_few_words_and_a_status() {
-        let secret = other("accept 500: {\"callback\":\"https://cb.example/x\",\"blob\":\"v=0\"}");
-        assert_eq!(safe(&secret), "accept 500");
-        assert_eq!(safe(&other("relay token 401")), "relay token 401");
-        assert_eq!(safe(&other("registrar unreachable")), "registrar unreachable");
-        assert_eq!(safe(&other("error sending request for url (https://x/y?token=abc)")), "error sending request");
-        assert_eq!(safe(&other("trouter: error: io secret")), "trouter");
-        assert_eq!(safe(&other("Bearer abc.def")), "error");
-        assert_eq!(safe(&other("")), "error");
+    fn a_failure_is_a_known_stage_with_a_numeric_status_and_otherwise_error() {
+        let known = [
+            ("accept 500: {\"callback\":\"https://cb.example/x\",\"blob\":\"v=0\"}", "accept 500"),
+            ("attach 404: gone elsewhere", "attach 404"),
+            ("ringing 503", "ringing 503"),
+            ("decline 500", "decline 500"),
+            ("relay token 401", "relay token 401"),
+            ("ECS relay config 500", "ECS relay config 500"),
+            ("call create 403: forbidden words", "call create 403"),
+            ("registrar 502", "registrar 502"),
+            ("registrar unreachable", "registrar unreachable"),
+            ("webrtc: ice failed https://x/?token=abc", "webrtc"),
+            ("no TURN relay in ECS", "no TURN relay in ECS"),
+            ("no attach link", "missing link"),
+            ("accept 5000: too many digits", "accept"),
+            ("accept 5x", "accept"),
+            ("accept", "accept"),
+        ];
+        for (text, kind) in known {
+            assert_eq!(safe(&other(text)), kind, "{text}");
+        }
+        let opaque = [
+            "unauthorized",
+            "secretvalue",
+            "connection refused by peer",
+            "error sending request for url (https://x/y?token=abc)",
+            "trouter: error: io secret",
+            "attached 500",
+            "acceptable 500",
+            "accept-bearer 500",
+            "Bearer abc.def",
+            "no https://x/y?token=abc link",
+            "no secret value",
+            "",
+        ];
+        let long = "a".repeat(300);
+        for text in opaque.into_iter().chain([long.as_str()]) {
+            let kind = safe(&other(text));
+            assert_eq!(kind, "error", "{text}");
+        }
         assert_eq!(safe(&Fail::Status { status: 503, what: "https://x/y?token=abc".into() }), "http 503");
+        assert_eq!(safe(&Fail::SignedOut("secret".into())), "signed out");
+        assert_eq!(safe(&Fail::NeedsSignIn("secret".into())), "needs sign in");
     }
 
     #[test]
@@ -1875,6 +1937,67 @@ mod tests {
             assert!(left.contains(&"1001-in.json".to_string()));
             let v: Value = serde_json::from_slice(&std::fs::read(&path).expect("report")).expect("json");
             assert_eq!((v["group"].clone(), v["trouterLost"].clone(), v["end"].clone()), (json!(true), json!(1), json!("ring expired")));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_incoming_call_that_fails_to_attach_is_reported_once_by_the_ring_itself() {
+        let refused = json!({ "attach": "https://127.0.0.1:1/attach" }).as_object().cloned().expect("links");
+        for (links, detail) in [(Map::new(), "failed: missing link"), (refused, "failed: error")] {
+            in_local(async {
+                let mut rig = new_rig().await;
+                let dir = rig.dir.clone();
+                let mut inc = incoming("call-1", "p-1");
+                inc.group = true;
+                inc.video = true;
+                inc.links = links;
+                rig.w.ring(inc).await;
+                assert!(rig.w.call.is_none());
+                let all = written(&dir);
+                assert_eq!(all.len(), 1);
+                let v = &all[0];
+                assert_eq!(
+                    (v["direction"].clone(), v["peer"].clone(), v["group"].clone(), v["video"].clone()),
+                    (json!("in"), json!("8:orgid:caller"), json!(true), json!(true))
+                );
+                assert_eq!((v["answered"].clone(), v["end"].clone(), v["media"].clone()), (json!(false), json!("attach failed"), Value::Null));
+                assert_eq!(step_names(v), ["ring", "attached", "end"]);
+                assert_eq!(v["steps"][1][2], detail);
+                let since = v["since"].as_i64().expect("since");
+                assert!(dir.join("call-reports").join(format!("{since}-in.json")).is_file());
+                rig.w.tick().await;
+                rig.w.stop().await;
+                assert_eq!(written(&dir).len(), 1);
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outgoing_call_that_fails_before_it_exists_is_reported_once_by_the_command() {
+        in_local(async {
+            let dead = reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:1").expect("proxy")).build().expect("client");
+            let mut rig = new_rig_with(Some(dead)).await;
+            let dir = rig.dir.clone();
+            let peer = "8:orgid:0a1b2c3d-0000-4000-8000-123456789abc";
+            let command = json!({ "op": "call", "peer": peer, "name": "Someone" });
+            let failed = rig.w.command(command.as_object().expect("command")).await;
+            assert!(failed.is_err());
+            assert!(rig.w.call.is_none());
+            let all = written(&dir);
+            assert_eq!(all.len(), 1);
+            let v = &all[0];
+            assert_eq!(
+                (v["direction"].clone(), v["peer"].clone(), v["group"].clone(), v["video"].clone()),
+                (json!("out"), json!(peer), json!(false), json!(false))
+            );
+            assert_eq!((v["answered"].clone(), v["end"].clone(), v["media"].clone()), (json!(false), json!("call failed: error"), Value::Null));
+            assert_eq!(step_names(v), ["end"]);
+            assert!(!v.to_string().contains("https") && !v.to_string().contains("microsoft"));
+            rig.w.tick().await;
+            rig.w.stop().await;
+            assert_eq!(written(&dir).len(), 1);
         })
         .await;
     }

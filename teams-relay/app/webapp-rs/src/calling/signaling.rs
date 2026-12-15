@@ -284,15 +284,19 @@ impl Endpoint {
             .body(registration_body(&self.registration, &self.trouter.surl()))
             .send()
             .await;
-        let status = sent.map(|r| r.status()).map_err(|_| other("registrar unreachable"))?;
-        let ok = status.is_success();
+        let status = sent.map(|r| r.status());
+        let ok = status.as_ref().is_ok_and(|s| s.is_success());
         if let Ok(mut s) = self.registered.lock() {
             s.failed = !ok;
             if ok {
                 s.last_ok = now;
             }
         }
-        if ok { Ok(()) } else { Err(other(format!("registrar {}", status.as_u16()))) }
+        match status {
+            Ok(_) if ok => Ok(()),
+            Ok(s) => Err(other(format!("registrar {}", s.as_u16()))),
+            Err(_) => Err(other("registrar unreachable")),
+        }
     }
 
     /// Whether `register` is due now: 40 minutes after the last success, or a minute after a try that failed.
@@ -1077,7 +1081,8 @@ mod tests {
         LocalTrouter { url, uris, frames, kill }
     }
 
-    /// A local registrar: answers every POST with `status` and keeps the Skype token header and the JSON body of each.
+    /// A local registrar: answers every POST with `status` (0: closes the connection without an answer, a registrar that
+    /// is down) and keeps the Skype token header and the JSON body of each.
     struct LocalRegistrar {
         url: String,
         status: Arc<std::sync::atomic::AtomicU16>,
@@ -1136,6 +1141,9 @@ mod tests {
                     let body = serde_json::from_slice(&buf[head_end..head_end + length]).unwrap_or(Value::Null);
                     sn.lock().expect("seen").push((header("x-skypetoken").unwrap_or_default(), body));
                     let code = st.load(std::sync::atomic::Ordering::SeqCst);
+                    if code == 0 {
+                        return;
+                    }
                     let _ = tcp.write_all(format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
                 });
             }
@@ -1281,5 +1289,29 @@ mod tests {
         assert!(tick(&e, at(due + 61)).await);
         assert_eq!(r.count(), 3);
         assert!(!e.registration_due_at(at(due + 61 + 39 * 60)));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_registrar_is_retried_after_a_minute_though_the_last_success_is_recent() {
+        let (t, r) = (local_trouter().await, local_registrar(200).await);
+        let (e, _requests, _links) = started(&t, &r).await.expect("started");
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        r.set(0);
+        let err = e.register_at(base).await.expect_err("no answer");
+        assert_eq!(crate::agent::text_of(&err), "registrar unreachable");
+        assert_eq!(r.count(), 2);
+        for s in 1..=59 {
+            assert!(!tick(&e, at(s)).await, "no request {s} s after a failure");
+        }
+        assert_eq!(r.count(), 2);
+        assert!(tick(&e, at(61)).await, "retried after a minute");
+        assert_eq!(r.count(), 3);
+        r.set(200);
+        assert!(tick(&e, at(122)).await);
+        assert_eq!(r.count(), 4);
+        assert!(!tick(&e, at(123)).await);
+        assert!(!e.registration_due_at(at(122 + 39 * 60)));
+        assert!(e.registration_due_at(at(122 + 40 * 60 + 1)));
     }
 }

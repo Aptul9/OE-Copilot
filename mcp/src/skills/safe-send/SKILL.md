@@ -17,7 +17,7 @@ A message that leaves the user's account cannot be taken back. The server holds 
 
 | Code | Meaning | What to do |
 |---|---|---|
-| `NOT_APPROVED` | The user said no or closed the form | Nothing was sent. Apply the note if there is one, otherwise stop. Never call again unasked |
+| `NOT_APPROVED` | The user said no or closed the form | Nothing was sent. Stop and ask what to change. Never call again unasked |
 | `APPROVAL_UNAVAILABLE` | This client cannot show the form | Nothing was sent. Save it with `draft: true` and tell the user where it is |
 | `APPROVAL_EXPIRED`, `APPROVAL_INVALID` | The form is no longer good for this call | Nothing was sent. Make the call again |
 | `APPROVAL_USED` | That yes was already spent | Not sent a second time |

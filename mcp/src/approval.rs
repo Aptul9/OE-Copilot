@@ -173,12 +173,7 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
             if let (true, Some(d)) = (st.made, &st.draft) {
                 let _ = c.email(&a, "draft_delete", &draft_args(&a, d)).await;
             }
-            let note = answer.pointer("/content/note").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
-            let said = note.map(|n| format!(" The user wrote: {n}")).unwrap_or_default();
-            return Err(Error::comm(
-                "NOT_APPROVED",
-                format!("The user did not approve it: nothing was sent. Do not ask again unless the user wants it.{said}"),
-            ));
+            return Err(Error::comm("NOT_APPROVED", "The user did not approve it: nothing was sent. Do not ask again unless the user wants it"));
         }
         if family == "chat" {
             take(c, st)?;
@@ -239,6 +234,7 @@ fn wrap(a: &Account, data: Value) -> Value {
     json!({"account_id": a.account_id, "provider": a.provider, "data": data})
 }
 
+/// One field only: OpenChamber gives each field its own page and does not go past an empty one, optional or not.
 fn form(name: &str, args: &str, message: &str, yes: &str, draft: Option<(&str, bool, String)>) -> Value {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).expect("random nonce");
@@ -260,7 +256,6 @@ fn form(name: &str, args: &str, message: &str, yes: &str, draft: Option<(&str, b
                 "type": "object",
                 "properties": {
                     "decision": {"type": "string", "title": "Goes out only if you choose to send it", "description": literal_markdown(message), "oneOf": [{"const": "send", "title": yes}, {"const": "refuse", "title": "Do not send"}]},
-                    "note": {"type": "string", "title": "What to change (only if you do not send)", "maxLength": 2000},
                 },
                 "required": ["decision"],
             },

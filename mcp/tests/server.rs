@@ -409,14 +409,13 @@ fn the_server_end_to_end() {
         assert_eq!(text_of(&bad)["code"], json!("APPROVAL_INVALID"));
         // the form shows the mailbox's draft; an accept with no decision, a no and a closed form all refuse, and the
         // draft this call saved goes
-        for no in [json!({"action": "accept", "content": {}}), json!({"action": "accept", "content": {"decision": "refuse", "note": "shorter"}}), json!({"action": "cancel"}), json!({"action": "decline"})] {
+        for no in [json!({"action": "accept", "content": {}}), json!({"action": "accept", "content": {"decision": "refuse"}}), json!({"action": "cancel"}), json!({"action": "decline"})] {
             log.lock().unwrap().clear();
             let form = ask(port, "email_send", &mail_args, forms(), json!({})).await;
             let message = form["inputRequests"]["approval"]["params"]["message"].as_str().unwrap().to_string();
             assert_eq!(message, "From: a@x.it\nTo: b@x.it\nSubject: s\nAttachments: plan.pdf\n\nHello Bob\n\n(The original message is quoted below this text.)");
             let r = text_of(&answer_form(port, "email_send", &mail_args, &form, no.clone()).await);
             assert_eq!(r["code"], json!("NOT_APPROVED"), "{no}");
-            assert_eq!(r["message"].as_str().unwrap().contains("The user wrote: shorter"), no["content"]["note"].is_string());
             assert!(log.lock().unwrap().iter().any(|e| e.0 == "DELETE" && e.1.ends_with("/messages/d1")));
         }
         // a draft that was there before stays after a no

@@ -18,7 +18,7 @@ description: Find, read and answer Teams, Slack and Google Chat conversations, i
 
 ## Writing
 
-Show the user the exact text first (`safe-send` skill).
+`chat_send` and `chat_edit` show the user the exact text in a form and send only on their yes. The answer is the receipt: `confirmed` is final, do not read the chat to check it (`safe-send` skill).
 
 - `chat_send` with `text`. `message_id` replies to that message; `thread_id` posts in a thread (Slack, Google Chat).
 - Teams tags: write `@Name` in `text` and list each `Name` in `mentions`, written exactly as the chat member is called. Not together with `message_id`. In a chat with yourself the tag shows as plain text; in a real chat it notifies the person.

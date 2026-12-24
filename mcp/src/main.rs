@@ -83,7 +83,7 @@ async fn run() {
             None
         }
     };
-    let comm = Communication { outlook: Outlook::new(tokens), google: Some(google), teams, slack, pacing: Pacing::default() };
+    let comm = Communication { outlook: Outlook::new(tokens), google: Some(google), teams, slack, pacing: Pacing::default(), approvals: Default::default() };
     let app = Arc::new(App { comm, token, hosts, everflow, calls });
     let bind = env("BIND_HOST").unwrap_or_else(|| "127.0.0.1".into());
     let port = port();

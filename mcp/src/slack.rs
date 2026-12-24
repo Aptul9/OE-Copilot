@@ -399,6 +399,24 @@ impl Slack {
         r.pointer("/channel/id").and_then(Value::as_str).map(String::from).ok_or_else(failed)
     }
 
+    /// `#general`, or the person of a direct message; None when Slack does not tell.
+    pub async fn conversation_name(&self, profile: &str, channel: &str) -> Option<String> {
+        let w = self.workspace(profile).ok()?;
+        let person = |id: String| async {
+            let u = self.users(&w, vec![id]).await.into_iter().next()?;
+            u.get("real_name").or(u.get("name")).and_then(Value::as_str).map(String::from)
+        };
+        if channel.starts_with('U') {
+            return person(channel.to_string()).await;
+        }
+        let r = self.ok(&w, "conversations.info", &[("channel", channel.to_string())]).await.ok()?;
+        let ch = r.get("channel")?;
+        match ch.get("user").and_then(Value::as_str).filter(|_| truthy_opt(ch.get("is_im"))) {
+            Some(u) => person(u.to_string()).await,
+            None => ch.get("name").and_then(Value::as_str).map(|n| format!("#{n}")),
+        }
+    }
+
     pub async fn call(&self, profile: &str, action: &str, a: &Args) -> Result<Value> {
         static PROFILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$").expect("fixed"));
         static CHANNEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[CDGU][A-Z0-9]+$").expect("fixed"));
@@ -569,6 +587,8 @@ impl Slack {
                 let mut o = Obj::new();
                 o.insert("channel_id".into(), json!(target));
                 set(&mut o, "ts", posted.clone());
+                // as Slack stored it, for the receipt (approval.rs)
+                set(&mut o, "text", r.pointer("/message/text").cloned());
                 let link = self.request(&w, "chat.getPermalink", &[("channel", target), ("message_ts", crate::js::string(posted.as_ref()))]).await.ok();
                 set(&mut o, "permalink", link.and_then(|l| l.get("permalink").filter(|p| truthy(p)).cloned()));
                 Ok(Value::Object(o))

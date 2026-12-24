@@ -1,6 +1,7 @@
 //! The unified tools: account inventory, mail, chats and calendars over every provider, with account-bound handles in
 //! place of native ids.
 
+use crate::approval::{Approvals, Draft, SentCopy};
 use crate::gateway::Gateway;
 use crate::gmail::{Compose, Gmail, GmailFile, GmailResult};
 use crate::identity::{Resource, handle, resource, resource_id};
@@ -19,6 +20,7 @@ pub struct Communication {
     pub teams: Option<Teams>,
     pub slack: Option<Slack>,
     pub pacing: Pacing,
+    pub approvals: Approvals,
 }
 
 /// An account as an operation sees it: the exact id, its provider and the native account behind it.
@@ -534,8 +536,11 @@ impl Communication {
         Ok(r)
     }
 
+    /// `check_send` and `check_edit` stop after the checks, before the provider: what the user is asked to approve can
+    /// be sent.
     pub async fn chat(&self, a: &Account, op: &str, x: &Args) -> Result<Value> {
         let acct = a.account_id.as_str();
+        let (op, check_only) = op.strip_prefix("check_").map_or((op, false), |o| (o, true));
         if ["edit", "delete", "react"].contains(&op) && !x.get("message_id").is_some_and(truthy) {
             return Err(Error::comm("INVALID_INPUT", "message_id required"));
         }
@@ -645,6 +650,9 @@ impl Communication {
         }
         if op == "send" && has_files && a.provider == "teams" {
             return unsupported(&a.provider, "file uploads");
+        }
+        if check_only {
+            return Ok(Value::Null);
         }
         match a.provider.as_str() {
             "slack" if self.slack.is_some() => {
@@ -842,6 +850,57 @@ impl Communication {
         }
     }
 
+    /// The draft as the mailbox holds it now, for the approval form (approval.rs).
+    pub async fn draft_shown(&self, a: &Account, handle: &str) -> Result<Draft> {
+        let id = resource(&a.account_id, "email_draft", handle)?.native;
+        match (a.provider.as_str(), &self.google) {
+            ("outlook", _) => send::shown(&self.outlook, &a.native, &id).await,
+            ("gmail", Some(g)) => Gmail::new(g, &a.native).shown(&id).await,
+            (p, _) => unsupported(p, "drafts"),
+        }
+    }
+
+    /// The message in Sent, None while it is not there: Gmail names it in its answer, Outlook finds it by Message-ID.
+    pub async fn sent_copy(&self, a: &Account, d: &Draft, sent: Option<&str>) -> Result<Option<SentCopy>> {
+        match (a.provider.as_str(), &self.google, sent) {
+            ("outlook", _, _) => send::sent_copy(&self.outlook, &a.native, &d.internet_id).await,
+            ("gmail", Some(g), Some(h)) => Gmail::new(g, &a.native).sent_copy(&resource(&a.account_id, "email", h)?.native).await,
+            _ => Ok(None),
+        }
+    }
+
+    /// The account as the user knows it: a Teams slot or a Slack workspace id says nothing.
+    pub async fn account_label(&self, a: &Account) -> String {
+        if a.provider == "gchat" {
+            return format!("Google Chat, {}", a.native);
+        }
+        let (list, _) = self.accounts().await;
+        let found = list.iter().find(|v| v.get("account_id").and_then(Value::as_str) == Some(&a.account_id));
+        let field = |k: &str| found.and_then(|v| v.get(k)).filter(|v| truthy(v)).map(|v| string(Some(v)));
+        let product = if a.provider == "teams" { "Teams" } else { "Slack" };
+        let names: Vec<String> = [field("name"), field("email").filter(|e| Some(e) != field("name").as_ref())].into_iter().flatten().collect();
+        format!("{product}, {}", if names.is_empty() { a.account_id.clone() } else { names.join(", ") })
+    }
+
+    /// The conversation's name, or its id when the provider does not tell.
+    pub async fn conversation_label(&self, a: &Account, id: &str) -> String {
+        let native = resource(&a.account_id, "conversation", id).map(|r| r.native).unwrap_or_else(|_| id.to_string());
+        let name = match (a.provider.as_str(), &self.slack, &self.google) {
+            ("slack", Some(sl), _) => sl.conversation_name(&a.native, &native).await,
+            ("gchat", _, Some(g)) => {
+                let r = g.call("/api/communication/gchat/read", Some(&json!({"account": a.native, "action": "list"}))).await.unwrap_or(Value::Null);
+                r.get("conversations")
+                    .and_then(Value::as_array)
+                    .and_then(|l| l.iter().find(|v| v.get("id").and_then(Value::as_str) == Some(&native)))
+                    .and_then(|v| v.get("name"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            }
+            _ => None,
+        };
+        name.filter(|n| !n.is_empty()).unwrap_or(native)
+    }
+
     pub async fn calendar_list(&self, x: &Args) -> Result<Value> {
         let a = self.account(s(x, "account_id").unwrap_or(""), "email").await?;
         if a.provider != "outlook" {
@@ -936,7 +995,11 @@ pub async fn run(c: &Communication, name: &str, x: &Args) -> Result<Value> {
 
 /// The tool result: the data as text and as structuredContent, or the error as `{code, message}` text.
 pub async fn call_tool(c: &Communication, name: &str, x: &Args) -> Value {
-    match run(c, name, x).await {
+    tool_result(run(c, name, x).await)
+}
+
+pub fn tool_result(r: Result<Value>) -> Value {
+    match r {
         Ok(data) => json!({"content": [{"type": "text", "text": crate::js::stringify(&data)}], "structuredContent": data}),
         Err(e) => {
             let (code, message) = error_parts(e);

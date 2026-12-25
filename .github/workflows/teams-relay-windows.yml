@@ -1,0 +1,126 @@
+name: TeamsRelay Windows
+
+# The tray app of the local relay (teams-relay/windows). A pull request builds and tests it; a push to main also puts it
+# among the downloads of servizi.everbright.it, where the installed copies look for a higher version.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "teams-relay/windows/**"
+      - "teams-relay/app/public/static/icon.svg"
+      - ".github/workflows/teams-relay-windows.yml"
+  pull_request:
+    paths:
+      - "teams-relay/windows/**"
+      - "teams-relay/app/public/static/icon.svg"
+      - ".github/workflows/teams-relay-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: teams-relay-windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build, tests and installer
+    # Inno Setup 6 comes with this image
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: teams-relay/windows
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # runs tests/fake-relay.cjs in the installer and update tests
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Build and unit tests
+        run: ./build.ps1 -Test
+
+      - name: ZIP
+        run: ./tools/package.ps1
+
+      - name: Installer
+        run: ./tools/installer.ps1
+
+      - name: Install, reinstall and uninstall
+        run: ./tools/test-installer.ps1 -Setup ./artifacts/release/TeamsRelay-Windows-x64-Setup.exe -OutputDir "$env:RUNNER_TEMP/installer"
+
+      - name: Update of the installed app
+        run: ./tools/update-smoke.ps1 -Setup ./artifacts/release/TeamsRelay-Windows-x64-Setup.exe -OutputDir "$env:RUNNER_TEMP/update"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: teams-relay-windows-x64
+          path: |
+            teams-relay/windows/artifacts/release/TeamsRelay-Windows-x64.zip
+            teams-relay/windows/artifacts/release/TeamsRelay-Windows-x64-Setup.exe
+            teams-relay/windows/artifacts/release/TeamsRelay-Windows-x64.json
+            teams-relay/windows/artifacts/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  servizi:
+    name: Publish on servizi.everbright.it
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # one upload at a time: a newer main waits instead of racing an older one
+    concurrency:
+      group: servizi-download-teams-relay
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: teams-relay-windows-x64
+          path: release
+
+      - name: Upload the tested files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SSH_KEY: ${{ secrets.SERVIZI_DOWNLOAD_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.SERVIZI_KNOWN_HOSTS }}
+          TARGET: servizi@${{ secrets.SERVIZI_HOST }}
+          BASE: https://servizi.everbright.it/download
+          NAME: TeamsRelay-Windows-x64
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum --check SHA256SUMS.txt
+          hash=$(sha256sum "$NAME.zip" | cut -d' ' -f1)
+          setup=$(sha256sum "$NAME-Setup.exe" | cut -d' ' -f1)
+          test "$(jq -r .commit "$NAME.json")" = "$GITHUB_SHA"
+          test "$(jq -r .sha256 "$NAME.json")" = "$hash"
+          test "$(jq -r .setup.sha256 "$NAME.json")" = "$setup"
+          # a run that ends after a newer one does not put the older build back
+          published=$(curl -fsS --max-time 30 "$BASE/$NAME.json" | jq -r .commit || true)
+          if [ -n "$published" ] && [ "$published" != "null" ]; then
+            status=$(gh api "repos/$GH_REPO/compare/$published...$GITHUB_SHA" --jq .status)
+            if [ "$status" = "behind" ]; then
+              echo "The published build ($published) is newer: download left as it is."
+              exit 0
+            fi
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # the forced command of the key (ricevi-build) only accepts "<name>.zip|exe|json <sha256>" with the file on stdin.
+          # The version file goes last: it never names a file that is not there yet
+          for file in "$NAME.zip" "$NAME-Setup.exe" "$NAME.json"; do
+            sum=$(sha256sum "$file" | cut -d' ' -f1)
+            ssh "$TARGET" "$file $sum" < "$file"
+            test "$(curl -fsS --max-time 60 "$BASE/$file" | sha256sum | cut -d' ' -f1)" = "$sum"
+            echo "$BASE/$file $sum"
+          done

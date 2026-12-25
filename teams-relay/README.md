@@ -60,6 +60,8 @@ npm run relay:login             # sign in once
 npm run relay                   # start
 ```
 
+On a Windows PC the tray app in `windows/` runs it, shows its state and updates itself: `windows/README.md`.
+
 ## Fleet (optional, multi-host)
 
 ```bash

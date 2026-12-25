@@ -9,6 +9,7 @@ on:
       - "shared/**"
       - "teams-relay/**"
       - "!teams-relay/mobile/**"
+      - "!teams-relay/windows/**"
       - ".github/workflows/teams-relay.yml"
   workflow_dispatch:
 

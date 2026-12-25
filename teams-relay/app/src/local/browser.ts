@@ -26,7 +26,7 @@ type LaunchOptions = { profileDir: string; channel: string; headless?: boolean; 
 export async function launchBrowser(o: LaunchOptions): Promise<BrowserContext> {
   fs.mkdirSync(o.profileDir, { recursive: true });
   const context = await chromium.launchPersistentContext(o.profileDir, {
-    channel: o.channel,
+    ...(o.channel === "chromium" ? {} : { channel: o.channel }),
     headless: o.headless ?? false,
     // the page takes the size of the window, as in a browser opened by hand
     viewport: null,

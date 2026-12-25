@@ -10,8 +10,8 @@ import type { AgentSettings } from "@/agent/context";
 const Env = z.object({
   // browser profile, database, images, push keys, API token: everything the relay keeps
   STATE_DIR: z.string().default("state"),
-  // installed browser Playwright drives: Google Chrome or Microsoft Edge
-  BROWSER_CHANNEL: z.enum(["chrome", "msedge"]).default("chrome"),
+  // installed browser Playwright drives: Google Chrome, Microsoft Edge, or Playwright Chromium
+  BROWSER_CHANNEL: z.enum(["chrome", "msedge", "chromium"]).default("chrome"),
   TEAMS_URL: z.url({ protocol: /^https$/ }).default("https://teams.cloud.microsoft/"),
   // address of the API: loopback unless the phone reaches it some other way (docs/setup.md, Local relay)
   RELAY_BIND: z.union([z.ipv4(), z.ipv6()]).default("127.0.0.1"),
@@ -64,7 +64,7 @@ export type Config = AgentSettings & {
   filesDir: string;
   tokenFile: string;
   lockFile: string;
-  channel: "chrome" | "msedge";
+  channel: "chrome" | "msedge" | "chromium";
   teamsUrl: string;
   api: { bind: string; port: number; tls: { cert: string; key: string } | null };
   vapid: { privateKeyFile: string; appKeyFile: string; subject: string };

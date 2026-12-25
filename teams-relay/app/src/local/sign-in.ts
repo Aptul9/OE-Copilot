@@ -179,7 +179,7 @@ export class SignIn {
       } else {
         this.nextAt = Date.now() + Math.min(RETRY_MAX_MS, 30_000 * 2 ** this.failures++);
       }
-      log.warn("sign-in", `${this.refused ? "refused, run npm run relay:login" : "failed, tried again later"}: ${errorText(e)}`);
+      log.warn("sign-in", `${this.refused ? "refused, somebody has to sign in" : "failed, tried again later"}: ${errorText(e)}`);
     }
   }
 

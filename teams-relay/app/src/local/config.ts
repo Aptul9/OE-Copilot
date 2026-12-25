@@ -43,6 +43,8 @@ const Env = z.object({
   RELAY_ENGINE: z.enum(["browser", "rust"]).default("browser"),
   // where teamsrelay-light.exe and teamsrelay-calling.exe are: next to dist/relay.cjs unless set
   RELAY_ENGINE_DIR: z.string().default(""),
+  // set by the tray app (teams-relay/windows), which starts the relay and has the sign-in in its menu
+  RELAY_TRAY: z.string().default(""),
   // Rust engine: 0 leaves the calls to the other devices of the account
   RELAY_CALLS: z.enum(["0", "1"]).default("1"),
   // Rust engine: seconds between two reads of the chat list
@@ -133,7 +135,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     // server joined, whose commands (answer, hang up, mute) the call watch then runs in that window
     answerCalls: !!server,
     alerts: {
-      signIn: e.RELAY_ENGINE === "rust" ? `Run npm run relay:login on ${e.HOST_LABEL}` : `Sign in again in the relay window on ${e.HOST_LABEL}`,
+      signIn: e.RELAY_TRAY ? `Choose Sign in from the TeamsRelay icon on ${e.HOST_LABEL}` : e.RELAY_ENGINE === "rust" ? `Run npm run relay:login on ${e.HOST_LABEL}` : `Sign in again in the relay window on ${e.HOST_LABEL}`,
       browserDown: `The browser of the relay on ${e.HOST_LABEL} does not start`,
     },
   };

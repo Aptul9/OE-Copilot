@@ -96,6 +96,7 @@ describe("engine", () => {
     expect(loadConfig({ RELAY_ENGINE: "rust", RELAY_ENGINE_DIR: "bin" }, CWD, at, "win32").engine.bin).toBe(path.join(CWD, "bin", "teamsrelay-light.exe"));
     expect(c.statusFile).toBe(path.join(CWD, "state", "status.json"));
     expect(c.alerts.signIn).toBe("Run npm run relay:login on mini-pc");
+    expect(loadConfig({ RELAY_ENGINE: "rust", RELAY_TRAY: "1", HOST_LABEL: "mini-pc" }, CWD, at, "win32").alerts.signIn).toBe("Choose Sign in from the TeamsRelay icon on mini-pc");
     expect(() => loadConfig({ RELAY_ENGINE: "rust" }, CWD, undefined, "linux")).toThrow(/Windows only/);
     expect(() => loadConfig({ RELAY_ENGINE: "node" }, CWD)).toThrow(/RELAY_ENGINE/);
   });

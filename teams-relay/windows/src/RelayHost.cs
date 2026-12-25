@@ -229,6 +229,8 @@ namespace TeamsRelayWindows
             // Windows certificate store: on a network that inspects HTTPS the root of its proxy is there, not in Node's own list
             var start = new ProcessStartInfo { FileName = package.Node, Arguments = "--use-system-ca \"" + script + "\"" + arguments, WorkingDirectory = folder, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
             start.EnvironmentVariables["NODE_USE_SYSTEM_CA"] = "1";
+            // the sign-in alert names the icon, not a command
+            start.EnvironmentVariables["RELAY_TRAY"] = "1";
             // the process environment wins over relay.env: the engine is the one the menu wrote there, its executables are
             // the ones of this version
             start.EnvironmentVariables[RelayPackage.EngineDirKey] = package.EngineDir;

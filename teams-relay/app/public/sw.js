@@ -136,15 +136,15 @@ function callOptions(d, alert) {
 }
 
 // Answer: the server queues the answer of that call (ts = since), then the app takes its sound: a window of the app
-// open now is told and brought to the front, otherwise the app opens with call=1. A remote desktop on another site
-// (DESKTOP_URL) carries the sound itself and opens instead; a call that no longer rings, or a server out of reach,
-// opens the app on the account.
+// open now is told and brought to the front, otherwise the app opens with call=1. audio: the relay of an account on
+// another computer sends that sound here. A remote desktop on another site (DESKTOP_URL) carries the sound itself and
+// opens instead; a call that no longer rings, or a server out of reach, opens the app on the account.
 function answerCall(d) {
   return fetch('/api/call/answer?a=' + d.acc, {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ since: d.ts }),
+    body: JSON.stringify({ since: d.ts, audio: true }),
   })
     .then(r => (r.ok ? r.json() : null))
     .catch(() => null)

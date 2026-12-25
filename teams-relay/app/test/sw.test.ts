@@ -216,7 +216,7 @@ describe("service worker call notifications", () => {
     expect(sw.requests).toHaveLength(1);
     expect(sw.requests[0].url).toBe("/api/call/answer?a=2");
     expect(sw.requests[0].init).toMatchObject({ method: "POST", credentials: "same-origin" });
-    expect(JSON.parse(String(sw.requests[0].init.body))).toEqual({ since: 1_790_000_000_000 });
+    expect(JSON.parse(String(sw.requests[0].init.body))).toEqual({ since: 1_790_000_000_000, audio: true });
     expect(sw.opened).toEqual(["/?a=2&call=1"]);
   });
 

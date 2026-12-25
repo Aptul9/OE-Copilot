@@ -274,6 +274,8 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
   useEffect(() => {
     for (const [n, v] of Object.entries(mutes)) answered?.mute(Number(n), v.source);
   }, [answered, mutes, callAudio]);
+  // Answer on a notification: the sound of the call comes here, from the relay of the account or its remote desktop
+  const takeSound = useCallback((n: number) => startRelayAudio(n) || startCallAudio(n), [startRelayAudio, startCallAudio]);
   // Answer on a notification with no window of the app open: the app opens with call=1, and the sound comes here
   const [callOnLoad] = useState(() => {
     if (typeof window === "undefined") return 0;
@@ -285,8 +287,8 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
   useEffect(() => {
     if (!callOnLoad || !accounts || callOnLoadDone.current) return;
     callOnLoadDone.current = true;
-    startCallAudio(callOnLoad);
-  }, [accounts, callOnLoad, startCallAudio]);
+    takeSound(callOnLoad);
+  }, [accounts, callOnLoad, takeSound]);
 
   // the ring of the calls: learns at once whether the page may play sound, else the first click allows it
   const [ringer] = useState(() => (typeof window === "undefined" ? null : new Ringer()));
@@ -450,11 +452,11 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
       const n = Number(e.data?.acc);
       if (n) selectAccount(n);
       // Answer on a notification: the sound of the call comes to this window
-      if (n && e.data?.call) startCallAudio(n);
+      if (n && e.data?.call) takeSound(n);
     };
     navigator.serviceWorker.addEventListener("message", onMessage);
     return () => navigator.serviceWorker.removeEventListener("message", onMessage);
-  }, [selectAccount, ringer, startCallAudio]);
+  }, [selectAccount, ringer, takeSound]);
 
   useEffect(() => {
     void pushState().then((s) => setPushOff(s === "off"));

@@ -128,7 +128,8 @@ pub fn forget(store: &Store, origin: &str, token: &str) -> Result<(), String> {
 }
 
 // Answer on the notification of a ringing call, as Answer on the notification of the web app (app/public/sw.js): the
-// server queues the answer of that call (since: when it started ringing, ms) and its agent clicks Accept in Teams. Ok:
+// server queues the answer of that call (since: when it started ringing, ms) and its agent clicks Accept in Teams; audio:
+// the relay of an account on another computer sends the sound here. Ok:
 // the server took it, the call still rings there and the session is the owner's.
 pub fn answer(origin: &str, cookies: &str, acc: i64, since: i64) -> Result<(), String> {
     if origin.is_empty() || acc <= 0 || since <= 0 {
@@ -139,7 +140,7 @@ pub fn answer(origin: &str, cookies: &str, acc: i64, since: i64) -> Result<(), S
         origin,
         &format!("/api/call/answer?a={acc}"),
         cookies,
-        &json!({ "since": since }),
+        &json!({ "since": since, "audio": true }),
     )?;
     if status != 200 {
         return Err(format!(
@@ -514,7 +515,7 @@ mod tests {
         assert_eq!(r.header("cookie"), SIGNED_IN);
         assert_eq!(
             serde_json::from_str::<Value>(&r.body).unwrap(),
-            json!({ "since": 1790000000000_i64 })
+            json!({ "since": 1790000000000_i64, "audio": true })
         );
         assert!(answer(&origin, SIGNED_IN, 2, 1790000000000)
             .unwrap_err()

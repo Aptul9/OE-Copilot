@@ -20,7 +20,18 @@ A message that leaves the user's account cannot be taken back. The server holds 
 | `NOT_APPROVED` | The user said no or closed the form | Nothing was sent. Stop and ask what to change. Never call again unasked |
 | `APPROVAL_UNAVAILABLE` | This client cannot show the form | Nothing was sent. Save it with `draft: true` and tell the user where it is |
 | `APPROVAL_EXPIRED`, `APPROVAL_INVALID` | The form is no longer good for this call | Nothing was sent. Make the call again |
+| `SCHEDULE_PASSED` | The yes came after `send_at` | Nothing was sent. Ask for a new time, or whether to send it now |
 | `APPROVAL_USED` | That yes was already spent | Not sent a second time |
+
+## Sending later
+
+"Send it tomorrow at 12:23": the same tool with `send_at: "2026-12-26T12:23"`. Without an offset it is Italian time; add one only when the user means another zone. Never wait for the time yourself, and never build a reminder or a scheduled task for it.
+
+- The form shows the day and time, the yes schedules it. The receipt says `scheduled`: tell the user its `when`, and stop there.
+- It waits in Drafts and the server sends it, with no chat open. Deleting the draft in Outlook or Gmail cancels it; editing it there stops it.
+- `email_scheduled_list` shows what waits and what became of the last week's. `email_scheduled_cancel` stops one and keeps the draft.
+- To change the text or the time: `email_scheduled_cancel`, `email_draft_update` for the text, `email_draft_send` with the new `send_at`.
+- A mail that could not go leaves a note in the same mailbox: `Not sent: <subject>`.
 
 ## The receipt
 

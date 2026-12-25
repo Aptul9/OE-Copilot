@@ -7,6 +7,7 @@ use communication_mcp::gateway::Gateway;
 use communication_mcp::http::{App, MIN_TOKEN, hosts_from_env, serve};
 use communication_mcp::outlook::Outlook;
 use communication_mcp::pacing::Pacing;
+use communication_mcp::schedule::{self, Schedule};
 use communication_mcp::slack::Slack;
 use communication_mcp::teams::Teams;
 use communication_mcp::tokens::Tokens;
@@ -83,17 +84,29 @@ async fn run() {
             None
         }
     };
-    let comm = Communication { outlook: Outlook::new(tokens), google: Some(google), teams, slack, pacing: Pacing::default(), approvals: Default::default() };
+    let schedule = match env("SCHEDULE_FILE").map(|p| Schedule::open(p.as_ref())) {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => {
+            eprintln!("communication-mcp: scheduled mail off, SCHEDULE_FILE: {e}");
+            Schedule::default()
+        }
+        None => Schedule::default(),
+    };
+    let comm =
+        Communication { outlook: Outlook::new(tokens), google: Some(google), teams, slack, pacing: Pacing::default(), approvals: Default::default(), schedule };
     let app = Arc::new(App { comm, token, hosts, everflow, calls });
     let bind = env("BIND_HOST").unwrap_or_else(|| "127.0.0.1".into());
     let port = port();
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await.unwrap_or_else(|e| fail(&format!("cannot listen on {bind}:{port}: {e}")));
     eprintln!(
-        "communication-mcp: remote MCP on {bind}:{port}/mcp, Teams {}, Slack {}, Everflow {}",
+        "communication-mcp: remote MCP on {bind}:{port}/mcp, Teams {}, Slack {}, Everflow {}, scheduled mail {}",
         if app.comm.teams.is_some() { "on" } else { "off" },
         if app.comm.slack.is_some() { "on" } else { "off" },
-        if app.everflow.is_some() { "on" } else { "off" }
+        if app.everflow.is_some() { "on" } else { "off" },
+        if app.comm.schedule.ready().is_ok() { "on" } else { "off" }
     );
+    let due = app.clone();
+    tokio::task::spawn_local(async move { schedule::run(&due.comm).await });
     let stop = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
         tokio::select! {

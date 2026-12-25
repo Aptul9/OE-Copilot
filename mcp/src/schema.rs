@@ -189,7 +189,7 @@ mod tests {
             "files.0.mime_type: Invalid input: expected string, received undefined"
         );
         assert_eq!(validate(tool("email_list").unwrap(), Some(&json!([1]))).unwrap_err(), "Invalid input: expected object, received array");
-        assert_eq!(TOOLS.len(), 26);
+        assert_eq!(TOOLS.len(), 28);
     }
 
     #[test]

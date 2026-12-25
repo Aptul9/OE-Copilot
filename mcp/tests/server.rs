@@ -8,6 +8,7 @@ use communication_mcp::gateway::Gateway;
 use communication_mcp::http::{App, serve};
 use communication_mcp::outlook::Outlook;
 use communication_mcp::pacing::Pacing;
+use communication_mcp::schedule::{self, Schedule};
 use communication_mcp::slack::Slack;
 use communication_mcp::teams::Teams;
 use communication_mcp::tokens::Tokens;
@@ -33,6 +34,9 @@ fn jwt(upn: &str) -> String {
 /// The draft edited in the mailbox while its form waits, and a Sent folder that never shows the message.
 static EDITED: AtomicBool = AtomicBool::new(false);
 static NOT_FILED: AtomicBool = AtomicBool::new(false);
+/// The draft deleted in the mailbox, and Outlook out of order.
+static DELETED: AtomicBool = AtomicBool::new(false);
+static DOWN: AtomicBool = AtomicBool::new(false);
 
 /// The fake backends: one server, answers chosen by path.
 async fn backend(log: Log) -> u16 {
@@ -107,6 +111,8 @@ fn answer(port: u16, method: &str, pq: &str, body: &str, credentials: &str) -> (
         ("GET", "/api/v2.0/me/messages/m1") => j(json!({"Id": "m1", "Subject": "Native", "HasAttachments": false})),
         ("POST", "/api/v2.0/me/sendmail") => (202, "application/json", String::new()),
         ("POST", "/api/v2.0/me/messages") => (201, "application/json", json!({"Id": "d1", "Subject": "s"}).to_string()),
+        ("GET", "/api/v2.0/me/messages/d1") if DOWN.load(Ordering::SeqCst) => (503, "application/json", "{}".into()),
+        ("GET", "/api/v2.0/me/messages/d1") if DELETED.load(Ordering::SeqCst) => (404, "application/json", "{}".into()),
         ("GET", "/api/v2.0/me/messages/d1") => j(json!({
             "IsDraft": true, "Subject": "s", "InternetMessageId": "<d1@x.it>", "ToRecipients": [{"EmailAddress": {"Address": "b@x.it"}}],
             "Body": {"ContentType": "HTML", "Content": format!("<p>{}</p><hr><div id=\"divRplyFwdMsg\">old mail</div>", if EDITED.load(Ordering::SeqCst) { "Hello Eve" } else { "Hello Bob" })},
@@ -243,10 +249,11 @@ fn the_server_end_to_end() {
             slack: Some(Slack::new(store.to_str().unwrap())),
             pacing: Pacing::off(),
             approvals: Default::default(),
+            schedule: Schedule::open(&dir.join("scheduled.json")).unwrap(),
         };
         let calls = Calls::new(Some(&format!("http://127.0.0.1:{b}")), "key").ok();
         let app = Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()), calls });
-        let port = start(app).await;
+        let port = start(app.clone()).await;
 
         // the wire, as the TypeScript server answered
         let (s, t, body) = post(port, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#, &[]).await;
@@ -264,7 +271,7 @@ fn the_server_end_to_end() {
         assert_eq!(post(port, "{}", &[("Host", "evil")]).await.0, 421);
         assert_eq!(post(port, "{}", &[("Origin", "https://x")]).await.0, 403);
         let list = data(&post(port, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &[]).await.2);
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 26);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 28);
         let v = data(&post(port, r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"email_list","arguments":{}}}"#, &[]).await.2);
         assert_eq!(v["result"]["content"][0]["text"], json!("Input validation error: Invalid arguments for tool email_list: account_id: Invalid input: expected string, received undefined"));
         // 2025-era clients read the skills as plain resources
@@ -471,6 +478,80 @@ fn the_server_end_to_end() {
         assert_eq!(text_of(&from("ses_c", json!({})).await)["data"]["status"], json!("confirmed"));
         assert_eq!(from("ses_b", json!({})).await["resultType"], json!("input_required"));
         assert_eq!(ask(port, "email_send", &mail_args, forms(), json!({})).await["resultType"], json!("input_required"));
+        // a mail for later: the form names the time, the yes only schedules, the clock sends it once
+        let file = dir.join("scheduled.json");
+        let t0 = jiff::Timestamp::now().as_second() / 60 * 60 + 7200;
+        let when = jiff::Timestamp::from_second(t0).unwrap().to_string();
+        let later = json!({"account_id": "outlook:a@x.it", "to": ["b@x.it"], "subject": "s", "text": "Hello Bob", "send_at": when});
+        let with = |k: &str, v: Value| {
+            let mut x = later.clone();
+            x[k] = v;
+            x
+        };
+        let outlook = json!({"account_id": "outlook:a@x.it"});
+        let state = || async { tool(port, "email_scheduled_list", outlook.clone()).await["data"]["items"][0].clone() };
+        log.lock().unwrap().clear();
+        for bad in [with("send_at", json!("tomorrow")), with("send_at", json!("2020-01-01T10:00")), with("draft", json!(true))] {
+            assert_eq!(text_of(&ask(port, "email_send", &bad, forms(), json!({})).await)["code"], json!("INVALID_INPUT"), "{bad}");
+        }
+        let form = ask(port, "email_send", &later, forms(), json!({})).await;
+        let p = &form["inputRequests"]["approval"]["params"];
+        assert!(p["message"].as_str().unwrap().starts_with("Goes out: ") && p["message"].as_str().unwrap().contains("(Italian time)\nFrom: a@x.it\n"), "{p}");
+        assert_eq!(p["requestedSchema"]["properties"]["decision"]["oneOf"][0]["title"], json!("Schedule this email"));
+        assert_eq!(text_of(&answer_form(port, "email_send", &later, &form, json!({"action": "cancel"})).await)["code"], json!("NOT_APPROVED"));
+        assert_eq!(state().await, Value::Null);
+        let s = tool(port, "email_send", later.clone()).await["data"].clone();
+        assert_eq!((s["status"].as_str(), s["send_at"].as_str()), (Some("scheduled"), Some(when.as_str())));
+        let draft = json!({"account_id": "outlook:a@x.it", "draft_id": s["draft_id"]});
+        schedule::tick(&app.comm, t0 - 1).await;
+        assert_eq!((state().await["status"].clone(), went(&log)), (json!("scheduled"), 0));
+        // approved as it is: a change asks for a cancel first
+        let mut change = draft.clone();
+        change["text"] = json!("x");
+        assert_eq!(tool(port, "email_draft_update", change).await["code"], json!("SCHEDULED"));
+        // it is in the file: a restart keeps it, and one while sending does not lose it either
+        assert!(Schedule::open(&file).unwrap().holds("outlook:a@x.it", s["draft_id"].as_str().unwrap()));
+        let half = dir.join("half.json");
+        std::fs::write(&half, std::fs::read_to_string(&file).unwrap().replace(r#""status":"scheduled""#, r#""status":"sending""#)).unwrap();
+        assert!(Schedule::open(&half).unwrap().holds("outlook:a@x.it", s["draft_id"].as_str().unwrap()));
+        // Outlook out of order at that time: again a minute later
+        DOWN.store(true, Ordering::SeqCst);
+        schedule::tick(&app.comm, t0).await;
+        DOWN.store(false, Ordering::SeqCst);
+        schedule::tick(&app.comm, t0 + 30).await;
+        assert_eq!((state().await["status"].clone(), went(&log)), (json!("scheduled"), 0));
+        schedule::tick(&app.comm, t0 + 60).await;
+        schedule::tick(&app.comm, t0 + 120).await;
+        let done = state().await;
+        assert_eq!((done["status"].as_str(), done["sent_at"].as_str(), done.get("error"), went(&log)), (Some("sent"), Some("2026-12-24T17:59:58Z"), None, 1));
+        assert_eq!(tool(port, "email_scheduled_cancel", draft.clone()).await["code"], json!("NOT_SCHEDULED"));
+        // cancelled, and deleted in the mailbox: neither goes, and nobody is told
+        log.lock().unwrap().clear();
+        tool(port, "email_send", later.clone()).await;
+        assert_eq!(tool(port, "email_scheduled_cancel", draft.clone()).await["data"]["status"], json!("cancelled"));
+        schedule::tick(&app.comm, t0).await;
+        tool(port, "email_send", later.clone()).await;
+        DELETED.store(true, Ordering::SeqCst);
+        schedule::tick(&app.comm, t0).await;
+        DELETED.store(false, Ordering::SeqCst);
+        assert_eq!((state().await["status"].clone(), went(&log)), (json!("draft_gone"), 0));
+        // changed in the mailbox, or the server away for too long: it does not go, and the mailbox gets one note
+        for changed in [true, false] {
+            log.lock().unwrap().clear();
+            tool(port, "email_send", later.clone()).await;
+            EDITED.store(changed, Ordering::SeqCst);
+            let now = if changed { t0 } else { t0 + 3601 };
+            for n in 0..3 {
+                schedule::tick(&app.comm, now + n * 60).await;
+            }
+            EDITED.store(false, Ordering::SeqCst);
+            assert_eq!(state().await["status"], json!("not_sent"));
+            let notes: Vec<String> = log.lock().unwrap().iter().filter(|e| e.1.ends_with("/send") || e.1.ends_with("/sendmail")).map(|e| e.2.clone()).collect();
+            assert!(notes.len() == 1 && notes[0].contains("Not sent: s") && notes[0].contains(r#""Address":"a@x.it""#), "{notes:?}");
+        }
+        // forgotten after a week
+        schedule::tick(&app.comm, t0 + 8 * 86400).await;
+        assert_eq!(state().await, Value::Null);
         // chat messages go at once, from any client, with their receipt
         let old = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "chat_send", "arguments": chat_args}}).to_string();
         assert_eq!(text_of(&data(&post(port, &old, &[]).await.2)["result"])["data"]["status"], json!("confirmed"));
@@ -809,6 +890,7 @@ fn the_server_end_to_end() {
             slack: None,
             pacing: Pacing::off(),
             approvals: Default::default(),
+            schedule: Default::default(),
         };
         let off = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: None, calls: None })).await;
         assert_eq!(everflow(off, "POST", "agent", &accounts, &[]).await.0, 404);
@@ -820,6 +902,7 @@ fn the_server_end_to_end() {
             slack: None,
             pacing: Pacing::off(),
             approvals: Default::default(),
+            schedule: Default::default(),
         };
         let calls = Calls::new(Some("http://127.0.0.1:9"), "key").ok();
         let down = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()), calls })).await;
@@ -838,6 +921,7 @@ fn the_server_end_to_end() {
             slack: None,
             pacing: Pacing::off(),
             approvals: Default::default(),
+            schedule: Default::default(),
         };
         let calls = Calls::new(Some(&format!("http://127.0.0.1:{b}")), "not-the-key").ok();
         let refused = start(Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: Some(EVERFLOW.into()), calls })).await;

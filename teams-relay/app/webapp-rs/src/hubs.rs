@@ -2,7 +2,9 @@
 //! light account (src/server/call-audio-hub.ts): the relay of the account and the page of the app each open it; Opus
 //! goes down to the page in 0x01 frames, the microphone up as 0x02 frames while the relay asks for it. Who may open
 //! which side is GET /api/call/audio's to say. One call per account: a newer socket of a side replaces the older one.
+//! The other websocket of the server, the mail of a relay, is let in here and served by mailhub.rs.
 
+use crate::mailhub::{MAX_FRAME, RELAY_MAIL_PATH};
 use crate::web::{Req, Resp};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -96,15 +98,16 @@ fn clear_wait(p: &mut Pair) {
 async fn accept(
     parts: &hyper::http::request::Parts,
     upgrade: hyper::upgrade::OnUpgrade,
-    join: impl FnOnce(WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>) + 'static,
+    max: usize,
+    join: impl FnOnce(Ws) + 'static,
 ) -> Resp {
     let key = parts.headers.get("sec-websocket-key").map(|k| k.as_bytes().to_vec()).unwrap_or_default();
     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(&key);
     tokio::task::spawn_local(async move {
         if let Ok(up) = upgrade.await {
             let mut config = WebSocketConfig::default();
-            config.max_message_size = Some(MAX_PAYLOAD);
-            config.max_frame_size = Some(MAX_PAYLOAD);
+            config.max_message_size = Some(max);
+            config.max_frame_size = Some(max);
             let ws = WebSocketStream::from_raw_socket(hyper_util::rt::TokioIo::new(up), Role::Server, Some(config)).await;
             join(ws);
         }
@@ -130,8 +133,15 @@ fn refused() -> Resp {
 /// Upgrades of this server, None for every other request. The request object of hyper is rebuilt from its parts.
 pub async fn upgrade(parts: &mut hyper::http::request::Parts, path: &str, query: &str) -> Option<Resp> {
     let wants = parts.headers.get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    if !wants || path != CALL_AUDIO_PATH {
+    if !wants || (path != CALL_AUDIO_PATH && path != RELAY_MAIL_PATH) {
         return None;
+    }
+    if path == RELAY_MAIL_PATH {
+        let check =
+            Req { method: "GET".into(), path: path.into(), query: String::new(), headers: parts.headers.clone(), body: Bytes::new(), params: vec![], stream_id: None };
+        let Ok(caller) = crate::relay::require_relay(&check) else { return Some(refused()) };
+        let Some(on) = parts.extensions.remove::<hyper::upgrade::OnUpgrade>() else { return Some(refused()) };
+        return Some(accept(parts, on, MAX_FRAME, move |ws| crate::mailhub::join(caller, ws)).await);
     }
     let a = form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "a").map(|(_, v)| v.into_owned()).unwrap_or_default();
     let mut headers = hyper::HeaderMap::new();
@@ -151,13 +161,13 @@ pub async fn upgrade(parts: &mut hyper::http::request::Parts, path: &str, query:
     };
     let Ok((slot, side)) = crate::routes::calls::audio_side(&check) else { return Some(refused()) };
     let Some(on) = parts.extensions.remove::<hyper::upgrade::OnUpgrade>() else { return Some(refused()) };
-    Some(accept(parts, on, move |ws| if side == "app" { join_app(slot, ws) } else { join_relay(slot, ws) }).await)
+    Some(accept(parts, on, MAX_PAYLOAD, move |ws| if side == "app" { join_app(slot, ws) } else { join_relay(slot, ws) }).await)
 }
 
-type Ws = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
+pub type Ws = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
 
 /// The writer of a socket: what the channel carries, until a close or the socket goes.
-fn split(ws: Ws) -> (u64, mpsc::UnboundedSender<Message>, futures_util::stream::SplitStream<Ws>) {
+pub fn split(ws: Ws) -> (u64, mpsc::UnboundedSender<Message>, futures_util::stream::SplitStream<Ws>) {
     let id = IDS.with(|i| {
         let v = i.get();
         i.set(v + 1);

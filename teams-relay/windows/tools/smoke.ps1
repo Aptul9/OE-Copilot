@@ -26,26 +26,26 @@ public static List<IntPtr> Windows(int pid,string name){var found=new List<IntPt
 public static int[] TrayRect(int pid){foreach(IntPtr window in Windows(pid,"WindowsForms10"))for(int id=0;id<8;id++){var icon=new IconId{Window=window,Id=id};icon.Size=Marshal.SizeOf(typeof(IconId));Rect rect;if(Shell_NotifyIconGetRect(ref icon,out rect)==0)return new[]{rect.Left,rect.Top,rect.Right-rect.Left,rect.Bottom-rect.Top};}return null;}
 '@
 [void][Smoke.Native]::SetProcessDpiAwarenessContext([IntPtr]-4)
-$root=Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'test-support.ps1')
 New-Item -ItemType Directory -Force $OutputDir|Out-Null
 $OutputDir=(Resolve-Path $OutputDir).Path
 $work=Join-Path $OutputDir ('run-'+[guid]::NewGuid().ToString('N').Substring(0,8))
-$program=Join-Path $work 'app';$data=Join-Path $work 'data';$folder=Join-Path $work 'relay folder'
-New-Item -ItemType Directory -Force $program,$data,"$folder\dist"|Out-Null
+$program=Join-Path $work 'app';$data=Join-Path $work 'data';$folder=Join-Path $work 'data folder'
+New-Item -ItemType Directory -Force $program,$data,"$folder\my state"|Out-Null
 $exe=Join-Path $program 'TeamsRelay.Windows.exe'
 Copy-Item "$root\bin\TeamsRelay.Windows.exe","$root\bin\TeamsRelay.Windows.exe.config" $program
-Copy-Item "$root\tests\fake-relay.cjs" "$folder\dist\relay.cjs"
+New-FakeRelay (Join-Path $program 'relay')
+[IO.File]::WriteAllText("$folder\my state\token",'x')
 $envBefore="# fake`r`nSERVER_TOKEN=smoke-secret-value`r`nSTATE_DIR=my state`r`nRELAY_ENGINE=rust`r`nHOST_LABEL=x"
 [IO.File]::WriteAllText("$folder\relay.env",$envBefore)
 $log=Join-Path $data 'Logs\relay.log'
 $results=[ordered]@{};$app=$null;$other=$null
 $noUpdate='http://127.0.0.1:9/none.json'
 
-function Wait-Test([string]$Label,[scriptblock]$Condition,[int]$Seconds=30){$until=[DateTime]::UtcNow.AddSeconds($Seconds);do{$value=& $Condition;if($value){return $value};Start-Sleep -Milliseconds 200}while([DateTime]::UtcNow -lt $until);throw "Timed out: $Label"}
 function Set-Relay($Values){[IO.File]::WriteAllText("$folder\control.json.new",($Values|ConvertTo-Json -Compress));Move-Item "$folder\control.json.new" "$folder\control.json" -Force}
 function Read-Log{if(Test-Path $log){Get-Content $log -Raw}else{''}}
 function Count-Log([string]$Pattern){[regex]::Matches((Read-Log),$Pattern).Count}
-function Fakes{@(Get-CimInstance Win32_Process -Filter "Name='node.exe'"|Where-Object{$_.CommandLine -match 'dist/relay\.cjs' -and $_.ParentProcessId -eq $app.Id})}
+function Fakes{@(Get-CimInstance Win32_Process -Filter "Name='node.exe'"|Where-Object{$_.CommandLine -match 'dist.relay\.cjs' -and $_.ParentProcessId -eq $app.Id})}
 function Start-App([string]$More=''){Start-Process $exe -ArgumentList "--data-dir `"$data`" --update-url $noUpdate $More" -PassThru}
 # a second start opens the menu of the running copy; returns its items and closes it unless an item is chosen
 function Use-Menu([string]$Choose='',[string]$Picture=''){
@@ -84,17 +84,26 @@ $iconSettings='HKCU:\Control Panel\NotifyIconSettings'
 function Icon-Entries{Get-ChildItem $iconSettings -ErrorAction SilentlyContinue|Where-Object{(Get-ItemProperty $_.PSPath).ExecutablePath -like "*$(Split-Path $work -Leaf)*"}}
 
 try{
-    # 1. nothing configured: said, with the way to choose the folder
+    # 1. nothing configured: the app makes its own data folder, with push keys and a token that is not logged
     $app=Start-App
-    Wait-Test 'started' {(Read-Log) -match 'tray: start version='}|Out-Null
-    Expect-Title 'Relay cannot start'
-    $menu=Use-Menu
-    if($menu[0].name -ne 'Relay cannot start' -or -not ($menu.name -contains 'Choose relay folder...')){throw "Unconfigured menu: $($menu.name -join ' | ')"}
-    $results.unconfigured=$menu[1].name
+    Wait-Test 'own data folder' {(Read-Log) -match 'tray: data_folder_set_up'}|Out-Null
+    Expect-Title 'Connecting'
+    $made="$data\relay"
+    $token=(Get-Content "$made\state\token" -Raw).Trim()
+    if(-not (Test-Path "$made\relay.env") -or -not (Test-Path "$made\state\vapid\private_key.pem") -or $token.Length -lt 24){throw 'Data folder incomplete.'}
+    if((Read-Log).Contains($token)){throw 'The API token is in the log.'}
+    $results.ownDataFolder='relay.env, push keys and token made, token not logged'
     Use-Menu 'Exit'|Out-Null
     if(-not $app.WaitForExit(10000)){throw 'App did not exit.'}
-    @{RelayFolder=$folder}|ConvertTo-Json|Set-Content "$data\settings.json"
-
+    @{DataFolder="$folder gone"}|ConvertTo-Json|Set-Content "$data\settings.json"
+    $app=Start-App
+    Expect-Title 'Relay cannot start'
+    $menu=Use-Menu
+    if($menu[1].name -notlike 'Data folder not found*' -or -not ($menu.name -contains 'Choose data folder...')){throw "Menu without a data folder: $($menu.name -join ' | ')"}
+    $results.noDataFolder=$menu[1].name -replace ': .*'
+    Use-Menu 'Exit'|Out-Null
+    if(-not $app.WaitForExit(10000)){throw 'App did not exit.'}
+    @{DataFolder=$folder}|ConvertTo-Json|Set-Content "$data\settings.json"
     # 2. every state the relay can report
     Set-Relay @{state='connecting'}
     $app=Start-App
@@ -123,12 +132,21 @@ try{
     $menu=Use-Menu -Picture $(if($Screenshots){'menu-offline'}else{''})
     if($menu[0].name -ne 'Offline: name@example.com' -or $menu[1].name -ne 'No network'){throw "Menu: $($menu.name -join ' | ')"}
     $results.menu=@($menu|ForEach-Object{$_.name+$(if(-not $_.enabled){' (off)'})})
-    # not configured, sign-in, failed: one each
+    # no data folder, sign-in, failed: one each
     if($results.balloons -ne 3){throw "$($results.balloons) balloons."}
+
+    # a call: no update from the menu, which says why
+    Set-Relay @{state='connected';busy=$true}
+    Expect-Title 'Connected'
+    Start-Sleep 1
+    $item=Use-Menu|Where-Object name -like 'Check for updates*'
+    if($item.enabled -or $item.name -notlike '*(not during a call)'){throw "During a call: $($item.name), enabled $($item.enabled)"}
+    $results.call=$item.name
 
     # 3. "Use Node fallback": one line of relay.env changes, the relay starts again with it
     Set-Relay @{state='connected';account='name@example.com'}
     Expect-Title 'Connected*'
+    $stops=Count-Log 'fake: stopping'
     if((Use-Menu|Where-Object name -eq 'Use Node fallback').checked){throw 'Fallback already on.'}
     Use-Menu 'Use Node fallback'|Out-Null
     Wait-Test 'relay on the fallback' {(Count-Log 'engine=browser') -eq 1}|Out-Null
@@ -139,8 +157,8 @@ try{
     Wait-Test 'relay on its engine' {(Count-Log 'engine=rust') -ge 2}|Out-Null
     if([IO.File]::ReadAllText("$folder\relay.env") -ne $envBefore){throw 'relay.env not as before.'}
     $results.fallback='one line changed and back, relay restarted'
-    if((Count-Log 'fake: stopping') -ne 2){throw 'The relay was not asked to stop.'}
-    if((Read-Log) -notmatch '--use-system-ca'){throw 'Windows certificates not in use.'}
+    if((Count-Log 'fake: stopping') -ne $stops+2){throw 'The relay was not asked to stop.'}
+    if((Read-Log) -notmatch 'engine_dir=own node=v24\.\S+ flags=--use-system-ca'){throw 'Not on the Node.js, the engine folder and the Windows certificates of the package.'}
 
     # 4. Sign in: the relay stops, the login runs, the relay starts again
     Expect-Title 'Connected*'
@@ -191,7 +209,7 @@ try{
     $results.killedApp='relay and its child gone'
 
     # 9. a relay already running on the state folder, as under pm2: said, never started twice
-    $other=Start-Process node -ArgumentList 'dist/relay.cjs' -WorkingDirectory $folder -PassThru -WindowStyle Hidden
+    $other=Start-Process "$program\relay\node.exe" -ArgumentList "`"$program\relay\dist\relay.cjs`"" -WorkingDirectory $folder -PassThru -WindowStyle Hidden
     Wait-Test 'other relay' {(Get-Content "$folder\my state\relay.lock" -Raw -ErrorAction SilentlyContinue) -match "$($other.Id)"}|Out-Null
     $starts=Count-Log 'tray: relay_started'
     $runs=Count-Log 'tray: start version';$app=Start-App

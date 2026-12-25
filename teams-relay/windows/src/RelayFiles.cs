@@ -90,12 +90,9 @@ namespace TeamsRelayWindows
         }
     }
 
-    public static class RelayFolder
+    // The folder the relay runs in: relay.env and state/. Its program is elsewhere (RelayPackage).
+    public static class DataFolder
     {
-        public const string Script = "dist/relay.cjs";
-        // what "npm run relay:login" runs (package.json): Node directly, so that no npm or cmd stands in between
-        public const string Login = Script + " login";
-
         public static string EnvPath(string folder) { return Path.Combine(folder, "relay.env"); }
 
         // Same rule as loadConfig in app/src/local/config.ts: the process environment, then relay.env; state-N for INSTANCE=N
@@ -108,37 +105,51 @@ namespace TeamsRelayWindows
             return Path.GetFullPath(Path.Combine(folder, state));
         }
 
-        // "" when the folder can run the relay, otherwise what is missing
+        // "" when it can be used; a chosen folder is never filled by this app, a wrong choice would get keys of its own
         public static string Problem(string folder)
         {
-            if (string.IsNullOrEmpty(folder)) return "Relay folder not chosen yet";
-            if (!Directory.Exists(folder)) return "Relay folder not found: " + folder;
-            if (!File.Exists(Path.Combine(folder, "dist", "relay.cjs"))) return "dist\\relay.cjs is missing in " + folder + ": run npm run build:relay";
-            return "";
-        }
-
-        public static string FindNode(string configured, Func<string, string> environment)
-        {
-            if (!string.IsNullOrEmpty(configured)) return File.Exists(configured) ? configured : null;
-            var folders = new List<string>((environment("PATH") ?? "").Split(';'));
-            folders.Add(Path.Combine(environment("LOCALAPPDATA") ?? "", "Programs\\nodejs"));
-            folders.Add(Path.Combine(environment("ProgramFiles") ?? "", "nodejs"));
-            foreach (string folder in folders)
-            {
-                string clean = folder.Trim().Trim('"');
-                if (clean.Length == 0 || clean.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || !Path.IsPathRooted(clean)) continue;
-                string node = Path.Combine(clean, "node.exe");
-                if (File.Exists(node)) return node;
-            }
-            return null;
+            if (!Directory.Exists(folder)) return "Data folder not found: " + folder;
+            return File.Exists(EnvPath(folder)) ? "" : "No relay.env in the data folder " + folder;
         }
     }
 
+    // The relay that comes with this version of the app, in relay/ beside the executable: its own Node.js, dist/relay.cjs
+    // with its packages, and the executables of the Rust engine
+    public sealed class RelayPackage
+    {
+        public const string FolderName = "relay";
+        public const string VersionFile = "version.txt";
+        // where relay.cjs finds teamsrelay-light.exe and teamsrelay-calling.exe (RELAY_ENGINE_DIR in app/src/local/config.ts)
+        public const string EngineDirKey = "RELAY_ENGINE_DIR";
+
+        public string Root { get; private set; }
+        public RelayPackage(string programFolder) { Root = Path.Combine(programFolder, FolderName); }
+
+        public string Node { get { return Path.Combine(Root, "node.exe"); } }
+        public string Script { get { return Path.Combine(Root, "dist", "relay.cjs"); } }
+        public string EngineDir { get { return Path.Combine(Root, "dist"); } }
+        public string SetupScript { get { return Path.Combine(Root, "scripts", "relay-setup.mjs"); } }
+        public string EnvExample { get { return Path.Combine(Root, "relay.env.example"); } }
+
+        public string Problem()
+        {
+            foreach (string file in new[] { Node, Script }) if (!File.Exists(file)) return "The relay is missing from the program folder (" + file + "): install the app again";
+            return "";
+        }
+
+        public static string VersionOf(string folder)
+        {
+            string file = Path.Combine(folder, VersionFile);
+            return File.Exists(file) ? File.ReadAllText(file).Trim() : "";
+        }
+    }
     // STATE_DIR/status.json, written by the relay every 30 seconds and at each change
     public sealed class RelayStatus
     {
         public string State = "", Detail = "", Account = "", Engine = "";
         public DateTime At;
+        // a call is under way on this relay
+        public bool Busy;
 
         public static RelayStatus Parse(string json)
         {
@@ -147,6 +158,8 @@ namespace TeamsRelayWindows
             object version;
             if (!values.TryGetValue("v", out version) || !object.Equals(version, 1)) throw new InvalidDataException("status.json has a version this app does not know.");
             var status = new RelayStatus { State = Text(values, "state"), Detail = Text(values, "detail"), Account = Text(values, "account"), Engine = Text(values, "engine") };
+            object busy;
+            status.Busy = values.TryGetValue("busy", out busy) && object.Equals(busy, true);
             DateTimeOffset at;
             if (!DateTimeOffset.TryParse(Text(values, "at"), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out at)) throw new InvalidDataException("status.json has no valid time.");
             status.At = at.UtcDateTime;

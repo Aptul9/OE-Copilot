@@ -75,14 +75,19 @@ namespace TeamsRelayWindows
 
         public static string StartupCommand(string exe) { return "\"" + exe + "\""; }
 
-        // Folder and Node path given empty keep the ones already set
-        public static int ApplySettings(string root, bool startup, string relayFolder, string nodePath, string exe)
+        // A folder or an engine given empty stays as it is
+        public static int ApplySettings(string root, bool startup, string dataFolder, string engine, string exe)
         {
             var storage = new Storage(root);
             RelaySettings settings = storage.LoadSettings();
-            if (relayFolder.Length > 0) settings.RelayFolder = Path.GetFullPath(relayFolder);
-            if (nodePath.Length > 0) settings.NodePath = Path.GetFullPath(nodePath);
+            if (dataFolder.Length > 0)
+            {
+                string wrong = DataFolder.Problem(Path.GetFullPath(dataFolder));
+                if (wrong.Length > 0) throw new ArgumentException(wrong);
+                settings.DataFolder = Path.GetFullPath(dataFolder);
+            }
             storage.SaveSettings(settings);
+            if (engine.Length > 0) EnvFile.Set(DataFolder.EnvPath(storage.DataFolder(settings)), EnvFile.EngineKey, engine);
             using (RegistryKey key = Registry.CurrentUser.CreateSubKey(StartupKey))
             {
                 if (startup) key.SetValue(StartupValue, StartupCommand(exe));

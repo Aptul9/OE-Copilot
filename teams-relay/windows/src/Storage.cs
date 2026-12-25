@@ -7,13 +7,11 @@ namespace TeamsRelayWindows
 {
     public sealed class RelaySettings
     {
-        // teams-relay/app of a checkout: package.json, dist/relay.cjs, relay.env
-        public string RelayFolder { get; set; }
-        // empty: node.exe is looked for in PATH and in its usual folders
-        public string NodePath { get; set; }
+        // relay.env and state/ of the relay; empty: the folder of this app, made at the first start
+        public string DataFolder { get; set; }
         // a published version that did not start here: not installed again by itself
         public string RefusedVersion { get; set; }
-        public RelaySettings() { RelayFolder = ""; NodePath = ""; RefusedVersion = ""; }
+        public RelaySettings() { DataFolder = ""; RefusedVersion = ""; }
     }
 
     // The output of the relay and the events of this app, one file that rolls over by size: relay.log, relay.1.log, ...
@@ -75,6 +73,10 @@ namespace TeamsRelayWindows
 
         public static string DefaultRoot { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TeamsRelayWindows"); } }
 
+        public string DefaultDataFolder { get { return Path.Combine(Root, "relay"); } }
+
+        public string DataFolder(RelaySettings settings) { return settings.DataFolder.Length > 0 ? settings.DataFolder : DefaultDataFolder; }
+
         string SettingsPath { get { return Path.Combine(Root, "settings.json"); } }
 
         public static void WriteAtomic(string path, byte[] value)
@@ -97,8 +99,7 @@ namespace TeamsRelayWindows
             try
             {
                 RelaySettings settings = new JavaScriptSerializer().Deserialize<RelaySettings>(File.ReadAllText(SettingsPath)) ?? new RelaySettings();
-                settings.RelayFolder = settings.RelayFolder ?? "";
-                settings.NodePath = settings.NodePath ?? "";
+                settings.DataFolder = settings.DataFolder ?? "";
                 settings.RefusedVersion = settings.RefusedVersion ?? "";
                 return settings;
             }

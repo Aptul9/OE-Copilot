@@ -33,15 +33,20 @@ namespace TeamsRelayWindows
         public string DataRoot { get; set; }
         public string Version { get; set; }
         public string RestartArguments { get; set; }
+        // the relay was not failing before the update: the new version has to keep it that way
+        public bool RelayWorked { get; set; }
     }
 
     public static class Updater
     {
         public const string DefaultUrl = "https://servizi.everbright.it/download/TeamsRelay-Windows-x64.json";
         public const string ExecutableName = "TeamsRelay.Windows.exe";
-        public const long MaxPackageBytes = 50L * 1024 * 1024;
+        public const long MaxPackageBytes = 300L * 1024 * 1024;
         public static readonly TimeSpan CheckEvery = TimeSpan.FromHours(4);
-        static readonly TimeSpan StartWait = TimeSpan.FromSeconds(60);
+        public const string WorksSuffix = "-relay";
+        // exit code of a new version whose relay does not work
+        public const int RelayGivenUp = 5;
+        static readonly TimeSpan StartWait = TimeSpan.FromSeconds(60), WorksWait = Probation.Longest + TimeSpan.FromMinutes(1);
 
         public static Version Current { get { Version v = typeof(Updater).Assembly.GetName().Version; return new Version(v.Major, v.Minor, v.Build); } }
 
@@ -180,6 +185,7 @@ namespace TeamsRelayWindows
         {
             List<string> files = ManifestFiles(staged, info);
             if (Directory.GetFiles(staged, "*", SearchOption.AllDirectories).Length != files.Count + 1) throw new InvalidDataException("The package holds files outside its manifest.");
+            foreach (string needed in new[] { RelayPackage.FolderName + "/node.exe", RelayPackage.FolderName + "/dist/relay.cjs" }) if (!files.Contains(needed)) throw new InvalidDataException("No relay in the package: " + needed);
             if (!files.Contains(ExecutableName)) throw new InvalidDataException("No executable in the package.");
             Version exe = AssemblyName.GetAssemblyName(Path.Combine(staged, ExecutableName)).Version;
             if (new Version(exe.Major, exe.Minor, exe.Build).ToString() != info.version) throw new InvalidDataException("Version of the executable differs from the published one.");
@@ -216,17 +222,6 @@ namespace TeamsRelayWindows
             }
         }
 
-        static void Retry(Action action)
-        {
-            for (int attempt = 1; ; attempt++)
-            {
-                try { action(); return; }
-                catch (IOException) { if (attempt >= 40) throw; }
-                catch (UnauthorizedAccessException) { if (attempt >= 40) throw; }
-                Thread.Sleep(250);
-            }
-        }
-
         static IEnumerable<Process> Running(string exe)
         {
             int self = Process.GetCurrentProcess().Id;
@@ -243,37 +238,44 @@ namespace TeamsRelayWindows
             return new ProcessStartInfo { FileName = Path.GetFullPath(Path.Combine(plan.Target, ExecutableName)), Arguments = ((plan.RestartArguments ?? "") + " " + more).Trim(), UseShellExecute = false, WorkingDirectory = plan.Target };
         }
 
-        // The new version counts as started once its tray icon is up, which it says through the event. One that crashes,
-        // hangs or cannot be run at all is ended, so that its files can be replaced again.
+        // The new version is up once its icon is there, and stays once its relay works as before (Probation); it says both
+        // through events. One that crashes, hangs, cannot be run or gives the relay up is ended, so that its files can be
+        // replaced again. One closed by the person at the PC meanwhile stays.
         static void StartNew(UpdatePlan plan)
         {
             string name = "Local\\TeamsRelayWindows-ready-" + Guid.NewGuid().ToString("N");
-            using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset, name))
-            using (Process app = Process.Start(Restart(plan, "--updated " + plan.Version + " --ready-event " + name)))
+            using (var up = new EventWaitHandle(false, EventResetMode.ManualReset, name))
+            using (var works = new EventWaitHandle(false, EventResetMode.ManualReset, name + WorksSuffix))
+            using (Process app = Process.Start(Restart(plan, "--updated " + plan.Version + " --ready-event " + name + (plan.RelayWorked ? " --relay-worked" : ""))))
             {
-                DateTime until = DateTime.UtcNow + StartWait;
-                while (!ready.WaitOne(250))
-                {
-                    if (app.HasExited) throw new InvalidOperationException("Version " + plan.Version + " ended at start (exit code " + app.ExitCode + ").");
-                    if (DateTime.UtcNow < until) continue;
-                    app.Kill();
-                    app.WaitForExit(10000);
-                    throw new TimeoutException("Version " + plan.Version + " did not start within " + StartWait.TotalSeconds + " s.");
-                }
+                Func<EventWaitHandle, TimeSpan, bool> reached = (ready, wait) => {
+                    DateTime until = DateTime.UtcNow + wait;
+                    while (!ready.WaitOne(250)) if (app.HasExited || DateTime.UtcNow > until) return false;
+                    return true;
+                };
+                if (reached(up, StartWait) && (reached(works, WorksWait) || app.HasExited && app.ExitCode == 0)) return;
+                if (app.HasExited && app.ExitCode == RelayGivenUp) throw new InvalidOperationException("The relay of version " + plan.Version + " does not work here.");
+                if (app.HasExited) throw new InvalidOperationException("Version " + plan.Version + " ended at start (exit code " + app.ExitCode + ").");
+                app.Kill();
+                app.WaitForExit(10000);
+                throw new TimeoutException("Version " + plan.Version + " did not start in time.");
             }
         }
 
-        // Helper mode. Waits for the app to exit, swaps only the files listed in the verified manifest and starts the new
-        // version. When the swap or that start fails, the previous files go back and the previous version starts again.
+        // Helper mode. Waits for the app to exit, puts program files and relay in place together and starts the new version.
+        // When the swap or that start fails, the previous ones go back and the previous version starts again.
         public static int Apply(string planPath)
         {
             UpdatePlan plan = new JavaScriptSerializer().Deserialize<UpdatePlan>(File.ReadAllText(planPath));
             var storage = new Storage(plan.DataRoot);
             string targetExe = Path.GetFullPath(Path.Combine(plan.Target, ExecutableName));
-            var written = new List<string>();
-            string backup = plan.Staged + ".previous";
+            FileSwap swap = null;
             try
             {
+                List<string> files = ManifestFiles(plan.Staged, new UpdateInfo { version = plan.Version });
+                files.Add("package-manifest.json");
+                swap = new FileSwap(plan.Target, files.Select(file => file.Split('/')[0]));
+                swap.Stage(plan.Staged);
                 try
                 {
                     using (Process app = Process.GetProcessById(plan.WaitPid))
@@ -286,23 +288,7 @@ namespace TeamsRelayWindows
                     if (DateTime.UtcNow > until) throw new TimeoutException("The program is still in use by another process.");
                     Thread.Sleep(250);
                 }
-                List<string> files = ManifestFiles(plan.Staged, new UpdateInfo { version = plan.Version });
-                files.Add("package-manifest.json");
-                foreach (string relative in files)
-                {
-                    string from = SafePath(plan.Staged, relative), to = SafePath(plan.Target, relative);
-                    if (File.Exists(to))
-                    {
-                        string saved = SafePath(backup, relative);
-                        Directory.CreateDirectory(Path.GetDirectoryName(saved));
-                        File.Copy(to, saved, true);
-                    }
-                    written.Add(relative);
-                    Directory.CreateDirectory(Path.GetDirectoryName(to));
-                    Retry(delegate { File.Copy(from, to, true); });
-                }
-                Version now = AssemblyName.GetAssemblyName(targetExe).Version;
-                if (new Version(now.Major, now.Minor, now.Build).ToString() != plan.Version) throw new InvalidDataException("Installed version not confirmed.");
+                swap.Run();
                 storage.Log("update_applied", plan.Version);
                 StartNew(plan);
                 storage.Log("update_confirmed", plan.Version);
@@ -310,17 +296,12 @@ namespace TeamsRelayWindows
                 return 0;
             }
             catch (Exception exception) { storage.Log("update_failed", exception.Message); }
-            foreach (string relative in written)
+            try
             {
-                try
-                {
-                    string to = SafePath(plan.Target, relative), saved = SafePath(backup, relative);
-                    if (File.Exists(saved)) Retry(delegate { File.Copy(saved, to, true); });
-                    else if (File.Exists(to)) File.Delete(to);
-                }
-                catch (Exception exception) { storage.Log("update_restore_failed", relative + ": " + exception.Message); }
+                if (swap != null) swap.Undo();
+                storage.Log("update_restored", "program and relay of before are back");
             }
-            if (written.Count > 0) storage.Log("update_restored", "previous files are back");
+            catch (Exception exception) { storage.Log("update_restore_failed", exception.Message); }
             try { Process.Start(Restart(plan, "--update-failed " + plan.Version)).Dispose(); }
             catch (Exception exception) { storage.Log("update_restart_failed", exception.Message); }
             return 1;

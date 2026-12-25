@@ -56,12 +56,13 @@ public static class TrayTests
     // A package as tools/package.ps1 makes it, around this build's own executable
     static string Package(string root, string commit)
     {
+        if (Directory.Exists(Path.Combine(root, "package"))) Directory.Delete(Path.Combine(root, "package"), true);
         string staged = Path.Combine(root, "package");
-        Directory.CreateDirectory(staged);
+        Directory.CreateDirectory(Path.Combine(staged, "relay", "dist"));
         File.Copy(typeof(Updater).Assembly.Location, Path.Combine(staged, Updater.ExecutableName));
-        File.WriteAllText(Path.Combine(staged, "README.txt"), "x");
+        foreach (string name in new[] { "README.txt", "relay/node.exe", "relay/dist/relay.cjs" }) File.WriteAllText(Path.Combine(staged, name), "x");
         var files = new List<object>();
-        foreach (string name in new[] { Updater.ExecutableName, "README.txt" })
+        foreach (string name in new[] { Updater.ExecutableName, "README.txt", "relay/node.exe", "relay/dist/relay.cjs" })
             files.Add(new Dictionary<string, object> { { "path", name }, { "bytes", new FileInfo(Path.Combine(staged, name)).Length }, { "sha256", Updater.Sha256(Path.Combine(staged, name)) } });
         File.WriteAllText(Path.Combine(staged, "package-manifest.json"), new JavaScriptSerializer().Serialize(new Dictionary<string, object> { { "version", Updater.Current.ToString(3) }, { "commit", commit }, { "files", files } }));
         return staged;
@@ -189,13 +190,13 @@ public static class TrayTests
             InFolder(root => {
                 var environment = new Dictionary<string, string>();
                 Func<string, string> get = key => environment.ContainsKey(key) ? environment[key] : null;
-                Equal(Path.Combine(root, "state"), RelayFolder.StateDir(root, get));
+                Equal(Path.Combine(root, "state"), DataFolder.StateDir(root, get));
                 File.WriteAllText(Path.Combine(root, "relay.env"), "INSTANCE=2\nSTATE_DIR=\n");
-                Equal(Path.Combine(root, "state-2"), RelayFolder.StateDir(root, get));
+                Equal(Path.Combine(root, "state-2"), DataFolder.StateDir(root, get));
                 File.WriteAllText(Path.Combine(root, "relay.env"), "INSTANCE=2\nSTATE_DIR=D:\\relay\n");
-                Equal("D:\\relay", RelayFolder.StateDir(root, get));
+                Equal("D:\\relay", DataFolder.StateDir(root, get));
                 environment["STATE_DIR"] = "mine";
-                Equal(Path.Combine(root, "mine"), RelayFolder.StateDir(root, get));
+                Equal(Path.Combine(root, "mine"), DataFolder.StateDir(root, get));
             });
         });
         Check("the lock of a running relay is seen", delegate {
@@ -213,27 +214,82 @@ public static class TrayTests
                 Equal(0, RelayLock.Holder(root, DateTime.UtcNow, alive));
             });
         });
-        Check("what the relay folder lacks is said", delegate {
+        Check("what the folders lack is said", delegate {
             InFolder(root => {
-                Equal(true, RelayFolder.Problem("").Length > 0);
-                Equal(true, RelayFolder.Problem(Path.Combine(root, "none")).Contains("not found"));
-                Equal(true, RelayFolder.Problem(root).Contains("relay.cjs"));
-                Directory.CreateDirectory(Path.Combine(root, "dist"));
-                File.WriteAllText(Path.Combine(root, "dist", "relay.cjs"), "");
-                Equal("", RelayFolder.Problem(root));
+                Equal(true, DataFolder.Problem(Path.Combine(root, "none")).Contains("not found"));
+                Equal(true, DataFolder.Problem(root).Contains("relay.env"));
+                File.WriteAllText(Path.Combine(root, "relay.env"), "");
+                Equal("", DataFolder.Problem(root));
+                var package = new RelayPackage(root);
+                Equal(true, package.Problem().Contains("node.exe"));
+                Directory.CreateDirectory(package.EngineDir);
+                File.WriteAllText(package.Node, "");
+                Equal(true, package.Problem().Contains("relay.cjs"));
+                File.WriteAllText(package.Script, "");
+                Equal("", package.Problem());
             });
         });
-        Check("Node is found in PATH, then in the user's own folder", delegate {
+        Check("an update waits for the end of a call", delegate {
+            RelayStatus status = RelayStatus.Parse("{\"v\":1,\"state\":\"connected\",\"busy\":true,\"at\":\"2026-12-25T09:00:00Z\"}");
+            Equal(true, status.Busy);
+            Equal(false, RelayStatus.Parse("{\"v\":1,\"state\":\"connected\",\"busy\":\"true\",\"at\":\"2026-12-25T09:00:00Z\"}").Busy);
+            Equal(true, RelayView.From(Running(status, 60), Now).Busy);
+            // the word of a relay that no longer answers, or of the run before, holds nothing up
+            Equal(false, RelayView.From(Running(status, 600), Now.AddMinutes(3)).Busy);
+            Equal(false, RelayView.From(Running(status, -5), Now).Busy);
+        });
+        Check("a new version stays only with a relay that works", delegate {
+            Func<HostFacts, int, Verdict> judge = (facts, seconds) => new Probation(Now.AddSeconds(-seconds)).Judge(RelayView.From(facts, Now), Now);
+            Equal(Verdict.Good, judge(Running(Status("connected", 5), 60), 60));
+            Equal(Verdict.Good, judge(Running(Status("signin", 5), 60), 60));
+            Equal(Verdict.Good, judge(Running(Status("offline", 5), 60), 60));
+            Equal(Verdict.Good, judge(new HostFacts { Phase = HostPhase.OtherRelay, OtherPid = 7 }, 5));
+            Equal(Verdict.Wait, judge(new HostFacts { Phase = HostPhase.Stopped }, 1));
+            Equal(Verdict.Wait, judge(Running(null, 60), 60));
+            Equal(Verdict.Wait, judge(Running(Status("connecting", 5), 200), 200));
+            Equal(Verdict.Bad, judge(Running(Status("connecting", 5), 301), 301));
+            Equal(Verdict.Bad, judge(new HostFacts { Phase = HostPhase.Waiting, Failures = 3 }, 10));
+            Equal(Verdict.Wait, judge(new HostFacts { Phase = HostPhase.Waiting, Failures = 2 }, 10));
+            Equal(Verdict.Bad, judge(new HostFacts { Phase = HostPhase.Unusable, Problem = "x" }, 1));
+            var lasting = new Probation(Now);
+            RelayView failed = RelayView.From(Running(Status("failed", 5), 60), Now);
+            Equal(Verdict.Wait, lasting.Judge(failed, Now)); Equal(Verdict.Wait, lasting.Judge(failed, Now.AddSeconds(29))); Equal(Verdict.Bad, lasting.Judge(failed, Now.AddSeconds(30)));
+        });
+        Check("program files and relay change and go back together", delegate {
             InFolder(root => {
-                string own = Path.Combine(root, "Programs", "nodejs"), inPath = Path.Combine(root, "path dir");
-                Directory.CreateDirectory(own); Directory.CreateDirectory(inPath);
-                File.WriteAllText(Path.Combine(own, "node.exe"), "");
-                var environment = new Dictionary<string, string> { { "PATH", ";relative;bad|dir;\"" + inPath + "\"" }, { "LOCALAPPDATA", root } };
-                Func<string, string> get = key => environment.ContainsKey(key) ? environment[key] : null;
-                Equal(Path.Combine(own, "node.exe"), RelayFolder.FindNode("", get));
-                File.WriteAllText(Path.Combine(inPath, "node.exe"), "");
-                Equal(Path.Combine(inPath, "node.exe"), RelayFolder.FindNode("", get));
-                Equal(null, RelayFolder.FindNode(Path.Combine(root, "gone.exe"), get));
+                string target = Path.Combine(root, "app"), staged = Path.Combine(root, "staged");
+                Func<string> content = () => string.Join(";", Directory.GetFiles(target, "*", SearchOption.AllDirectories).OrderBy(file => file, StringComparer.Ordinal).Select(file => file.Substring(target.Length + 1) + "=" + File.ReadAllText(file)));
+                foreach (string folder in new[] { target, staged }) Directory.CreateDirectory(Path.Combine(folder, "relay", "dist"));
+                File.WriteAllText(Path.Combine(target, "a.exe"), "1"); File.WriteAllText(Path.Combine(target, "mine.txt"), "m");
+                File.WriteAllText(Path.Combine(target, "relay", "dist", "relay.cjs"), "1"); File.WriteAllText(Path.Combine(target, "relay", "gone.txt"), "1");
+                File.WriteAllText(Path.Combine(staged, "a.exe"), "2"); File.WriteAllText(Path.Combine(staged, "b.txt"), "2");
+                File.WriteAllText(Path.Combine(staged, "relay", "dist", "relay.cjs"), "2");
+                string before = content(), after = "a.exe=2;b.txt=2;mine.txt=m;relay\\dist\\relay.cjs=2";
+                var swap = new FileSwap(target, new[] { "a.exe", "b.txt", "relay", "relay" });
+                swap.Stage(staged); swap.Run(); swap.Undo(); FileSwap.Clean(target);
+                Equal(before, content());
+                swap = new FileSwap(target, new[] { "a.exe", "b.txt", "relay" });
+                swap.Stage(staged);
+                // the last rename fails: everything goes back
+                File.Delete(Path.Combine(target, "b.txt.new"));
+                Throws(delegate { swap.Run(); });
+                swap.Undo(); FileSwap.Clean(target);
+                Equal(before, content());
+                swap = new FileSwap(target, new[] { "a.exe", "b.txt", "relay" });
+                swap.Stage(staged); swap.Run(); FileSwap.Clean(target);
+                Equal(after, content());
+            });
+        });
+        Check("a swap cut short gets the relay of its version back", delegate {
+            InFolder(root => {
+                Action<string, string> relay = (name, version) => { Directory.CreateDirectory(Path.Combine(root, name)); File.WriteAllText(Path.Combine(root, name, "version.txt"), version); };
+                relay("relay", "0.2.2"); relay("relay.old", "0.2.1");
+                Equal(false, FileSwap.Heal(root, "0.2.2"));
+                Equal(true, FileSwap.Heal(root, "0.2.1"));
+                Equal("0.2.1", RelayPackage.VersionOf(Path.Combine(root, "relay")));
+                Directory.Delete(Path.Combine(root, "relay"), true); relay("relay.old", "0.2.1");
+                Equal(true, FileSwap.Heal(root, "0.2.1"));
+                Equal(false, FileSwap.Heal(root, "9.9.9"));
             });
         });
         Check("waits grow up to five minutes", delegate {
@@ -252,12 +308,13 @@ public static class TrayTests
         Check("damaged settings do not stop the app", delegate {
             InFolder(root => {
                 var storage = new Storage(root);
-                storage.SaveSettings(new RelaySettings { RelayFolder = "D:\\relay" });
-                Equal("D:\\relay", storage.LoadSettings().RelayFolder);
-                File.WriteAllText(Path.Combine(root, "settings.json"), "{\"RelayFolder\":");
-                Equal("", storage.LoadSettings().RelayFolder);
-                File.WriteAllText(Path.Combine(root, "settings.json"), "{\"RelayFolder\":null}");
-                Equal("", storage.LoadSettings().RelayFolder);
+                storage.SaveSettings(new RelaySettings { DataFolder = "D:\\relay" });
+                Equal(Path.Combine(root, "relay"), storage.DataFolder(new RelaySettings()));
+                Equal("D:\\relay", storage.LoadSettings().DataFolder);
+                File.WriteAllText(Path.Combine(root, "settings.json"), "{\"DataFolder\":");
+                Equal("", storage.LoadSettings().DataFolder);
+                File.WriteAllText(Path.Combine(root, "settings.json"), "{\"DataFolder\":null}");
+                Equal("", storage.LoadSettings().DataFolder);
             });
         });
         Check("every state has its own icon at every taskbar size", delegate {

@@ -1,10 +1,9 @@
 ; Per-user installer of TeamsRelay Windows, compiled by tools/installer.ps1 (Inno Setup 6) from the portable ZIP.
 ; No administrator rights: program in %LOCALAPPDATA%\Programs, uninstaller in HKCU. Settings and logs
-; (%LOCALAPPDATA%\TeamsRelayWindows) and the relay folder are never removed. Command line, besides the standard switches:
+; (%LOCALAPPDATA%\TeamsRelayWindows) and the data of the relay are never removed. Command line, besides the standard switches:
 ;   /MERGETASKS=!startup   does not start the app at sign-in
-;   /RELAYDIR=path         folder of the relay (teams-relay/app); without it the app asks from its menu
-;   /NODE=path             node.exe to use; without it the app looks in PATH and in the usual folders
-;   /DATADIR=path          data folder other than the default one (tests)
+;   /DATAFOLDER=path       folder with relay.env and state of an existing relay; without it the app makes its own
+;   /DATADIR=path          folder of settings and logs other than the default one (tests)
 
 #ifndef AppVersion
   #error AppVersion is required
@@ -61,7 +60,11 @@ en.LaunchApp=Start TeamsRelay Windows
 Name: "startup"; Description: "{cm:StartupTask}"
 
 [Files]
-Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+; packages of the relay that this version no longer has
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\relay"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Comment: "Runs the Teams relay and shows its state"
@@ -74,6 +77,11 @@ Filename: "{app}\{#AppExe}"; Parameters: "{code:DataArgument}"; WorkingDir: "{ap
 Type: files; Name: "{app}\*.exe"
 Type: files; Name: "{app}\*.config"
 Type: files; Name: "{app}\*.txt"
+Type: files; Name: "{app}\*.ps1"
+Type: files; Name: "{app}\*.old"
+Type: files; Name: "{app}\*.new"
+Type: filesandordirs; Name: "{app}\relay"
+Type: filesandordirs; Name: "{app}\relay.*"
 Type: files; Name: "{app}\package-manifest.json"
 Type: dirifempty; Name: "{app}"
 Type: filesandordirs; Name: "{localappdata}\TeamsRelayWindows\Updates"
@@ -129,7 +137,7 @@ var
 begin
   if CurStep <> ssPostInstall then Exit;
   if WizardIsTaskSelected('startup') then Startup := 'on' else Startup := 'off';
-  if not Exec(ExpandConstant('{app}\{#AppExe}'), '--install-settings --startup ' + Startup + Quoted('--relay-dir', ExpandConstant('{param:RELAYDIR|}')) + Quoted('--node', ExpandConstant('{param:NODE|}')) + DataArgument(''), '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+  if not Exec(ExpandConstant('{app}\{#AppExe}'), '--install-settings --startup ' + Startup + Quoted('--data-folder', ExpandConstant('{param:DATAFOLDER|}')) + DataArgument(''), '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
     SuppressibleMsgBox(CustomMessage('SettingsFailed'), mbError, MB_OK, IDOK);
   // a silent setup over a running copy leaves it running; the wizard asks on its last page
   if WasRunning and WizardSilent then

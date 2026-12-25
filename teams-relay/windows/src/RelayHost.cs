@@ -22,6 +22,7 @@ namespace TeamsRelayWindows
         static readonly TimeSpan ResumeGrace = TimeSpan.FromSeconds(90);
 
         readonly Storage storage;
+        readonly RelayPackage package;
         readonly Queue<Action> actions = new Queue<Action>();
         readonly AutoResetEvent wake = new AutoResetEvent(false);
         readonly ManualResetEvent ended = new ManualResetEvent(false);
@@ -31,18 +32,18 @@ namespace TeamsRelayWindows
 
         OwnedProcess relay, login;
         HostPhase phase = HostPhase.Stopped;
-        string problem = "", notice = "", stateDir = "", engine = "";
+        string folder = "", problem = "", notice = "", stateDir = "", engine = "";
         int failures, exitCode, otherPid;
-        DateTime started, retry, grace, lastStep = DateTime.UtcNow, otherSeen;
+        DateTime started, retry, grace, setupAgain, lastStep = DateTime.UtcNow, otherSeen;
         RelayStatus status;
-        RelaySettings settings = new RelaySettings();
 
         public HostFacts Facts { get { return facts; } }
         public WaitHandle Ended { get { return ended; } }
 
-        public RelayHost(Storage storage)
+        public RelayHost(Storage storage, RelayPackage package)
         {
             this.storage = storage;
+            this.package = package;
             thread = new Thread(Run) { IsBackground = true, Name = "relay" };
         }
 
@@ -113,8 +114,8 @@ namespace TeamsRelayWindows
         // settings.json and the engine change through the menu, or by hand before a restart
         void Load()
         {
-            settings = storage.LoadSettings();
-            engine = settings.RelayFolder.Length > 0 ? EnvFile.Read(RelayFolder.EnvPath(settings.RelayFolder), EnvFile.EngineKey) ?? "" : "";
+            folder = storage.DataFolder(storage.LoadSettings());
+            engine = EnvFile.Read(DataFolder.EnvPath(folder), EnvFile.EngineKey) ?? "";
         }
 
         void Publish()
@@ -155,12 +156,10 @@ namespace TeamsRelayWindows
                 phase = HostPhase.Waiting;
                 storage.Log("relay_exited", "code=" + exitCode + " after=" + (int)(now - started).TotalSeconds + "s next_in=" + Backoff(failures).TotalSeconds + "s");
             }
-            problem = RelayFolder.Problem(settings.RelayFolder);
-            string node = problem.Length > 0 ? null : RelayFolder.FindNode(settings.NodePath, Environment.GetEnvironmentVariable);
-            if (problem.Length == 0 && node == null) problem = "Node.js not found: install Node 24 or set NodePath in " + Path.Combine(storage.Root, "settings.json");
+            problem = package.Problem();
+            if (problem.Length == 0) problem = Prepare();
             if (problem.Length > 0) { phase = HostPhase.Unusable; return; }
             if (now < retry) return;
-            stateDir = RelayFolder.StateDir(settings.RelayFolder, Environment.GetEnvironmentVariable);
             int holder = RelayLock.Holder(stateDir, now, RelayLock.Alive);
             if (holder != 0)
             {
@@ -174,41 +173,67 @@ namespace TeamsRelayWindows
             }
             if (now - otherSeen < LockFree) return;
             // its own process holds the lock, and with it the state folder, from here on
-            relay = Launch(node, settings.RelayFolder, RelayFolder.Script);
+            relay = Launch(package.Script, "", storage.Output.Write);
             started = now;
             phase = HostPhase.Running;
             storage.Log("relay_started", "pid=" + relay.Process.Id);
         }
 
+        // The data folder ready for a start, or what is wrong with it. The folder of this app is made here, and a folder
+        // without push keys and API token gets them from the relay's own setup script, which prints the token: not logged.
+        string Prepare()
+        {
+            if (folder == storage.DefaultDataFolder && !File.Exists(DataFolder.EnvPath(folder)))
+            {
+                Directory.CreateDirectory(folder);
+                File.Copy(package.EnvExample, DataFolder.EnvPath(folder));
+                storage.Log("data_folder_made", folder);
+            }
+            string wrong = DataFolder.Problem(folder);
+            if (wrong.Length > 0) return wrong;
+            stateDir = DataFolder.StateDir(folder, Environment.GetEnvironmentVariable);
+            if (File.Exists(Path.Combine(stateDir, "token"))) return "";
+            string failed = "The data folder could not be set up: " + folder;
+            if (DateTime.UtcNow < setupAgain) return failed;
+            setupAgain = DateTime.UtcNow.AddMinutes(1);
+            using (OwnedProcess setup = Launch(package.SetupScript, "", delegate { }))
+            {
+                if (!setup.Process.WaitForExit(60000) || setup.Process.ExitCode != 0) return failed;
+                storage.Log("data_folder_set_up", folder);
+            }
+            return "";
+        }
+
         void BeginSignIn()
         {
             if (login != null) return;
-            string node = RelayFolder.FindNode(settings.NodePath, Environment.GetEnvironmentVariable);
-            if (RelayFolder.Problem(settings.RelayFolder).Length > 0 || node == null) return;
+            if (package.Problem().Length > 0 || Prepare().Length > 0) return;
             StopAll();
-            login = Launch(node, settings.RelayFolder, RelayFolder.Login);
+            // what "npm run relay:login" runs (app/package.json)
+            login = Launch(package.Script, " login", storage.Output.Write);
             phase = HostPhase.SigningIn;
             storage.Log("sign_in_started", "pid=" + login.Process.Id);
         }
 
         void SetEngine(string value)
         {
-            string folder = settings.RelayFolder;
-            if (RelayFolder.Problem(folder).Length > 0) return;
+            if (DataFolder.Problem(folder).Length > 0) return;
             StopAll();
             StartNow();
-            EnvFile.Set(RelayFolder.EnvPath(folder), EnvFile.EngineKey, value);
+            EnvFile.Set(DataFolder.EnvPath(folder), EnvFile.EngineKey, value);
             storage.Log("engine_set", value);
         }
 
-        OwnedProcess Launch(string node, string folder, string arguments)
+        OwnedProcess Launch(string script, string arguments, Action<string> output)
         {
             // Windows certificate store: on a network that inspects HTTPS the root of its proxy is there, not in Node's own list
-            var start = new ProcessStartInfo { FileName = node, Arguments = "--use-system-ca " + arguments, WorkingDirectory = folder, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
+            var start = new ProcessStartInfo { FileName = package.Node, Arguments = "--use-system-ca \"" + script + "\"" + arguments, WorkingDirectory = folder, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
             start.EnvironmentVariables["NODE_USE_SYSTEM_CA"] = "1";
-            // the process environment wins over relay.env, where the menu writes the engine
+            // the process environment wins over relay.env: the engine is the one the menu wrote there, its executables are
+            // the ones of this version
+            start.EnvironmentVariables[RelayPackage.EngineDirKey] = package.EngineDir;
             start.EnvironmentVariables.Remove(EnvFile.EngineKey);
-            return new OwnedProcess(start, storage.Output.Write);
+            return new OwnedProcess(start, output);
         }
     }
 }

@@ -9,7 +9,6 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("TeamsRelay Windows")]
 [assembly: AssemblyProduct("TeamsRelay Windows")]
-[assembly: AssemblyVersion("0.1.0.0")]
 // without it the compiler of the Framework leaves the 4.0 behaviour on, old TLS versions included
 [assembly: TargetFramework(".NETFramework,Version=v4.8")]
 
@@ -19,6 +18,7 @@ namespace TeamsRelayWindows
     public sealed class UpdateStart
     {
         public string Url = "", Updated = "", Failed = "", ReadyEvent = "", RestartArguments = "";
+        public bool RelayWorked;
     }
 
     public static class Program
@@ -39,7 +39,7 @@ namespace TeamsRelayWindows
             {
                 if (args.Contains("--apply-update")) return Updater.Apply(Option(args, "--apply-update", ""));
                 if (args.Contains("--close-running")) return SingleInstance.CloseRunning(root);
-                if (args.Contains("--install-settings")) return InstallSupport.ApplySettings(root, Option(args, "--startup", "off") == "on", Option(args, "--relay-dir", ""), Option(args, "--node", ""), InstallSupport.Exe);
+                if (args.Contains("--install-settings")) return InstallSupport.ApplySettings(root, Option(args, "--startup", "off") == "on", Option(args, "--data-folder", ""), Option(args, "--engine", ""), InstallSupport.Exe);
                 if (args.Contains("--uninstall-cleanup")) { InstallSupport.RemoveStartupFor(InstallSupport.Exe); return 0; }
             }
             catch (Exception exception)
@@ -62,7 +62,7 @@ namespace TeamsRelayWindows
                 if (args.Contains("--data-dir")) restart.Add("--data-dir \"" + root + "\"");
                 string url = Option(args, "--update-url", Updater.DefaultUrl);
                 if (args.Contains("--update-url")) restart.Add("--update-url \"" + url + "\"");
-                var start = new UpdateStart { Url = url, Updated = Option(args, "--updated", ""), Failed = Option(args, "--update-failed", ""), ReadyEvent = Option(args, "--ready-event", ""), RestartArguments = string.Join(" ", restart) };
+                var start = new UpdateStart { Url = url, Updated = Option(args, "--updated", ""), Failed = Option(args, "--update-failed", ""), ReadyEvent = Option(args, "--ready-event", ""), RelayWorked = args.Contains("--relay-worked"), RestartArguments = string.Join(" ", restart) };
                 AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs failure) { storage.Log("crash", failure.ExceptionObject.ToString()); };
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs failure) { storage.Log("ui_error", failure.Exception.ToString()); };
@@ -70,9 +70,12 @@ namespace TeamsRelayWindows
                 Application.SetCompatibleTextRenderingDefault(false);
                 SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
                 storage.Log("start", "version=" + Updater.Current.ToString(3));
-                using (var tray = new Tray(storage, instance, start)) Application.Run(tray);
-                storage.Log("exit", "");
-                return 0;
+                using (var tray = new Tray(storage, instance, start))
+                {
+                    Application.Run(tray);
+                    storage.Log("exit", "");
+                    return tray.ExitCode;
+                }
             }
         }
     }

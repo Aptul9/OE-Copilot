@@ -30,27 +30,34 @@ namespace TeamsRelayWindows
         readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer { Interval = 5000 };
         readonly BalloonGate balloons = new BalloonGate();
         readonly HttpClient http = Updater.Client();
-        readonly MenuItem state, detail, signIn, restart, check, fallback, folder;
+        readonly MenuItem state, detail, signIn, restart, check, fallback;
         RelayView view = new RelayView();
-        string iconShown = "", logged = "";
-        bool updating, exiting, ready;
+        readonly DateTime opened = DateTime.UtcNow;
+        Probation probation;
+        string iconShown = "", logged = "", checkText = CheckLabel;
+        bool updating, exiting, ready, postponed;
+
+        public int ExitCode { get; private set; }
 
         public Tray(Storage storage, SingleInstance instance, UpdateStart update)
         {
             this.storage = storage;
             this.instance = instance;
             this.update = update;
-            host = new RelayHost(storage);
+            string program = Path.GetDirectoryName(InstallSupport.Exe);
+            // not while an update is on trial: its helper still needs what lies beside
+            if (update.Updated.Length == 0 && FileSwap.Heal(program, Updater.Current.ToString(3))) storage.Log("relay_healed", "an update was cut short");
+            if (update.RelayWorked) probation = new Probation(DateTime.UtcNow);
+            host = new RelayHost(storage, new RelayPackage(program));
             state = new MenuItem { Enabled = false };
             detail = new MenuItem { Enabled = false };
             signIn = new MenuItem("Sign in...", delegate { host.SignIn(); });
             restart = new MenuItem("Restart", delegate { host.Restart(); });
             check = new MenuItem(CheckLabel, async delegate { await CheckForUpdate(true); });
             fallback = new MenuItem("Use Node fallback", delegate { host.UseFallback(!view.Fallback); });
-            folder = new MenuItem("Choose relay folder...", delegate { ChooseFolder(); });
             var menu = new ContextMenu(new[] {
                 state, detail, new MenuItem("-"),
-                folder, signIn, restart, check, fallback, new MenuItem("-"),
+                signIn, restart, check, fallback, new MenuItem("Choose data folder...", delegate { ChooseFolder(); }), new MenuItem("-"),
                 new MenuItem("Open teams.everbright.it", delegate { Open(Site, ""); }),
                 new MenuItem("Open log", delegate { Open("notepad.exe", "\"" + storage.Output.FilePath + "\""); }), new MenuItem("-"),
                 new MenuItem("Exit", delegate { Exit(); })
@@ -65,12 +72,12 @@ namespace TeamsRelayWindows
                 RelaySettings settings = storage.LoadSettings();
                 settings.RefusedVersion = update.Failed;
                 storage.SaveSettings(settings);
-                check.Text = "Update to " + update.Failed + " failed, try again";
+                checkText = "Update to " + update.Failed + " failed, try again";
             }
             timer.Tick += delegate { Tick(); };
             timer.Start();
             updateTimer.Tick += async delegate { updateTimer.Interval = (int)Updater.CheckEvery.TotalMilliseconds; await CheckForUpdate(false); };
-            updateTimer.Start();
+            if (probation == null) updateTimer.Start();
             SystemEvents.SessionEnding += SessionEnding;
             host.Start();
         }
@@ -83,8 +90,8 @@ namespace TeamsRelayWindows
             if (!ready)
             {
                 ready = true;
-                EventWaitHandle waiting;
-                if (update.ReadyEvent.Length > 0 && EventWaitHandle.TryOpenExisting(update.ReadyEvent, out waiting)) using (waiting) waiting.Set();
+                Tell("");
+                if (probation == null) Tell(Updater.WorksSuffix);
             }
             if (host.Ended.WaitOne(0)) { ExitThread(); return; }
             if (instance.Exit.WaitOne(0)) Exit();
@@ -92,7 +99,28 @@ namespace TeamsRelayWindows
             view = RelayView.From(host.Facts, DateTime.UtcNow);
             ShowState();
             if (logged != view.Title) { logged = view.Title; storage.Log("state", view.Title); }
-            if (!exiting && balloons.Needed(view)) Balloon();
+            if (postponed && !view.Busy && !view.SigningIn) { postponed = false; updateTimer.Interval = 10000; }
+            if (probation != null && !exiting) Try();
+            if (probation == null && !exiting && balloons.Needed(view)) Balloon();
+        }
+
+        // The helper of the update waits for these
+        void Tell(string suffix)
+        {
+            EventWaitHandle waiting;
+            if (update.ReadyEvent.Length > 0 && EventWaitHandle.TryOpenExisting(update.ReadyEvent + suffix, out waiting)) using (waiting) waiting.Set();
+        }
+
+        // A new version whose relay does not work leaves its place to the one before
+        void Try()
+        {
+            Verdict verdict = probation.Judge(view, DateTime.UtcNow);
+            if (verdict == Verdict.Wait) return;
+            probation = null;
+            if (verdict == Verdict.Good) { Tell(Updater.WorksSuffix); updateTimer.Start(); return; }
+            storage.Log("update_relay_failed", view.Title + ": " + view.Detail);
+            ExitCode = Updater.RelayGivenUp;
+            Exit();
         }
 
         void Balloon()
@@ -115,12 +143,17 @@ namespace TeamsRelayWindows
             Set(state, Short(Title, 80).Replace("&", "&&"));
             Set(detail, Short(view.Detail, 110).Replace("&", "&&"));
             detail.Visible = !exiting && view.Detail.Length > 0;
-            folder.Visible = view.NeedsFolder;
-            signIn.Enabled = !exiting && !view.NeedsFolder && !view.OtherRelay && !view.SigningIn;
-            restart.Enabled = !exiting && !view.NeedsFolder;
+            signIn.Enabled = !exiting && !view.Unusable && !view.OtherRelay && !view.SigningIn;
+            restart.Enabled = !exiting;
             fallback.Enabled = signIn.Enabled;
             fallback.Checked = view.Fallback;
-            check.Enabled = !updating && !exiting;
+            ShowCheck();
+        }
+
+        void ShowCheck()
+        {
+            Set(check, view.Busy && !postponed ? CheckLabel + " (not during a call)" : checkText);
+            check.Enabled = !updating && !exiting && !view.Busy;
         }
 
         void ShowState()
@@ -167,11 +200,13 @@ namespace TeamsRelayWindows
 
         void ChooseFolder()
         {
-            using (var dialog = new FolderBrowserDialog { Description = "Folder of the relay (teams-relay\\app, with dist\\relay.cjs in it)", ShowNewFolderButton = false })
+            using (var dialog = new FolderBrowserDialog { Description = "Data folder of the relay: the one with relay.env and state in it", ShowNewFolderButton = false })
             {
                 if (dialog.ShowDialog() != DialogResult.OK) return;
+                string wrong = DataFolder.Problem(dialog.SelectedPath);
+                if (wrong.Length > 0) { MessageBox.Show(wrong + ".", "TeamsRelay", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
                 RelaySettings settings = storage.LoadSettings();
-                settings.RelayFolder = dialog.SelectedPath;
+                settings.DataFolder = dialog.SelectedPath;
                 storage.SaveSettings(settings);
                 host.Restart();
             }
@@ -185,30 +220,45 @@ namespace TeamsRelayWindows
             host.End();
         }
 
-        // Looked for at start and every 4 hours, installed by itself; never while a person is signing in. A version that did
-        // not start here before is installed again only from the menu.
+        // Until the call or the sign-in is over: nobody is told, the menu shows what the update waits for
+        bool Postpone(string version)
+        {
+            if (!view.Busy && !view.SigningIn) return false;
+            storage.Log("update_postponed", version);
+            checkText = "Update to " + version + " waits for the end of the " + (view.Busy ? "call" : "sign-in");
+            postponed = true;
+            return true;
+        }
+
+        // Looked for at start and every 4 hours, installed by itself; never during a call or a sign-in, and by itself not
+        // before the relay has said how it is, which the new version is then measured by. A version that did not work here is
+        // installed again only from the menu.
         async Task CheckForUpdate(bool asked)
         {
-            if (updating || exiting) return;
+            if (updating || exiting || probation != null) return;
+            if (!asked && view.State == TrayState.Connecting && DateTime.UtcNow - opened < Probation.Longest) { updateTimer.Interval = 5000; return; }
             updating = true;
             string found = "";
             try
             {
                 string work = Path.Combine(storage.Root, "Updates");
                 Uri url = Updater.CheckUrl(update.Url);
+                string target = Path.GetDirectoryName(InstallSupport.Exe);
                 Updater.Clean(work);
+                FileSwap.Clean(target);
                 UpdateInfo info;
                 using (var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30))) info = await Updater.Fetch(http, url, cancel.Token);
-                if (!Updater.IsNewer(info, Updater.Current)) { check.Text = CheckLabel + " (" + Updater.Current.ToString(3) + " is the latest, " + DateTime.Now.ToString("HH:mm") + ")"; return; }
+                if (!Updater.IsNewer(info, Updater.Current)) { checkText = CheckLabel + " (" + Updater.Current.ToString(3) + " is the latest, " + DateTime.Now.ToString("HH:mm") + ")"; return; }
                 found = info.version;
                 if (!asked && storage.LoadSettings().RefusedVersion == found) return;
-                if (view.SigningIn) { check.Text = "Update to " + found; updateTimer.Interval = 5 * 60 * 1000; return; }
-                string target = Path.GetDirectoryName(InstallSupport.Exe);
+                if (Postpone(found)) return;
                 if (!Updater.CanWrite(target)) throw new UnauthorizedAccessException("The program folder cannot be written: " + target);
                 storage.Log("update_started", found);
-                check.Text = "Updating to " + found + "...";
+                checkText = "Updating to " + found + "...";
                 string staged = await Updater.Prepare(http, url, info, work, CancellationToken.None);
-                var plan = new UpdatePlan { Staged = staged, Target = target, WaitPid = Process.GetCurrentProcess().Id, DataRoot = storage.Root, Version = found, RestartArguments = update.RestartArguments };
+                // a call can start during the download
+                if (Postpone(found)) return;
+                var plan = new UpdatePlan { Staged = staged, Target = target, WaitPid = Process.GetCurrentProcess().Id, DataRoot = storage.Root, Version = found, RestartArguments = update.RestartArguments, RelayWorked = view.State != TrayState.Failed };
                 Process.Start(Updater.Launch(plan, work)).Dispose();
                 storage.Log("update_restarting", found);
                 Exit();
@@ -217,9 +267,9 @@ namespace TeamsRelayWindows
             {
                 // the inner error names the proxy or certificate trouble, the outer one only says that the request failed
                 storage.Log(found.Length > 0 ? "update_failed" : "update_check_failed", exception.GetBaseException().Message);
-                check.Text = found.Length > 0 ? "Update to " + found + " failed, try again" : CheckLabel + " (last check failed, " + DateTime.Now.ToString("HH:mm") + ")";
+                checkText = found.Length > 0 ? "Update to " + found + " failed, try again" : CheckLabel + " (last check failed, " + DateTime.Now.ToString("HH:mm") + ")";
             }
-            finally { updating = false; check.Enabled = !exiting; }
+            finally { updating = false; ShowCheck(); }
         }
 
         protected override void Dispose(bool disposing)

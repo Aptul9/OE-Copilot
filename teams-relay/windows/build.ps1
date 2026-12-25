@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Test,[string]$SourceDir,[string]$OutputDir)
+param([switch]$Test,[int]$BuildNumber=0,[string]$SourceDir,[string]$OutputDir)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -14,10 +14,14 @@ $references = @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.W
 $common = @('/nologo', '/warn:4', '/warnaserror+', '/optimize+', '/platform:x64', '/langversion:5')
 $common += $references | ForEach-Object { "/reference:$_" }
 $resources = Get-ChildItem $icons -Filter '*.ico' | Where-Object Name -ne 'app.ico' | ForEach-Object { "/resource:$($_.FullName),TeamsRelayWindows.$($_.Name)" }
+# version.txt has the first two numbers; the third is the number of the CI run, 0 for a build by hand
+$version = Join-Path $output 'Version.cs'
+Set-Content $version "[assembly: System.Reflection.AssemblyVersion(`"$((Get-Content (Join-Path $root 'version.txt') -Raw).Trim()).$BuildNumber.0`")]"
 $sources = Get-ChildItem $src -Filter '*.cs' | Sort-Object Name | Select-Object -ExpandProperty FullName
 $exe = Join-Path $output 'TeamsRelay.Windows.exe'
-& $compiler @common /target:winexe "/out:$exe" "/win32icon:$icons\app.ico" "/win32manifest:$src\app.manifest" @resources @sources
+& $compiler @common /target:winexe "/out:$exe" "/win32icon:$icons\app.ico" "/win32manifest:$src\app.manifest" @resources $version @sources
 if ($LASTEXITCODE -ne 0) { throw 'Application compilation failed.' }
+Remove-Item $version
 Copy-Item (Join-Path $src 'App.config') "$exe.config"
 if ($Test) {
     & $compiler @common /target:exe "/out:$output\TeamsRelay.Windows.Tests.exe" "/reference:$exe" (Join-Path $root 'tests\TrayTests.cs')

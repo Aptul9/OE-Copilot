@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$OutputDirectory=(Join-Path (Split-Path $PSScriptRoot -Parent) 'artifacts\release'),
-    [string]$Compiler=''
+    [string]$Compiler='',
+    [string]$Icon=(Join-Path (Split-Path $PSScriptRoot -Parent) 'bin\icons\app.ico')
 )
 # TeamsRelay-Windows-x64-Setup.exe from the ZIP in OutputDirectory (tools/package.ps1), so that the installer carries
 # exactly the files of the ZIP. It is added to TeamsRelay-Windows-x64.json as "setup" and to SHA256SUMS.txt.
@@ -22,7 +23,7 @@ $meta=Get-Content $metaPath -Raw|ConvertFrom-Json
 if((Get-FileHash $archive).Hash.ToLowerInvariant() -ne $meta.sha256){throw 'ZIP does not match its JSON.'}
 $payload=Join-Path $OutputDirectory ('payload-'+[guid]::NewGuid().ToString('N'))
 [IO.Compression.ZipFile]::ExtractToDirectory($archive,$payload)
-& $Compiler /Q "/DAppVersion=$($meta.version)" "/DPayloadDir=$payload" "/DIconFile=$(Join-Path $root 'bin\icons\app.ico')" "/O$OutputDirectory" (Join-Path $root 'installer\TeamsRelay.iss')
+& $Compiler /Q "/DAppVersion=$($meta.version)" "/DPayloadDir=$payload" "/DIconFile=$Icon" "/O$OutputDirectory" (Join-Path $root 'installer\TeamsRelay.iss')
 if($LASTEXITCODE -ne 0){throw "Inno Setup compiler failed ($LASTEXITCODE)."}
 Remove-Item $payload -Recurse -Force
 

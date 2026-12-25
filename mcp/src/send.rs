@@ -1,6 +1,7 @@
 //! Mail writes on Outlook: send, reply, forward, drafts, manage.
 
-use crate::html::{format_body_for_html, looks_like_html};
+use crate::approval::{Draft, SentCopy};
+use crate::html::{format_body_for_html, html_to_markdown, looks_like_html};
 use crate::js::{Obj, encode_uri_component as q, string};
 use crate::outlook::Outlook;
 use crate::{Error, Result};
@@ -326,11 +327,73 @@ pub async fn send_email(o: &Outlook, account: &str, opt: &SendOptions) -> Result
     Ok(result("sent", None))
 }
 
+/// Where the quoted original starts in an HTML body.
+static QUOTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)<div id="appendonsend"></div>|<hr[^>]*>\s*<div[^>]*id="(?:x_)?divRplyFwdMsg"|<div[^>]*id="(?:x_)?divRplyFwdMsg""#).expect("fixed")
+});
+
+/// A body as (what the author wrote as text, whether a quoted original follows, the body as stored).
+fn author_text(body: Option<&Value>) -> (String, bool, String) {
+    let field = |k: &str| body.and_then(|b| b.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
+    let raw = field("Content");
+    if !field("ContentType").eq_ignore_ascii_case("html") {
+        return (raw.clone(), false, raw);
+    }
+    let at = QUOTE.find(&raw).map(|m| m.start());
+    (html_to_markdown(&raw[..at.unwrap_or(raw.len())]), at.is_some(), raw)
+}
+
+/// A draft as Outlook holds it, for the approval form (approval.rs).
+pub async fn shown(o: &Outlook, account: &str, id: &str) -> Result<Draft> {
+    let fields = "IsDraft,Subject,Body,ToRecipients,CcRecipients,BccRecipients,ReplyTo,InternetMessageId";
+    let d = o.get(account, &format!("me/messages/{}?$select={fields}", q(id))).await?;
+    if !crate::js::truthy_opt(d.get("IsDraft")) {
+        return Err(Error::comm("NOT_FOUND", "Message is not a draft: it may have been sent already"));
+    }
+    let files = crate::mail::list_attachments(o, account, id).await?.iter().map(|f| string(f.get("Name"))).collect();
+    let (text, quoted, raw) = author_text(d.get("Body"));
+    let people = |k: &str| addr_list(&list(d.get(k)));
+    let plain = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    Ok(Draft {
+        subject: plain("Subject"),
+        to: people("ToRecipients"),
+        cc: people("CcRecipients"),
+        bcc: people("BccRecipients"),
+        reply_to: people("ReplyTo"),
+        text,
+        quoted,
+        files,
+        raw,
+        internet_id: plain("InternetMessageId"),
+    })
+}
+
+/// The message with this Message-ID in Sent, None while Outlook has not filed it.
+pub async fn sent_copy(o: &Outlook, account: &str, internet_id: &str) -> Result<Option<SentCopy>> {
+    if internet_id.is_empty() {
+        return Ok(None);
+    }
+    let filter = q(&format!("InternetMessageId eq '{}'", internet_id.replace('\'', "''")));
+    let fields = "Id,InternetMessageId,ConversationId,SentDateTime,Subject,Body,ToRecipients,CcRecipients,BccRecipients";
+    let r = o.get(account, &format!("me/MailFolders/SentItems/messages?$top=1&$select={fields}&$filter={filter}")).await?;
+    let same = |m: &&Value| m.get("InternetMessageId").and_then(Value::as_str) == Some(internet_id);
+    let Some(m) = r.pointer("/value/0").filter(same) else { return Ok(None) };
+    let people = |k: &str| addr_list(&list(m.get(k)));
+    let plain = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    Ok(Some(SentCopy {
+        id: plain("Id"),
+        thread: plain("ConversationId"),
+        at: m.get("SentDateTime").and_then(Value::as_str).map(String::from),
+        subject: plain("Subject"),
+        to: people("ToRecipients"),
+        cc: people("CcRecipients"),
+        bcc: people("BccRecipients"),
+        text: author_text(m.get("Body")).0,
+    }))
+}
+
 /// New author text over an existing draft body; the quoted original and the HTML head survive.
 pub fn replace_draft_body(body: Option<&Value>, text: &str) -> Value {
-    static QUOTE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)<div id="appendonsend"></div>|<hr[^>]*>\s*<div[^>]*id="(?:x_)?divRplyFwdMsg"|<div[^>]*id="(?:x_)?divRplyFwdMsg""#).expect("fixed")
-    });
     static BODY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<body[^>]*>").expect("fixed"));
     let html = match body.and_then(|b| b.get("Content")) {
         None | Some(Value::Null) => String::new(),

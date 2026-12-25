@@ -44,6 +44,7 @@ A result is `{account_id, provider, data}`. A failure is `{code, message}` with 
 | `OWNERSHIP_REQUIRED` | Only your own messages can be changed | Leave it |
 | `NOT_FOUND`, `NO_FILE` | The item or its file is gone | Tell the user |
 | `UNREACHABLE`, `INTERRUPTED` | A backend did not answer | Retry once later |
+| `NOT_APPROVED`, `APPROVAL_*` | The user's form: nothing was sent | `safe-send` skill |
 | `PROVIDER_ERROR` | The provider failed; for a write the outcome is unknown | See below |
 
 After `PROVIDER_ERROR` on a send, reply, forward or chat message, never resend straight away: look first (`email_list` with `folder_id: "sentitems"`, or `chat_read` on the conversation). The message may already have left.

@@ -30,7 +30,9 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 26
+          # fissa: dalla 26.15 Node unisce i pezzi piccoli di un corpo chunked, e le prove di rete-sicura-ostile che li contano non
+          # valgono più. In produzione Node è fissato per digest (web-ts/Dockerfile)
+          node-version: 26.13.1
 
       - name: Generate shared account UI
         run: node shared/sync.mjs

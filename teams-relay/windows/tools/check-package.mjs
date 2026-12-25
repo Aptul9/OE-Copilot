@@ -18,6 +18,14 @@ const PUBLIC_MAIL = /@(example\.(com|org)|my-site\.com|unq\.gbl)|^(appro@openssl
 // 0.x is the version number of a build
 const IPS = /^(0\.|127\.|255\.|10\.0\.0\.0$|172\.16\.0\.0$|192\.168\.0\.0$|22[4-9]\.|23\d\.|\d+\.0\.0\.0$)/;
 
+// Machine code of a program spells an address by chance now and then (t4@8kgu.Hc): short, alone among bytes that are no
+// text, in mixed case. A real one is longer than that, or stands in a text.
+const byChance = (text, hit, at) => {
+  const run = /[\x20-\x7e]*$/.exec(text.slice(Math.max(0, at - 16), at))[0].length + /^[\x20-\x7e]*/.exec(text.slice(at, at + hit.length + 16))[0].length;
+  const end = hit.slice(hit.lastIndexOf(".") + 1);
+  return run < 16 && (hit.length < 9 || (end !== end.toLowerCase() && end !== end.toUpperCase()));
+};
+
 const EVERYWHERE = {
   "private key": /-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\\r|\\n|\s)*[A-Za-z0-9+/]{40}/g,
   "service token": /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{40,}|AKIA[A-Z0-9]{16}|xox[abpr]-[\w-]{20,}|AIza[\w-]{35}|sk-[A-Za-z0-9_-]{32,}|eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{20,})/g,
@@ -55,8 +63,10 @@ for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true 
     // in the files of others a user name alone can be a city: only as part of a path
     for (const word of own) if (others && word === user ? low.includes(`users\\${word}`) || low.includes(`users/${word}`) : low.includes(word)) found.push({ file: name, what: "own name", text: word });
     for (const [what, pattern] of Object.entries(others ? EVERYWHERE : { ...EVERYWHERE, ...OURS })) {
-      for (const [hit] of text.matchAll(pattern)) {
+      for (const match of text.matchAll(pattern)) {
+        const [hit] = match;
         if ((what === "mail address" && PUBLIC_MAIL.test(hit)) || (what === "network address" && IPS.test(hit))) continue;
+        if (what === "mail address" && /\.(exe|dll|node)$/.test(name) && byChance(text, hit, match.index)) continue;
         found.push({ file: name, what, text: /key|token|secret/.test(what) ? `${hit.slice(0, 12)}...` : hit });
       }
     }

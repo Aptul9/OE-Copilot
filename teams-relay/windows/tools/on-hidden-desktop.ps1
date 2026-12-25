@@ -12,6 +12,8 @@ Add-Type -Namespace Hidden -Name Native -MemberDefinition @"
 [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
 [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool CreateProcess(string file,string command,IntPtr process,IntPtr thread,bool inherit,int flags,IntPtr environment,string folder,ref Startup startup,out Started started);
 [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+[DllImport("kernel32.dll")] public static extern uint WaitForSingleObject(IntPtr handle,uint milliseconds);
+[DllImport("kernel32.dll")] public static extern bool GetExitCodeProcess(IntPtr handle,out uint code);
 "@
 $name='teamsrelay-tests-'+[guid]::NewGuid().ToString('N').Substring(0,6)
 $output=Join-Path ([IO.Path]::GetTempPath()) "$name.txt"
@@ -24,12 +26,12 @@ try{
     $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("try{$command}catch{`$_|Out-String|Add-Content '$output';`$_.ScriptStackTrace|Add-Content '$output';exit 1}"))
     # 0x08000000: no console window
     if(-not [Hidden.Native]::CreateProcess([NullString]::Value,"pwsh.exe -NoProfile -EncodedCommand $encoded",[IntPtr]::Zero,[IntPtr]::Zero,$false,0x08000000,[IntPtr]::Zero,$PWD.ProviderPath,[ref]$startup,[ref]$started)){throw 'The script could not be started.'}
-    $process=Get-Process -Id $started.ProcessId;$null=$process.Handle
+    $done=[Hidden.Native]::WaitForSingleObject($started.Process,$minutes*60000) -eq 0
+    $code=[uint32]0;[void][Hidden.Native]::GetExitCodeProcess($started.Process,[ref]$code)
     [void][Hidden.Native]::CloseHandle($started.Process);[void][Hidden.Native]::CloseHandle($started.Thread)
-    $done=$process.WaitForExit($minutes*60000)
     if(Test-Path $output){Get-Content $output}
-    if(-not $done){Stop-Process -Id $process.Id -Force;throw "$Script did not end in $minutes minutes."}
-    if($process.ExitCode -ne 0){throw "$Script failed ($($process.ExitCode))."}
+    if(-not $done){Stop-Process -Id $started.ProcessId -Force;throw "$Script did not end in $minutes minutes."}
+    if($code -ne 0){throw "$Script failed ($code)."}
 }finally{
     [void][Hidden.Native]::CloseDesktop($desktop)
     Remove-Item $output -ErrorAction SilentlyContinue

@@ -48,6 +48,8 @@ object Notices {
     private const val GROUP_TAG = "group"
     // size of a logo or mark, px
     private const val ICON = 128
+    // the notification of a call that goes on off the screen (CallService)
+    const val ONGOING = 1_000_000
     // the time the message of a chat notification was sent, kept in it
     private const val EXTRA_TS = "io.github.aptul9.teamsrelay.ts"
 
@@ -248,6 +250,17 @@ object Notices {
             .build()
         manager(context).notify(GROUP_TAG, acc, n)
     }
+
+    // The notification behind which a call goes on off the screen: quiet, a tap brings the app back as it is
+    fun ongoing(context: Context): Notification =
+        NotificationCompat.Builder(context, CALLS_ENDED)
+            .setSmallIcon(R.drawable.ic_stat_teamsrelay)
+            .setContentTitle("Call in progress")
+            .setContentText("Tap to go back to it")
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setOngoing(true)
+            .setContentIntent(open(context, 0))
+            .build()
 
     // A tap opens the app on the account the notification comes from (acc: its slot on the relay)
     private fun open(context: Context, acc: Int): PendingIntent {

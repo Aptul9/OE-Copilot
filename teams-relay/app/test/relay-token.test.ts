@@ -45,6 +45,10 @@ describe("the token of an account on another computer", () => {
     await expect.poll(() => page.locator("pre").innerText()).toBe(LINES);
   });
 
+  it("leads to the Windows app", async () => {
+    expect(await page.getByRole("link", { name: "TeamsRelay for Windows" }).getAttribute("href")).toBe("https://servizi.everbright.it/prodotti/");
+  });
+
   it("is left selected, with a word on it, when the copy fails", async () => {
     await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: () => Promise.reject(new Error("denied")) } }));
     await page.getByRole("button", { name: "Copy" }).click();

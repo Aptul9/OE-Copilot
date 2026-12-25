@@ -4,9 +4,18 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace TeamsRelayWindows
 {
+    // What the setup window collects
+    public sealed class SetupValues
+    {
+        public string Url = "", Token = "", Computer = "";
+        // the current Teams account goes: its state folder is put aside, with its messages and its sign-in
+        public bool OtherAccount;
+    }
+
     // Runs the relay and keeps it running. One thread owns the processes and takes the actions of the menu one at a time;
     // the tray only reads Facts.
     public sealed class RelayHost
@@ -34,6 +43,7 @@ namespace TeamsRelayWindows
         HostPhase phase = HostPhase.Stopped;
         string folder = "", problem = "", notice = "", stateDir = "", engine = "";
         int failures, exitCode, otherPid;
+        bool signInFailed;
         DateTime started, retry, grace, setupAgain, lastStep = DateTime.UtcNow, otherSeen;
         RelayStatus status;
 
@@ -51,6 +61,17 @@ namespace TeamsRelayWindows
         public void Restart() { Post(delegate { StopAll(); StartNow(); }); }
         public void SignIn() { Post(BeginSignIn); }
         public void UseFallback(bool on) { Post(delegate { SetEngine(on ? EnvFile.EngineBrowser : EnvFile.EngineRust); }); }
+        // Ended once relay.env is written and the sign-in or the relay started
+        public Task SetUp(SetupValues values)
+        {
+            var done = new TaskCompletionSource<bool>();
+            Post(delegate {
+                try { Apply(values); done.SetResult(true); }
+                catch (Exception exception) { StartNow(); done.SetException(new InvalidOperationException("The settings of this PC could not be written: " + exception.Message)); }
+            });
+            return done.Task;
+        }
+
         public void End() { ending = true; wake.Set(); }
 
         // 2, 4, 8 ... seconds, at most 5 minutes
@@ -91,7 +112,7 @@ namespace TeamsRelayWindows
 
         static void Dispose(ref OwnedProcess process)
         {
-            if (process != null) process.Dispose();
+            if (process != null) process.End(OwnedProcess.Leaving);
             process = null;
         }
 
@@ -116,6 +137,7 @@ namespace TeamsRelayWindows
         {
             folder = storage.DataFolder(storage.LoadSettings());
             engine = EnvFile.Read(DataFolder.EnvPath(folder), EnvFile.EngineKey) ?? "";
+            storage.Output.Hide(EnvFile.Read(DataFolder.EnvPath(folder), EnvFile.TokenKey));
         }
 
         void Publish()
@@ -124,7 +146,7 @@ namespace TeamsRelayWindows
             {
                 Phase = phase, Problem = problem, Notice = notice, Failures = failures, ExitCode = exitCode, OtherPid = otherPid,
                 StartedUtc = started, RetryUtc = retry, GraceUntilUtc = grace, Status = status,
-                EngineSetting = engine
+                EngineSetting = engine, SignInFailed = signInFailed
             };
         }
 
@@ -137,7 +159,8 @@ namespace TeamsRelayWindows
             {
                 if (!login.Process.HasExited) return;
                 storage.Log("sign_in_ended", "code=" + login.Process.ExitCode);
-                if (login.Process.ExitCode != 0) notice = "The sign-in was not completed, see the log";
+                signInFailed = login.Process.ExitCode != 0;
+                if (signInFailed) notice = "The sign-in was not completed, see the log";
                 Dispose(ref login);
                 StartNow();
             }
@@ -157,6 +180,7 @@ namespace TeamsRelayWindows
                 storage.Log("relay_exited", "code=" + exitCode + " after=" + (int)(now - started).TotalSeconds + "s next_in=" + Backoff(failures).TotalSeconds + "s");
             }
             problem = package.Problem();
+            if (problem.Length == 0 && !SetUpAlready) { phase = HostPhase.NotSetUp; return; }
             if (problem.Length == 0) problem = Prepare();
             if (problem.Length > 0) { phase = HostPhase.Unusable; return; }
             if (now < retry) return;
@@ -179,16 +203,54 @@ namespace TeamsRelayWindows
             storage.Log("relay_started", "pid=" + relay.Process.Id);
         }
 
-        // The data folder ready for a start, or what is wrong with it. The folder of this app is made here, and a folder
-        // without push keys and API token gets them from the relay's own setup script, which prints the token: not logged.
+        // The folder of this app is made by the setup; a folder chosen by hand that is missing is another matter
+        bool SetUpAlready { get { return folder != storage.DefaultDataFolder || File.Exists(DataFolder.EnvPath(folder)); } }
+
+        // The setup window: only the lines it is about change in a relay.env that is there. A new one starts from the example
+        // of this version, on the Rust engine and on Edge, which every Windows 11 has.
+        void Apply(SetupValues values)
+        {
+            string path = DataFolder.EnvPath(folder), wrong = package.Problem();
+            bool first = !SetUpAlready;
+            if (wrong.Length == 0 && !first) wrong = DataFolder.Problem(folder);
+            if (wrong.Length > 0) throw new InvalidOperationException(wrong);
+            storage.Output.Hide(values.Token);
+            StopAll();
+            byte[] content = File.ReadAllBytes(first ? package.EnvExample : path);
+            content = EnvFile.With(content, EnvFile.UrlKey, values.Url);
+            content = EnvFile.With(content, EnvFile.TokenKey, values.Token);
+            string computer = EnvFile.Parse(content, EnvFile.ComputerKey) ?? "";
+            if (values.Computer.Length > 0 && values.Computer != (computer.Length > 0 ? computer : Environment.MachineName)) content = EnvFile.With(content, EnvFile.ComputerKey, values.Computer);
+            if (first)
+            {
+                content = EnvFile.With(content, EnvFile.EngineKey, EnvFile.EngineRust);
+                content = EnvFile.With(content, EnvFile.BrowserKey, EnvFile.BrowserEdge);
+                Directory.CreateDirectory(folder);
+            }
+            stateDir = first ? "" : DataFolder.StateDir(folder, Environment.GetEnvironmentVariable);
+            if (values.OtherAccount && stateDir.Length > 0 && Directory.Exists(stateDir))
+            {
+                string aside = stateDir + "-before-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                Directory.Move(stateDir, aside);
+                storage.Log("state_put_aside", aside);
+            }
+            Storage.WriteAtomic(path, content);
+            storage.Log(first ? "data_folder_made" : "joined_again", folder);
+            Load();
+            setupAgain = DateTime.MinValue;
+            status = null;
+            signInFailed = false;
+            StartNow();
+            wrong = Prepare();
+            if (wrong.Length > 0) throw new InvalidOperationException(wrong);
+            // a relay that had an account goes on with it, and says when it wants a sign-in
+            if (first || values.OtherAccount) BeginSignIn();
+        }
+
+        // The data folder ready for a start, or what is wrong with it. A folder without push keys and API token gets them from
+        // the relay's own setup script, which prints the token: not logged.
         string Prepare()
         {
-            if (folder == storage.DefaultDataFolder && !File.Exists(DataFolder.EnvPath(folder)))
-            {
-                Directory.CreateDirectory(folder);
-                File.Copy(package.EnvExample, DataFolder.EnvPath(folder));
-                storage.Log("data_folder_made", folder);
-            }
             string wrong = DataFolder.Problem(folder);
             if (wrong.Length > 0) return wrong;
             stateDir = DataFolder.StateDir(folder, Environment.GetEnvironmentVariable);
@@ -207,7 +269,9 @@ namespace TeamsRelayWindows
         void BeginSignIn()
         {
             if (login != null) return;
-            if (package.Problem().Length > 0 || Prepare().Length > 0) return;
+            if (package.Problem().Length > 0 || !SetUpAlready || Prepare().Length > 0) return;
+            signInFailed = false;
+            Publish();
             StopAll();
             // what "npm run relay:login" runs (app/package.json)
             login = Launch(package.Script, " login", storage.Output.Write);

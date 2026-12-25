@@ -56,6 +56,9 @@ jobs:
       - name: Relay
         run: ./tools/build-relay.ps1 -TargetDir "$env:GITHUB_WORKSPACE/../../tr"
 
+      - name: Setup window
+        run: ./tools/test-setup.ps1 -OutputDir "$env:RUNNER_TEMP/setup"
+
       # looks for private data in every file first
       - name: ZIP
         run: ./tools/package.ps1

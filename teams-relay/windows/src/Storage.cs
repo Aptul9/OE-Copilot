@@ -11,6 +11,8 @@ namespace TeamsRelayWindows
         public string DataFolder { get; set; }
         // a published version that did not start here: not installed again by itself
         public string RefusedVersion { get; set; }
+        // the setup window opened by itself once: from then on only from the menu
+        public bool SetupShown { get; set; }
         public RelaySettings() { DataFolder = ""; RefusedVersion = ""; }
     }
 
@@ -20,6 +22,7 @@ namespace TeamsRelayWindows
         readonly object gate = new object();
         readonly long maxBytes;
         readonly int keep;
+        volatile string secret = "";
         public string FilePath { get; private set; }
 
         public RotatingLog(string path, long maxBytes, int keep)
@@ -41,9 +44,13 @@ namespace TeamsRelayWindows
             File.Move(FilePath, Older(1));
         }
 
+        // The token of the site: whatever writes it, the relay or an error of this app, it does not get to the file
+        public void Hide(string value) { if (!string.IsNullOrEmpty(value) && value.Length >= 16) secret = value; }
+
         // A log that cannot be written never stops the relay
         public void Write(string line)
         {
+            if (secret.Length > 0) line = line.Replace(secret, "(token)");
             lock (gate)
             {
                 try { Rotate(); } catch (IOException) { } catch (UnauthorizedAccessException) { }

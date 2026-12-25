@@ -4,7 +4,7 @@ namespace TeamsRelayWindows
 {
     public enum TrayState { Connected, Connecting, SignIn, Failed, Stopped }
 
-    public enum HostPhase { Stopped, Unusable, Running, Waiting, SigningIn, OtherRelay }
+    public enum HostPhase { Stopped, NotSetUp, Unusable, Running, Waiting, SigningIn, OtherRelay }
 
     // What the supervisor knows, taken at one moment
     public sealed class HostFacts
@@ -19,6 +19,8 @@ namespace TeamsRelayWindows
         public DateTime GraceUntilUtc;
         public RelayStatus Status;
         public string EngineSetting;
+        // the last sign-in ended without an account
+        public bool SignInFailed;
     }
 
     // What the icon, the tooltip and the menu show
@@ -28,8 +30,11 @@ namespace TeamsRelayWindows
         public const int FailuresShown = 3;
 
         public TrayState State;
-        public string Title = "", Detail = "";
-        public bool Unusable, OtherRelay, SigningIn, Fallback, Busy;
+        public string Title = "", Detail = "", Mail = "";
+        // the mail alone asks for a sign-in: the icon says so, the state stays the one of Teams
+        public bool MailSignIn;
+        public TrayState Icon { get { return MailSignIn && State != TrayState.Failed ? TrayState.SignIn : State; } }
+        public bool NotSetUp, Unusable, OtherRelay, SigningIn, Fallback, Busy;
         // the relay itself said so, in a status of this run; it ended several times in a row
         public bool Reported, KeepsStopping;
 
@@ -38,17 +43,32 @@ namespace TeamsRelayWindows
         public static RelayView From(HostFacts facts, DateTime nowUtc)
         {
             RelayView view = Judge(facts, nowUtc);
+            view.NotSetUp = facts.Phase == HostPhase.NotSetUp;
             view.Unusable = facts.Phase == HostPhase.Unusable;
             view.OtherRelay = facts.Phase == HostPhase.OtherRelay;
             view.SigningIn = facts.Phase == HostPhase.SigningIn;
             view.KeepsStopping = facts.Phase == HostPhase.Waiting && facts.Failures >= FailuresShown;
             view.Reported = Fresh(facts, nowUtc);
             view.Busy = view.Reported && facts.Status.Busy;
+            view.Mail = view.Reported ? MailLine(facts.Status.Mail) : "";
+            view.MailSignIn = view.Reported && facts.Status.Mail == "signin";
             string engine = !string.IsNullOrEmpty(facts.EngineSetting) ? facts.EngineSetting : facts.Status != null ? facts.Status.Engine : "";
             view.Fallback = string.Equals(engine, EnvFile.EngineBrowser, StringComparison.OrdinalIgnoreCase);
             if (view.OtherRelay) view.Detail = "Run by another program (pid " + facts.OtherPid + ", pm2 for example), not by this app";
             if (facts.Notice.Length > 0) view.Detail = facts.Notice;
             return view;
+        }
+
+        static string MailLine(string mail)
+        {
+            switch (mail)
+            {
+                case "ok": return "Mail: connected";
+                case "off": return "Mail: off";
+                case "signin": return "Mail: sign in needed";
+                case "failed": return "Mail: not working";
+                default: return "";
+            }
         }
 
         // a status older than this run belongs to the run before it
@@ -61,6 +81,7 @@ namespace TeamsRelayWindows
             switch (facts.Phase)
             {
                 case HostPhase.Stopped: return Of(TrayState.Stopped, "Stopped", "");
+                case HostPhase.NotSetUp: return Of(TrayState.Stopped, "Not set up yet", "Choose Set up... from this menu");
                 case HostPhase.Unusable: return Of(TrayState.Failed, "Relay cannot start", facts.Problem);
                 case HostPhase.SigningIn: return Of(TrayState.SignIn, "Signing in", "Finish the sign-in in the browser window");
                 case HostPhase.Waiting:
@@ -105,7 +126,7 @@ namespace TeamsRelayWindows
 
         public Verdict Judge(RelayView view, DateTime nowUtc)
         {
-            if (view.OtherRelay || view.SigningIn || view.Reported && (view.State == TrayState.Connected || view.State == TrayState.SignIn || view.State == TrayState.Stopped)) return Verdict.Good;
+            if (view.NotSetUp || view.OtherRelay || view.SigningIn || view.Reported && (view.State == TrayState.Connected || view.State == TrayState.SignIn || view.State == TrayState.Stopped)) return Verdict.Good;
             if (view.KeepsStopping || view.Unusable || nowUtc - started > Longest) return Verdict.Bad;
             if (view.State != TrayState.Failed) { failing = null; return Verdict.Wait; }
             if (failing == null) failing = nowUtc;
@@ -120,11 +141,11 @@ namespace TeamsRelayWindows
 
         public bool Needed(RelayView view)
         {
-            if (view.State == TrayState.Connected) { told = null; return false; }
-            if (view.State != TrayState.SignIn && view.State != TrayState.Failed) return false;
+            if (view.Icon == TrayState.Connected) { told = null; return false; }
+            if (view.Icon != TrayState.SignIn && view.Icon != TrayState.Failed) return false;
             if (view.SigningIn) { told = TrayState.SignIn; return false; }
-            if (told == view.State) return false;
-            told = view.State;
+            if (told == view.Icon) return false;
+            told = view.Icon;
             return true;
         }
     }

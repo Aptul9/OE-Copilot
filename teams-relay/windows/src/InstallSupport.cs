@@ -88,13 +88,23 @@ namespace TeamsRelayWindows
             }
             storage.SaveSettings(settings);
             if (engine.Length > 0) EnvFile.Set(DataFolder.EnvPath(storage.DataFolder(settings)), EnvFile.EngineKey, engine);
-            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(StartupKey))
-            {
-                if (startup) key.SetValue(StartupValue, StartupCommand(exe));
-                else key.DeleteValue(StartupValue, false);
-            }
+            StartAtSignIn(startup, exe);
             storage.Log("install_settings", "startup=" + (startup ? "on" : "off"));
             return 0;
+        }
+
+        public static void StartAtSignIn(bool on, string exe)
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(StartupKey))
+            {
+                if (on) key.SetValue(StartupValue, StartupCommand(exe));
+                else key.DeleteValue(StartupValue, false);
+            }
+        }
+
+        public static bool StartsAtSignIn()
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(StartupKey)) return key != null && key.GetValue(StartupValue) != null;
         }
 
         // Uninstall: the Run value goes only when it starts this copy; one pointing at another copy is left alone

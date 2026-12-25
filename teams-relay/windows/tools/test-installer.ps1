@@ -5,7 +5,7 @@ param(
 )
 # Silent install, reinstall over a running copy and uninstall of the real package for the current user, in the real program
 # folder. The relay in it runs on its own Node.js against tests/fake-site.mjs, with a data folder and settings of the test:
-# headless Chrome, no Teams. Refuses to run where the app is installed already. The value that starts the app at sign-in is
+# headless Edge, no Teams. Refuses to run where the app is installed already. The value that starts the app at sign-in is
 # saved first and put back at the end.
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'test-support.ps1')
@@ -59,6 +59,7 @@ try{
     # 2. the relay of the package, from its own Node.js, reaches the site it joins
     Start-Process $exe -ArgumentList "--data-dir `"$data`" --update-url http://127.0.0.1:9/none.json"
     Wait-Test 'sync at the site' {(Test-Path $hits) -and (Get-Content $hits -Raw) -match 'POST /api/relay/sync\r?\n'} 60|Out-Null
+    Wait-Test 'Edge started by the relay' {(Read-Log) -match 'browser=msedge' -and (Read-Log) -match 'browser: started'} 30|Out-Null
     if((Get-Content $hits -Raw) -match ' 401'){throw 'The site refused the token.'}
     $relay=@(Get-CimInstance Win32_Process -Filter "Name='node.exe'"|Where-Object ParentProcessId -eq (Running).ProcessId)
     if($relay.Count -ne 1 -or $relay[0].ExecutablePath -ne "$install\relay\node.exe"){throw "Relay on $($relay.ExecutablePath)."}

@@ -522,7 +522,7 @@ async function enablePush() {
   await navigator.serviceWorker.ready;
   if ((await Notification.requestPermission()) !== "granted") throw new Error("Notifications are blocked in the browser settings.");
   const { key } = await api("/api/vapid");
-  if (!key) throw new Error("Push is off on the relay: run npm run relay:setup there.");
+  if (!key) throw new Error("Push is off on the relay: it has no push keys.");
   let sub = await reg.pushManager.getSubscription();
   // subscribed with keys the relay no longer has: it would never receive anything
   if (sub && !sameKey(sub.options.applicationServerKey, key)) {

@@ -47,6 +47,8 @@ describe("relay configuration", () => {
     expect(c).toMatchObject({ stateDir: path.resolve("/srv/relay"), channel: "msedge", hostLabel: "mini-pc", ntfy: { url: "https://ntfy.sh", topic: "relay" } });
     expect(c.api).toEqual({ bind: "100.64.1.2", port: 9443, tls: { cert: path.join(CWD, "c.pem"), key: path.join(CWD, "k.pem") } });
     expect(c.alerts.signIn).toBe("Sign in again in the relay window on mini-pc");
+    const ch = loadConfig({ BROWSER_CHANNEL: "chromium" }, CWD);
+    expect(ch.channel).toBe("chromium");
   });
 
   it("treats an empty variable as unset", () => {

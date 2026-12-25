@@ -6,7 +6,6 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Body, Frame};
 use std::convert::Infallible;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -73,11 +72,18 @@ pub fn save_file(slot: i64, data: &[u8]) -> Res<String> {
 }
 
 /// Bytes free on the disk of `dir`, None when the system does not say.
+#[cfg(unix)]
 pub fn free_space(dir: &Path) -> Option<u64> {
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str())).ok()?;
     // SAFETY: statvfs is plain data, filled by the call from a NUL terminated path
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     (unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+}
+
+/// The web app, which asks, runs on Linux only.
+#[cfg(windows)]
+pub fn free_space(_dir: &Path) -> Option<u64> {
+    None
 }
 
 /// Whether `more` bytes can be written and the disk still keeps FREE_FLOOR.

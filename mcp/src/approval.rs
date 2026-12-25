@@ -4,15 +4,15 @@
 //! user and repeats the call with the answer. The mail is first saved as a draft, the form shows that draft as the mailbox
 //! holds it, and the yes sends that same draft: what was read is what goes. A client that cannot show a form sends
 //! nothing. `requestState` carries, signed, what the yes is for: the tool, its arguments, the draft and its content. It
-//! works once. In the form the user can also let the same OpenCode session send without asking, for an hour or for a time typed on a
-//! second page. Chat messages
-//! go without a form.
+//! works once. In the form the user can also let the same OpenCode session send without asking, for an hour or for a
+//! time typed on a second page. With `send_at` the yes schedules that draft (schedule.rs). Chat messages go without a form.
 //!
 //! The receipt is the server's own check of the sent message, so the caller has no reason to read it back.
 
 use crate::communication::{Account, Args, Communication, tool_result};
 use crate::identity::{resource, resource_id};
 use crate::js::{Obj, set, string, stringify, truthy, truthy_opt};
+use crate::schedule;
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,6 +27,8 @@ const FORM: &str = "approval";
 /// How long "do not ask again" lasts, and the longest time the user can type.
 const FREE_S: i64 = 3600;
 const FREE_MAX_S: i64 = 7 * 86400;
+/// How long after its time a scheduled mail may still get its yes.
+const ANSWER_LATE_S: i64 = 300;
 /// Waits before each look in Sent: Outlook files a sent message there a moment after it takes it.
 const LOOKS_MS: [u64; 6] = [300, 700, 1500, 2500, 4000, 6000];
 const DONE: &str = "Sent and checked by the server. Do not read it back.";
@@ -84,6 +86,16 @@ impl Draft {
     fn digest(&self) -> String {
         sha(&json!([self.subject, self.to, self.cc, self.bcc, self.reply_to, self.raw, self.files]))
     }
+
+    /// The same for a draft that waits for days: what it says and to whom, not how the mailbox stores it.
+    pub fn words(&self) -> String {
+        let people = |l: &[Value]| {
+            let mut l: Vec<String> = l.iter().map(|v| string(Some(v)).to_lowercase()).collect();
+            l.sort();
+            l
+        };
+        sha(&json!([self.subject.trim(), people(&self.to), people(&self.cc), people(&self.bcc), people(&self.reply_to), words(&self.text), self.files]))
+    }
 }
 
 /// The message as it stands in Sent.
@@ -106,7 +118,7 @@ fn sha(v: &Value) -> String {
     Sha256::digest(stringify(v).as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn now_s() -> i64 {
+pub fn now_s() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
@@ -117,7 +129,7 @@ pub fn iso_ms(ms: i64) -> Option<String> {
 /// The tools whose call sends a mail.
 pub fn gated(name: &str, x: &Args) -> bool {
     match name {
-        "email_send" | "email_reply" | "email_reply_all" | "email_forward" => !truthy_opt(x.get("draft")),
+        "email_send" | "email_reply" | "email_reply_all" | "email_forward" => !truthy_opt(x.get("draft")) || x.contains_key("send_at"),
         "email_draft_send" => true,
         _ => false,
     }
@@ -200,6 +212,10 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
     let op = name.strip_prefix("email_").ok_or_else(|| Error::provider("tool"))?;
     let a = c.account(s(x, "account_id").unwrap_or(""), "email").await?;
     let session = session(params);
+    let at = schedule::asked(x)?;
+    if at.is_some() {
+        c.schedule.ready()?;
+    }
     let args = sha(&Value::Object(x.clone()));
     let state = match params.get("requestState").and_then(Value::as_str) {
         Some(raw) => Some(open_state(raw, name, &args)?),
@@ -220,13 +236,22 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
         }
         let handle = st.draft.clone().ok_or_else(|| Error::provider("approval without a draft"))?;
         let draft = c.draft_shown(&a, &handle).await?;
+        if let Some(t) = at.filter(|t| *t + ANSWER_LATE_S < now_s()) {
+            if st.made {
+                let _ = c.email(&a, "draft_delete", &draft_args(&a, &handle)).await;
+            }
+            return Err(Error::comm(
+                "SCHEDULE_PASSED",
+                format!("The answer came after {}: nothing was sent. Ask the user for a new time, or whether to send it now", schedule::shown(t)),
+            ));
+        }
         if draft.digest() == st.shown {
             take(c, st)?;
             let seconds = match (decision, time) {
                 (Some("send_hour"), _) => Some(FREE_S),
-                (Some("send_time"), _) => return Ok(Step::Ask(time_form(name, &args, &draft, None, (&handle, st.made)))),
+                (Some("send_time"), _) => return Ok(Step::Ask(time_form(name, &args, &draft, None, at, (&handle, st.made)))),
                 (_, Some(t)) => match duration(t) {
-                    None => return Ok(Step::Ask(time_form(name, &args, &draft, Some(t), (&handle, st.made)))),
+                    None => return Ok(Step::Ask(time_form(name, &args, &draft, Some(t), at, (&handle, st.made)))),
                     seconds => seconds,
                 },
                 _ => None,
@@ -234,10 +259,13 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
             if let (Some(seconds), Some(id)) = (seconds, session) {
                 c.approvals.free(id, seconds);
             }
-            return Ok(Step::Done(wrap(&a, mail(c, &a, &handle, &draft, session).await?)));
+            return Ok(Step::Done(wrap(&a, deliver(c, &a, &handle, &draft, session, at).await?)));
         }
-        let text = format!("The draft changed after you saw it. This is how it is now.\n\n{}", mail_text(&a, &draft));
-        return Ok(Step::Ask(form(name, &args, &text, session.is_some(), (&handle, st.made, draft.digest()))));
+        let text = format!("The draft changed after you saw it. This is how it is now.\n\n{}", mail_text(&a, &draft, at));
+        return Ok(Step::Ask(form(name, &args, &text, session.is_some(), at.is_some(), (&handle, st.made, draft.digest()))));
+    }
+    if let Some(t) = at {
+        schedule::check_ahead(t)?;
     }
     let (handle, made) = match state.and_then(|st| st.draft.map(|d| (d, st.made))) {
         Some(d) => d,
@@ -253,8 +281,8 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
         if d.to.is_empty() && d.cc.is_empty() && d.bcc.is_empty() { Err(Error::comm("INVALID_INPUT", "Draft has no recipients")) } else { Ok(d) }
     });
     match shown {
-        Ok(d) if c.approvals.free_until(session, now_s()).is_some() => Ok(Step::Done(wrap(&a, mail(c, &a, &handle, &d, session).await?))),
-        Ok(d) => Ok(Step::Ask(form(name, &args, &mail_text(&a, &d), session.is_some(), (&handle, made, d.digest())))),
+        Ok(d) if c.approvals.free_until(session, now_s()).is_some() => Ok(Step::Done(wrap(&a, deliver(c, &a, &handle, &d, session, at).await?))),
+        Ok(d) => Ok(Step::Ask(form(name, &args, &mail_text(&a, &d, at), session.is_some(), at.is_some(), (&handle, made, d.digest())))),
         Err(e) => {
             if made {
                 let _ = c.email(&a, "draft_delete", &draft_args(&a, &handle)).await;
@@ -262,6 +290,20 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
             Err(e)
         }
     }
+}
+
+/// The approved draft goes now, or waits for its time.
+async fn deliver(c: &Communication, a: &Account, handle: &str, d: &Draft, session: Option<&str>, at: Option<i64>) -> Result<Value> {
+    let Some(at) = at else {
+        let r = mail(c, a, handle, d, session).await?;
+        c.schedule.forget(&a.account_id, handle);
+        return Ok(r);
+    };
+    let mut r = schedule::add(c, a, handle, d, at)?;
+    if let (Some(until), Some(o)) = (c.approvals.free_until(session, now_s()), r.as_object_mut()) {
+        set(o, "no_form_until", iso_ms(until * 1000).map(Value::String));
+    }
+    Ok(r)
 }
 
 fn take(c: &Communication, st: &State) -> Result<()> {
@@ -284,25 +326,29 @@ fn wrap(a: &Account, data: Value) -> Value {
 
 /// One field only: OpenChamber gives each field its own page and does not go past an empty one, optional or not.
 /// Sending without asking is offered only to a client that says which session it is.
-fn form(name: &str, args: &str, message: &str, free: bool, draft: (&str, bool, String)) -> Value {
-    let mut choices = vec![json!({"const": "send", "title": "Send this email"})];
+fn form(name: &str, args: &str, message: &str, free: bool, later: bool, draft: (&str, bool, String)) -> Value {
+    let verb = if later { "Schedule" } else { "Send" };
+    let mut choices = vec![json!({"const": "send", "title": format!("{verb} this email")})];
     if free {
-        choices.push(json!({"const": "send_hour", "title": "Send, and do not ask again in this chat for 1 hour"}));
-        choices.push(json!({"const": "send_time", "title": "Send, and do not ask again for a time I choose (next page)"}));
+        choices.push(json!({"const": "send_hour", "title": format!("{verb}, and do not ask again in this chat for 1 hour")}));
+        choices.push(json!({"const": "send_time", "title": format!("{verb}, and do not ask again for a time I choose (next page)")}));
     }
-    choices.push(json!({"const": "refuse", "title": "Do not send"}));
-    let field = json!({"type": "string", "title": "Goes out only if you choose to send it", "description": literal_markdown(message), "oneOf": choices});
+    choices.push(json!({"const": "refuse", "title": if later { "Do not schedule" } else { "Do not send" }}));
+    let field = json!({"type": "string", "title": if later { "Goes out at that time only if you choose to schedule it" } else { "Goes out only if you choose to send it" }, "description": literal_markdown(message), "oneOf": choices});
     page(name, args, message, ("decision", field), draft)
 }
 
 /// The page after "a time I choose". The mail has not gone yet: it goes with a valid time.
-fn time_form(name: &str, args: &str, d: &Draft, wrong: Option<&str>, (handle, made): (&str, bool)) -> Value {
+fn time_form(name: &str, args: &str, d: &Draft, wrong: Option<&str>, at: Option<i64>, (handle, made): (&str, bool)) -> Value {
     let mut out = vec![];
     if let Some(w) = wrong {
         out.push(format!("\"{}\" is not a valid time. Nothing was sent yet.\n", w.trim().chars().take(40).collect::<String>()));
     }
     out.push("Type a number and a unit, nothing else: 30m, 8h, 1d. At most 7d.".into());
-    out.push("The email goes when you submit. Cancel sends nothing.".into());
+    out.push(match at {
+        Some(t) => format!("When you submit, the email is scheduled for {}. Cancel schedules nothing.", schedule::shown(t)),
+        None => "The email goes when you submit. Cancel sends nothing.".into(),
+    });
     out.push(format!("\nTo: {}\nSubject: {}", joined(&d.to), d.subject));
     let message = out.join("\n");
     let field =
@@ -353,12 +399,13 @@ fn literal_markdown(text: &str) -> String {
     text.lines().map(line).collect::<Vec<_>>().join("  \n")
 }
 
-fn joined(l: &[Value]) -> String {
+pub fn joined(l: &[Value]) -> String {
     l.iter().map(|v| string(Some(v))).collect::<Vec<_>>().join(", ")
 }
 
-fn mail_text(a: &Account, d: &Draft) -> String {
-    let mut out = vec![format!("From: {}", a.native)];
+fn mail_text(a: &Account, d: &Draft, at: Option<i64>) -> String {
+    let mut out: Vec<String> = at.map(|t| format!("Goes out: {}", schedule::shown(t))).into_iter().collect();
+    out.push(format!("From: {}", a.native));
     for (label, l) in [("To", &d.to), ("Cc", &d.cc), ("Bcc", &d.bcc), ("Replies go to", &d.reply_to)] {
         if !l.is_empty() {
             out.push(format!("{label}: {}", joined(l)));
@@ -384,16 +431,19 @@ fn texts(x: &Args) -> Vec<String> {
     }
 }
 
+fn words(t: &str) -> String {
+    crate::html::html_unescape(t).chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
 /// The same words: markup, spacing and punctuation a provider rewrites do not count.
 pub fn same_text(a: &str, b: &str) -> bool {
-    let words = |t: &str| crate::html::html_unescape(t).chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     let bare = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     let (x, y) = (words(a), words(b));
     if x.is_empty() && y.is_empty() { bare(a) == bare(b) } else { x == y }
 }
 
 /// Sends the approved draft and finds it in Sent.
-async fn mail(c: &Communication, a: &Account, handle: &str, d: &Draft, session: Option<&str>) -> Result<Value> {
+pub async fn mail(c: &Communication, a: &Account, handle: &str, d: &Draft, session: Option<&str>) -> Result<Value> {
     let sent = c.email(a, "draft_send", &draft_args(a, handle)).await;
     let gmail_id = sent.as_ref().ok().and_then(|r| r.get("message_id")).and_then(Value::as_str).map(String::from);
     let mut copy = None;
@@ -522,6 +572,7 @@ mod tests {
         for name in ["email_send", "email_reply", "email_reply_all", "email_forward"] {
             assert!(gated(name, &x(json!({"draft": false}))));
             assert!(!gated(name, &x(json!({"draft": true}))));
+            assert!(gated(name, &x(json!({"draft": true, "send_at": "x"}))));
         }
         assert!(gated("email_draft_send", &x(json!({}))));
         for name in ["email_draft_update", "email_draft_delete", "email_manage", "chat_send", "chat_edit", "chat_react", "chat_delete"] {
@@ -541,7 +592,7 @@ mod tests {
 
     #[test]
     fn a_state_is_for_one_call_once() {
-        let f = form("email_send", "abc", "m", true, ("d", true, "x".into()));
+        let f = form("email_send", "abc", "m", true, false, ("d", true, "x".into()));
         let raw = f["requestState"].as_str().unwrap();
         let st = open_state(raw, "email_send", "abc").ok().unwrap();
         assert_eq!((st.draft.as_deref(), st.made, st.shown.as_str()), (Some("d"), true, "x"));
@@ -566,7 +617,7 @@ mod tests {
         assert_eq!(a.free_until(Some("s1"), now + FREE_S + 1), None);
         // offered only when the client names its session
         let choices = |hour| {
-            form("email_send", "a", "m", hour, ("d", true, "x".into()))["inputRequests"]["approval"]["params"]["requestedSchema"]["properties"]["decision"]["oneOf"].as_array().unwrap().len()
+            form("email_send", "a", "m", hour, false, ("d", true, "x".into()))["inputRequests"]["approval"]["params"]["requestedSchema"]["properties"]["decision"]["oneOf"].as_array().unwrap().len()
         };
         assert_eq!((choices(true), choices(false)), (4, 2));
     }
@@ -587,7 +638,7 @@ mod tests {
             literal_markdown("To: a@x.it\n\n# hi *you*\n  - [ok](https://evil.it/a_b)\n1. <b>"),
             "To: a@x\\.it  \n  \n\\# hi \\*you\\*  \n\u{a0}\u{a0}\\- \\[ok\\]\\(https://evil\\.it/a\\_b\\)  \n1\\. \\<b\\>"
         );
-        let f = form("email_send", "abc", "To: Bob\n\nhello", false, ("d", true, "x".into()));
+        let f = form("email_send", "abc", "To: Bob\n\nhello", false, false, ("d", true, "x".into()));
         let p = &f["inputRequests"]["approval"]["params"];
         assert_eq!(
             (p["message"].as_str(), p["requestedSchema"]["properties"]["decision"]["description"].as_str()),

@@ -21,6 +21,7 @@ pub struct Communication {
     pub slack: Option<Slack>,
     pub pacing: Pacing,
     pub approvals: Approvals,
+    pub schedule: crate::schedule::Schedule,
 }
 
 /// An account as an operation sees it: the exact id, its provider and the native account behind it.
@@ -531,7 +532,10 @@ impl Communication {
     async fn chat_send_one(&self, a: &Account, x: &Args) -> Result<Value> {
         let r = self.chat(a, "send", x).await?;
         if a.provider == "teams" && r.get("status").and_then(Value::as_str) == Some("pending") {
-            return Err(Error::comm("PENDING", "Teams has not run it yet and may still send it within 2 minutes: read the chat before sending anything else here"));
+            return Err(Error::comm(
+                "PENDING",
+                "Teams has not run it yet and may still send it within 2 minutes: read the chat before sending anything else here",
+            ));
         }
         Ok(r)
     }
@@ -947,7 +951,21 @@ pub async fn run(c: &Communication, name: &str, x: &Args) -> Result<Value> {
     let (family, op) = name.split_once('_').ok_or_else(|| Error::provider("tool"))?;
     let a = c.account(s(x, "account_id").unwrap_or(""), family).await?;
     let data = match family {
-        "email" => c.email(&a, op, x).await?,
+        "email" if op == "scheduled_list" => crate::schedule::list(c, &a)?,
+        "email" if op == "scheduled_cancel" => crate::schedule::cancel(c, &a, s(x, "draft_id").unwrap_or(""))?,
+        "email" if op == "draft_update" && c.schedule.holds(&a.account_id, s(x, "draft_id").unwrap_or("")) => {
+            return Err(Error::comm(
+                "SCHEDULED",
+                "This draft is scheduled as the user approved it: email_scheduled_cancel first, then change it and send it again with send_at",
+            ));
+        }
+        "email" => {
+            let r = c.email(&a, op, x).await?;
+            if op == "draft_delete" {
+                c.schedule.forget(&a.account_id, s(x, "draft_id").unwrap_or(""));
+            }
+            r
+        }
         "chat" if op == "send" => c.chat_send(&a, x).await?,
         "chat" => c.chat(&a, op, x).await?,
         _ => return Err(Error::provider("tool")),

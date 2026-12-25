@@ -8,11 +8,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 # dependencies and build stay in the BuildKit cache between deploys; the binary leaves the cache in the same step
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin communication-mcp && cp target/release/communication-mcp /communication-mcp
+    cargo build --release --locked --bin communication-mcp && cp target/release/communication-mcp /communication-mcp && mkdir /state
 
 FROM scratch
 COPY --from=build /communication-mcp /communication-mcp
-ENV BIND_HOST=0.0.0.0 PORT=8190 SLACK_WORKSPACES=/slackcli/workspaces.json
+# a new volume mounted here takes this owner
+COPY --from=build --chown=1000:1000 /state /state
+ENV BIND_HOST=0.0.0.0 PORT=8190 SLACK_WORKSPACES=/slackcli/workspaces.json SCHEDULE_FILE=/state/scheduled.json
 # the slackcli store belongs to uid 1000 (mode 0600 in a 0700 directory), mounted read-only
 USER 1000:1000
 EXPOSE 8190

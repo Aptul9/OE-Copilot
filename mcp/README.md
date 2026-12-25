@@ -2,7 +2,7 @@
 
 One remote MCP endpoint for mail, calendars and chats: Outlook mail and calendars of every mailbox OE Copilot is signed in to (Outlook REST v2.0), Gmail and Google Chat through the OE Copilot agent, Teams through TeamsRelay `/mcp`, Slack through its Web API. Clients hold one bearer token; every backend credential stays on the server.
 
-The server signs nothing in and stores no token on disk. OE Copilot owns sign-in and renewal of every mailbox and Google grant, TeamsRelay owns the Teams sessions, the OE autologin keeps the Slack session in the slackcli workspace store.
+The server signs nothing in and stores no token on disk; the one file it writes is the list of scheduled mails. OE Copilot owns sign-in and renewal of every mailbox and Google grant, TeamsRelay owns the Teams sessions, the OE autologin keeps the Slack session in the slackcli workspace store.
 
 Rust (`src/`), since 2026-11-14. It replaces the TypeScript server, kept in `ts/` as the reference it was checked against: same tools, input schemas (`src/tools.json` is the TypeScript `tools/list`), validation messages, resource handles and answers. One static binary in a `FROM scratch` image, under 1 MiB of memory at rest (the TypeScript server used 125 to 220 MiB).
 
@@ -41,6 +41,7 @@ Skills: the guides in `src/skills/<name>/SKILL.md` (`accounts`, `mail-sweep`, `s
 | `SLACK_WORKSPACES` | `/slackcli/workspaces.json` (image) | slackcli workspace store; unset = no Slack |
 | `COMMUNICATION_ID_KEY` | | Key of the resource handles; compose sets it to `MCP_HTTP_TOKEN`, so handles survive restarts |
 | `MCP_PUBLIC_URL` | `https://<first non-loopback MCP_HTTP_HOSTS name>/communication` | Public base of the download links |
+| `SCHEDULE_FILE` | `/state/scheduled.json` (image) | The scheduled mails, on the volume `communication-mcp_state`; unset or unreadable = scheduling off (`SCHEDULE_UNAVAILABLE`), the rest works |
 | `PORT` | `8190` | Listen port |
 | `BIND_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | Listen address |
 
@@ -84,7 +85,7 @@ An answer above 64 MiB stops the call with 507 `{"error":"answer too large"}` (E
 
 ## Unified contract
 
-Tools: `communication_accounts`, `email_folders|list|search|read|thread|send|reply|reply_all|forward|draft_update|draft_send|draft_delete|manage|attachments|attachment`, `chat_list|search|read|send|edit|delete|react|attachment`, `calendar_list`, `calendar_events`. Every data operation requires an exact `account_id` from the inventory. Resource ids are signed handles bound to one account and one kind; native ids cannot be substituted. Unsupported operations return `UNSUPPORTED_CAPABILITY`. No write is retried after an ambiguous transport failure.
+Tools: `communication_accounts`, `email_folders|list|search|read|thread|send|reply|reply_all|forward|draft_update|draft_send|draft_delete|scheduled_list|scheduled_cancel|manage|attachments|attachment`, `chat_list|search|read|send|edit|delete|react|attachment`, `calendar_list`, `calendar_events`. Every data operation requires an exact `account_id` from the inventory. Resource ids are signed handles bound to one account and one kind; native ids cannot be substituted. Unsupported operations return `UNSUPPORTED_CAPABILITY`. No write is retried after an ambiguous transport failure.
 
 Mail compose, same schema for Outlook and Gmail: `email_send` (to, cc, bcc, reply_to, files, draft; HTML body when the text looks like HTML), `email_reply` and `email_reply_all` (thread kept, original quoted, to/cc added to the original recipients), `email_forward` (comment, original attachments kept), `email_draft_update` (recipient lists replace, text replaces the author part and keeps the quote, files added), `email_draft_send`, `email_draft_delete`. `email_send.message_id` is the old reply path (recipients replace the original ones, no quote).
 
@@ -100,6 +101,16 @@ Mail compose, same schema for Outlook and Gmail: `email_send` (to, cc, bcc, repl
 - The gate stops mistakes, not a hostile holder of `MCP_HTTP_TOKEN`: whoever holds the token can answer its own form.
 
 The answer is a receipt: `status` (`confirmed`, `unconfirmed`, `partial` for a burst), `sent_at`, `message_id`, `text_matches`, for mail also subject, recipients, file names and `no_form_until` while the hour runs. Outlook: the message with the draft's Message-ID, looked up in Sent for up to 15 seconds. Gmail: the sent message, once labelled `SENT`. Teams, Slack and Google Chat: the message in the provider's own answer.
+
+### Scheduled mail
+
+`src/schedule.rs`. `send_at` on `email_send`, `email_reply`, `email_reply_all`, `email_forward` and `email_draft_send`: a local date and time in Italian time, or one with an offset, at most a year ahead. The form shows the time in full; the yes schedules the draft it shows and the receipt says `scheduled`. A yes more than five minutes after the time schedules nothing (`SCHEDULE_PASSED`).
+
+- Both providers go this way, since the Gmail API has no scheduled send. The mail waits as a draft in its mailbox; `SCHEDULE_FILE` holds account, draft handle, time, subject, recipients and a digest of what was approved, never the text. It is written before a change counts and survives a deploy.
+- Every five seconds the server sends what is due, by the path of any approved mail. A failure is tried again every minute for an hour, and a mail due while the server was down goes when it is back, within the same hour.
+- Not sent: a draft whose recipients, subject, own text or file names changed after the yes, or one more than an hour late. It stays in Drafts and the mailbox gets a note, `Not sent: <subject>`, from itself.
+- A draft deleted or sent by hand is over, without a note. `email_scheduled_cancel` keeps the draft. `email_draft_update` on a scheduled draft is refused (`SCHEDULED`).
+- A finished mail stays in `email_scheduled_list` for 7 days. A new `MCP_HTTP_TOKEN` makes the saved handles unreadable: the mails waiting then are not sent.
 
 Outlook files: under 3,000,000 bytes in one POST on `attachments`; from there up to Outlook's 150 MB, through an upload session (`attachments/createUploadSession`, then PUT ranges of 3 MiB to its pre-authenticated `UploadUrl`, no token, until 201). A new message whose files reach 3,000,000 bytes in total is built as a draft, its files attached one by one, then sent (`sendmail` carries them inline in one request; with the approval every mail goes as a draft anyway). A draft this call made is deleted when a later step fails. An Outlook refusal is the tool error `PROVIDER_ERROR` with Outlook's status, error code and message (`Outlook answered 413 on POST me/messages/{id}/attachments: ErrorX: ...`).
 
@@ -118,7 +129,7 @@ Slack: the calls slackcli 0.19.1 made, from the same workspace store (browser se
 - `serverInfo.version` is `5.0.0`.
 - Outlook upload sessions for files of 3 MB or more, a 40 MiB body limit (4 MiB there), and Outlook's status and message in its tool errors exist only here.
 - Download links (`download` on `email_attachment` and `chat_attachment`, `GET /files/*`) exist only here.
-- The 2026-07-28 protocol revision, skills, resources, the approval form and the receipts exist only here. The descriptions of the sending tools say so; the others match (`NOTES` in `ts/src/communication.ts`).
+- The 2026-07-28 protocol revision, skills, resources, the approval form, the receipts and scheduled mail exist only here. The descriptions of the sending tools say so; the others match (`NOTES` in `ts/src/communication.ts`).
 
 ## Checks
 

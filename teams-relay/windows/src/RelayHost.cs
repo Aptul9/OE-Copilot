@@ -112,7 +112,7 @@ namespace TeamsRelayWindows
 
         static void Dispose(ref OwnedProcess process)
         {
-            if (process != null) process.Dispose();
+            if (process != null) process.End(OwnedProcess.Leaving);
             process = null;
         }
 

@@ -407,6 +407,18 @@ public static class TrayTests
                 Equal(before, output());
             }
         });
+        Check("what is still leaving gets its time, what stays is ended", delegate {
+            // cmd ends at once, the ping it leaves behind takes two seconds, or a minute
+            foreach (int pings in new[] { 3, 60 })
+            {
+                var start = new ProcessStartInfo { FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"), Arguments = "/c start /b ping -n " + pings + " 127.0.0.1", UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+                var owned = new OwnedProcess(start, line => { });
+                Equal(true, owned.Process.WaitForExit(5000));
+                Stopwatch watch = Stopwatch.StartNew();
+                owned.End(OwnedProcess.Leaving);
+                Equal(true, pings == 3 ? watch.ElapsedMilliseconds > 1000 && watch.ElapsedMilliseconds < 4500 : watch.ElapsedMilliseconds >= 4900 && watch.ElapsedMilliseconds < 8000);
+            }
+        });
         Check("one copy for each data folder", delegate {
             InFolder(root => {
                 Equal(SingleInstance.Name(root), SingleInstance.Name(root.ToUpperInvariant() + "\\"));

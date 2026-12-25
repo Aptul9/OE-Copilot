@@ -60,7 +60,7 @@ The state is `STATE_DIR/status.json`, which the relay writes at each change and 
 
 - The relay runs hidden as `relay\node.exe --use-system-ca relay\dist\relay.cjs` in the data folder, so that Node trusts the certificate roots of Windows. `RELAY_ENGINE_DIR` names the engine executables of the same version, whatever `relay.env` says. The output goes to `relay.log` (2 MB, 4 older files), with the events of the app marked `tray:`.
 - A relay that ends starts again after 2, 4, 8 seconds, up to 5 minutes; a minute of running resets the wait.
-- Restart, Exit, an update and the uninstaller stop it with Ctrl+C and wait 15 seconds, then end it. The relay and everything it starts are in a job object: they also end if the app is killed.
+- Restart, Exit, an update and the uninstaller stop it with Ctrl+C and wait 15 seconds, then end it. The browser gets 5 more to write its profile, with the sign-in in it. The relay and everything it starts are in a job object: they also end if the app is killed.
 - Another relay on the same state folder (`relay.lock`) is shown as such and never started twice. The app takes over a minute after it is gone, or at once with Restart.
 - **Set up...** on a PC that has a relay replaces `SERVER_URL`, `SERVER_TOKEN` and, when changed, `HOST_LABEL` in `relay.env`, and nothing else. **Use another Teams account** also renames `state\` to `state-before-<time>` and signs in anew.
 - The token of the site shows as dots in the setup, is taken off the clipboard once it is in `relay.env`, and is replaced by `(token)` in whatever is written to the log.

@@ -17,6 +17,8 @@ Call `communication_accounts` first. Each entry carries `account_id`, `provider`
 | Teams | `teams:<slot number>` |
 | Slack | `slack:<workspace id>` (`T...`) |
 
+An Outlook entry with a `message` and a `status` other than `ok` is a mailbox whose sign-in lives on a PC: `offline` means that PC is off or not connected, `signin` that somebody has to sign in there. Tell the user; nothing here can do it.
+
 Every data tool needs an exact `account_id`. An inexact one (a bare address, another letter case, a foreign prefix such as `teamsrelay:`) still works when it names exactly one account of the tool's family: Outlook and Gmail for `email_*`, Teams, Google Chat and Slack for `chat_*`. The answer then carries the exact id: use that one from then on.
 
 Calendars exist only on Outlook accounts.
@@ -43,6 +45,7 @@ A result is `{account_id, provider, data}`. A failure is `{code, message}` with 
 | `INVALID_RESOURCE`, `ACCOUNT_MISMATCH`, `RESOURCE_MISMATCH` | Wrong handle | List again |
 | `OWNERSHIP_REQUIRED` | Only your own messages can be changed | Leave it |
 | `NOT_FOUND`, `NO_FILE` | The item or its file is gone | Tell the user |
+| `MAILBOX_OFFLINE`, `MAILBOX_SIGN_IN` | The PC that holds this mailbox's sign-in is off, or needs a sign-in. Nothing was done | Tell the user; do not retry in a loop |
 | `UNREACHABLE`, `INTERRUPTED` | A backend did not answer | Retry once later |
 | `NOT_APPROVED`, `APPROVAL_*` | The user's form: nothing was sent | `safe-send` skill |
 | `PROVIDER_ERROR` | The provider failed; for a write the outcome is unknown | See below |

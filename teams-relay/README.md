@@ -77,6 +77,17 @@ cargo build --release --locked --bin teamsrelay-light --bin teamsrelay-calling
 - `RELAY_CALLS=0` leaves the calls to the other devices of the account. `LIGHT_POLL`: seconds between two reads of the chat list.
 - `STATE_DIR/status.json` says what the relay is doing, with either engine: `state` is `connected`, `connecting`, `signin`, `offline` or `failed`; `busy` is true while a call rings or is in progress. It is written again at least every 30 s and removed when the relay stops.
 
+### Mail through the relay
+
+An organization can refuse a Microsoft sign-in on the server and take it only on its own PC. The relay joined to a server then serves the mailbox of its account too: the communication MCP (`mcp/README.md`, "Mailboxes on a relay") reads and sends its mail and reads its calendars, with either engine.
+
+- The sign-in stays on the PC. The hidden browser that signs in to Teams signs in to Outlook web in the same run (with `RELAY_ENGINE=browser`: a tab of the relay's browser, in the background); the refresh token is in `STATE_DIR/mail-token.json`, for 24 hours, renewed half a day ahead.
+- The relay opens a websocket to the server (`/api/relay/mail/socket`, its own token). The server sends request descriptions; the relay checks each (`src/local/mail-rules.ts`), asks Outlook and sends back status and body. No token crosses it, nor the address of an attachment upload, which carries one: the server gets a name for it.
+- Allowed: `me/...` of Outlook REST v2.0, mail read and written, calendars read only. Four requests at a time, 60 seconds each, 48 MiB an answer. The server checks the same rules first (`webapp-rs/src/mailhub.rs`); both are tested on `webapp-rs/src/mail-rules.json`.
+- An account serves one mailbox, the first its relay names, and no mailbox another account serves. **New token** in the account's settings lets it name one again.
+- On by default. `RELAY_MAIL=0` in `relay.env` turns it off. `mail` in `status.json`: `ok`, `off`, `signin` (relay:login), `failed` (Outlook or the server do not answer, or the server does not take the mailbox). It never changes `state`, which is Teams'.
+- On the server, `/api/mail/accounts` and `/api/mail/request` are for the communication service on the container network, with `MCP_TOKEN`; Caddy answers 404 on them. Only the Rust web app has them. A relay from before this, or a server from before it, goes on without mail.
+
 ## Fleet (optional, multi-host)
 
 ```bash

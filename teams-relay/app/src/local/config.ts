@@ -43,6 +43,7 @@ const Env = z.object({
   // what reads Teams: its page in the browser of the relay, or the Rust engine without a window (engine.ts), whose
   // sign-in the browser renews headless (sign-in.ts)
   RELAY_ENGINE: z.enum(["browser", "rust"]).default("browser"),
+  RELAY_HEADLESS: z.enum(["0", "1"]).default("0"),
   // where teamsrelay-light.exe and teamsrelay-calling.exe are: next to dist/relay.cjs unless set
   RELAY_ENGINE_DIR: z.string().default(""),
   // set by the tray app (teams-relay/windows), which starts the relay and has the sign-in in its menu
@@ -73,6 +74,7 @@ export type Config = AgentSettings & {
   // the server joined, null for a relay on its own
   server: { url: string; token: string } | null;
   browserArgs: string[];
+  headless: boolean;
   engine: { rust: boolean; bin: string; callingBin: string; calls: boolean; pollSeconds: number };
   mail: boolean;
   statusFile: string;
@@ -106,6 +108,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     tokenFile: path.join(stateDir, "token"),
     lockFile: path.join(stateDir, "relay.lock"),
     channel: e.BROWSER_CHANNEL,
+    headless: e.RELAY_HEADLESS === "1",
     browserArgs: e.BROWSER_ARGS.split(/\s+/).filter(Boolean),
     browser:
       e.RELAY_BROWSER === "1" && server
@@ -139,7 +142,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     // server joined, whose commands (answer, hang up, mute) the call watch then runs in that window
     answerCalls: !!server,
     alerts: {
-      signIn: e.RELAY_TRAY ? `Choose Sign in from the TeamsRelay icon on ${e.HOST_LABEL}` : e.RELAY_ENGINE === "rust" ? `Run npm run relay:login on ${e.HOST_LABEL}` : `Sign in again in the relay window on ${e.HOST_LABEL}`,
+      signIn: e.RELAY_TRAY ? `Choose Sign in from the TeamsRelay icon on ${e.HOST_LABEL}` : e.RELAY_ENGINE === "rust" || e.RELAY_HEADLESS === "1" ? `Run npm run relay:login on ${e.HOST_LABEL}` : `Sign in again in the relay window on ${e.HOST_LABEL}`,
       browserDown: `The browser of the relay on ${e.HOST_LABEL} does not start`,
     },
   };

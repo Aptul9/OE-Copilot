@@ -22,6 +22,7 @@ import type { RelayDevices } from "./devices";
 // session goes out through here.
 
 type ApiOptions = {
+  signInHint?: string;
   store: SlotStore;
   devices: RelayDevices;
   token: string;
@@ -96,10 +97,10 @@ function keyOf(b: Record<string, unknown>): string | null {
 }
 
 // Why a command cannot run now, as the status and message the app shows; null when it can
-function refusal(h: SlotHealth): HttpError | null {
+function refusal(h: SlotHealth, signInHint?: string): HttpError | null {
   if (h.agent !== "ok") return new HttpError(503, "The relay is not reading Teams right now: see its log");
   if (h.browser === "down") return new HttpError(503, "The browser of the relay does not start: see its log");
-  if (h.teams === "login") return new HttpError(409, "Teams is signed out: sign in again in the relay window");
+  if (h.teams === "login") return new HttpError(409, `Teams is signed out: ${signInHint ?? "sign in again in the relay window"}`);
   return null;
 }
 
@@ -166,6 +167,7 @@ export function apiHandler(o: ApiOptions, failures = new Failures()): http.Reque
       const me = parseState(Identity, o.store.getState(STATE.me));
       return send(res, 200, {
         health: health(),
+        signInHint: o.signInHint,
         me: { name: me.name, email: me.email, tenant: me.tenant },
         chats: o.store.chats().map(({ name, preview, time, unread, mention, muted }) => ({ name, preview, time, unread, mention, muted })),
         active: o.store.getState(STATE.activeChat),
@@ -187,7 +189,7 @@ export function apiHandler(o: ApiOptions, failures = new Failures()): http.Reque
       // sent again after a lost answer: the command queued the first time, whatever the state of Teams now
       const known = key ? o.store.commandIdByKey(key) : null;
       if (known) return send(res, 200, { id: known, status: await waitFor(o.store, known, wait) });
-      const refused = refusal(health());
+      const refused = refusal(health(), o.signInHint);
       if (refused) throw refused;
       const id = o.store.enqueue(cmd.type, cmd.arg1, cmd.arg2, key);
       return send(res, 200, { id, status: await waitFor(o.store, id, wait) });

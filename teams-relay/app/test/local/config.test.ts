@@ -9,6 +9,14 @@ import { tempDir } from "../helpers";
 const CWD = path.resolve("/work/relay");
 
 describe("relay configuration", () => {
+  it("opts the browser engine into headless operation and directs sign-in to the visible login command", () => {
+    expect(loadConfig({}, CWD).headless).toBe(false);
+    const env = { RELAY_HEADLESS: "1", HOST_LABEL: "mini-pc", BROWSER_CHANNEL: "chromium" };
+    expect(loadConfig(env, CWD)).toMatchObject({ headless: true, alerts: { signIn: "Run npm run relay:login on mini-pc" } });
+    expect(loadConfig({ ...env, RELAY_TRAY: "1" }, CWD).alerts.signIn).toBe("Choose Sign in from the TeamsRelay icon on mini-pc");
+    expect(() => loadConfig({ RELAY_HEADLESS: "yes" }, CWD)).toThrow(/RELAY_HEADLESS/);
+  });
+
   it("keeps everything under state/ next to the relay, API on loopback", () => {
     const c = loadConfig({}, CWD);
     const state = path.join(CWD, "state");

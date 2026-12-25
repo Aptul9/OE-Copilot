@@ -237,12 +237,12 @@ fn the_server_end_to_end() {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("workspaces.json");
         std::fs::write(&store, json!({"workspaces": {"T1": {"workspace_id": "T1", "workspace_name": "Acme", "workspace_url": "https://acme.slack.com/", "auth_type": "browser", "user_id": "U1", "xoxc_token": "xoxc-1", "xoxd_token": "xoxd/1"}}}).to_string()).unwrap();
+        set_public_url();
         // SAFETY: set once, before the first thread reads them
         unsafe {
             std::env::set_var("COMMUNICATION_ID_KEY", TOKEN);
             std::env::set_var("OUTLOOK_MCP_TEST_REST", format!("http://127.0.0.1:{b}/api/v2.0"));
             std::env::set_var("SLACK_TEST_BASE", format!("http://127.0.0.1:{b}"));
-            std::env::set_var("MCP_PUBLIC_URL", "https://mcp.test/communication/");
         }
         let broker = format!("http://127.0.0.1:{b}/api/token-posta");
         let comm = Communication {
@@ -721,6 +721,8 @@ fn the_server_end_to_end() {
         assert!(calls.contains(&("/api/files.getUploadURLExternal".into(), "token=xoxc-1&filename=a.txt&length=2".into())), "{calls:?}");
         assert!(calls.contains(&("/upload/slack-1".into(), "hi".into())), "{calls:?}");
         assert!(calls.iter().any(|(p, b)| p == "/api/files.completeUploadExternal" && b.contains("initial_comment=cap")), "{calls:?}");
+        let up = tool(port, "chat_send", json!({"account_id": "slack:T1", "conversation_id": conv, "upload": "a.txt"})).await;
+        assert_eq!(up["code"], "UNSUPPORTED_CAPABILITY", "{up}");
         // the match's message handle fits its conversation handle; the fake has no auth.test, so the call stops there
         let mine = tool(port, "chat_delete", json!({"account_id": "slack:T1", "conversation_id": hit["conversation_id"], "message_id": hit["id"]})).await;
         assert_eq!(mine["code"], json!("PROVIDER_ERROR"));
@@ -1187,6 +1189,7 @@ fn the_schema_limits_are_unchanged() {
         let list = data(&post(relay.port, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &[]).await.2);
         let send = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "chat_send").unwrap().clone();
         let files = &send["inputSchema"]["properties"]["files"];
+        assert_eq!(send["inputSchema"]["properties"]["upload"]["maxLength"], 255);
         assert_eq!((files["maxItems"].as_u64(), files["items"]["properties"]["data"]["maxLength"].as_u64()), (Some(5), Some(6_000_000)));
         let desc = send["description"].as_str().unwrap();
         assert!(desc.contains("OneDrive") && !desc.contains("Teams cannot send files"), "{desc}");
@@ -1292,4 +1295,256 @@ async fn attachment(port: u16, query: &str, headers: &[(&str, &str)]) -> (u16, V
     let r = req.send().await.unwrap();
     let h = ["content-type", "content-disposition", "cache-control"].map(|k| r.headers().get(k).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default());
     (r.status().as_u16(), h.to_vec(), r.bytes().await.unwrap().to_vec())
+}
+
+/// MCP_PUBLIC_URL, read once by the server: every test that asks for a link sets it first.
+fn set_public_url() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: the value is read only after this returns
+    ONCE.call_once(|| unsafe { std::env::set_var("MCP_PUBLIC_URL", "https://mcp.test/communication/") });
+}
+
+/// What the fake TeamsRelay got on PUT /api/everflow/file; `complete` is None while the body is arriving.
+#[derive(Default)]
+struct Upload {
+    call: Value,
+    authorization: String,
+    bytes: Vec<u8>,
+    complete: Option<bool>,
+}
+
+/// The communication server in front of a fake TeamsRelay that takes files and answers them with `reply`.
+struct FileRelay {
+    port: u16,
+    uploads: Arc<Mutex<Vec<Upload>>>,
+    reply: Arc<Mutex<(u16, Value)>>,
+}
+
+impl FileRelay {
+    async fn start() -> FileRelay {
+        let uploads: Arc<Mutex<Vec<Upload>>> = Arc::default();
+        let done = r#"{"account":3,"chat":"Anna","status":"done","message":{"mid":"9","text":"cap"}}"#;
+        let reply = Arc::new(Mutex::new((200, relay_text(done, false))));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = listener.local_addr().unwrap().port();
+        let (got, answer) = (uploads.clone(), reply.clone());
+        tokio::task::spawn_local(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                let (got, answer) = (got.clone(), answer.clone());
+                tokio::task::spawn_local(async move {
+                    let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let (got, answer) = (got.clone(), answer.clone());
+                        async move {
+                            let (status, out) = if req.method() == hyper::Method::PUT && req.uri().path() == "/api/everflow/file" {
+                                let h = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                                let call = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, h("x-call")).unwrap();
+                                let upload = Upload { call: serde_json::from_slice(&call).unwrap(), authorization: h("authorization"), ..Upload::default() };
+                                let at = {
+                                    let mut got = got.lock().unwrap();
+                                    got.push(upload);
+                                    got.len() - 1
+                                };
+                                let mut body = req.into_body();
+                                let mut complete = true;
+                                while let Some(frame) = body.frame().await {
+                                    match frame {
+                                        Ok(f) => got.lock().unwrap()[at].bytes.extend_from_slice(f.data_ref().map_or(&[][..], |d| d)),
+                                        Err(_) => {
+                                            complete = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                got.lock().unwrap()[at].complete = Some(complete);
+                                let (status, out) = answer.lock().unwrap().clone();
+                                (status, out.to_string())
+                            } else {
+                                let req: Value = serde_json::from_slice(&req.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null);
+                                let result = relay_text(r#"{"accounts":[{"slot":3,"name":"Work","email":"w@x.it"}]}"#, false);
+                                (200, json!({"result": result, "jsonrpc": "2.0", "id": req["id"]}).to_string())
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder().status(status).header("content-type", "application/json").body(Full::new(Bytes::from(out))).unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(s), svc).await;
+                });
+            }
+        });
+        let broker = format!("http://127.0.0.1:{b}/api/token-posta");
+        let comm = Communication {
+            outlook: Outlook::new(Tokens::new(&broker, "key").unwrap()),
+            google: None,
+            teams: Teams::from_env(Some(&format!("http://127.0.0.1:{b}/mcp")), Some("relay-token")).unwrap(),
+            slack: None,
+            pacing: Pacing::off(),
+            approvals: Default::default(),
+            schedule: Default::default(),
+        };
+        let app = Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: None, calls: None });
+        FileRelay { port: start(app).await, uploads, reply }
+    }
+
+    /// chat_send with `upload` to Anna: the path of the link after /files/.
+    async fn link(&self) -> String {
+        let r = tool(self.port, "chat_send", json!({"account_id": "teams:3", "conversation_id": Relay::chat(), "upload": "big.bin", "text": "cap"})).await;
+        upload_path(&r)
+    }
+
+    /// Waits until the fake relay's last upload passes `ready`.
+    async fn until(&self, count: usize, ready: impl Fn(&Upload) -> bool) {
+        for _ in 0..500 {
+            if self.uploads.lock().unwrap().get(count - 1).is_some_and(&ready) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("upload {count} never got there");
+    }
+}
+
+fn upload_path(r: &Value) -> String {
+    let url = r["data"]["upload_url"].as_str().unwrap_or_else(|| panic!("no link: {r}"));
+    url.strip_prefix("https://mcp.test/communication/files/").unwrap().to_string()
+}
+
+/// PUT /files/<path>, no bearer; `headers` replace the Host or add.
+async fn put_file(port: u16, path: &str, body: Vec<u8>, headers: &[(&str, &str)]) -> (u16, Value) {
+    let mut req = reqwest::Client::new().put(format!("http://127.0.0.1:{port}/files/{path}")).body(body);
+    if !headers.iter().any(|(k, _)| *k == "Host") {
+        req = req.header("Host", "mcp.test");
+    }
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let r = req.send().await.unwrap();
+    let status = r.status().as_u16();
+    (status, serde_json::from_str(&r.text().await.unwrap()).unwrap_or(Value::Null))
+}
+
+#[test]
+fn an_upload_link_sends_one_file_to_a_teams_chat() {
+    set_public_url();
+    local(async {
+        let relay = FileRelay::start().await;
+        let asked = tool(relay.port, "chat_send", json!({"account_id": "teams:3", "conversation_id": Relay::chat(), "upload": "big.bin", "text": "cap"})).await;
+        assert_eq!((asked["account_id"].as_str(), asked["provider"].as_str()), (Some("teams:3"), Some("teams")), "{asked}");
+        assert!(asked["data"]["expires_at"].as_str().unwrap().ends_with('Z'), "{asked}");
+        let path = upload_path(&asked);
+        assert!(relay.uploads.lock().unwrap().is_empty());
+
+        // nothing of this takes the link's one use
+        let body = vec![0xffu8, 0, 1];
+        assert_eq!(put_file(relay.port, &path, body.clone(), &[("Host", "evil")]).await.0, 421);
+        assert_eq!(put_file(relay.port, &path, body.clone(), &[("Origin", "https://x")]).await.0, 403);
+        let (signed, _) = path.split_once('.').unwrap();
+        let forged = put_file(relay.port, &format!("{signed}.AAAA"), body.clone(), &[]).await;
+        assert_eq!((forged.0, forged.1["code"].as_str()), (404, Some("INVALID_LINK")));
+        let download = communication_mcp::identity::ticket("email_attachment", &json!({}), u64::from(u32::MAX));
+        assert_eq!(put_file(relay.port, &download, body.clone(), &[]).await.0, 404);
+        let got = reqwest::Client::new().get(format!("http://127.0.0.1:{}/files/{path}", relay.port)).header("Host", "mcp.test").send().await.unwrap();
+        assert_eq!(got.status().as_u16(), 404);
+        let old = put_file(relay.port, &communication_mcp::identity::upload_ticket("k", 1), body.clone(), &[]).await;
+        assert_eq!((old.0, old.1["code"].as_str()), (410, Some("LINK_EXPIRED")));
+        assert!(relay.uploads.lock().unwrap().is_empty());
+
+        let file: Vec<u8> = (0..3_000_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let (status, receipt) = put_file(relay.port, &path, file.clone(), &[]).await;
+        assert_eq!((status, receipt["account_id"].as_str(), receipt["data"]["status"].as_str()), (200, Some("teams:3"), Some("confirmed")), "{receipt}");
+        {
+            let uploads = relay.uploads.lock().unwrap();
+            assert_eq!(uploads.len(), 1);
+            assert_eq!(uploads[0].call, json!({"account": 3, "chat": "Anna", "name": "big.bin", "text": "cap"}));
+            assert_eq!(uploads[0].authorization, "Bearer relay-token");
+            assert!(uploads[0].bytes == file && uploads[0].complete == Some(true));
+        }
+        let again = put_file(relay.port, &path, body.clone(), &[]).await;
+        assert_eq!((again.0, again.1["code"].as_str()), (409, Some("LINK_USED")));
+        assert_eq!(relay.uploads.lock().unwrap().len(), 1);
+
+        // without a caption none goes to the relay
+        let bare = tool(relay.port, "chat_send", json!({"account_id": "teams:3", "conversation_id": Relay::chat(), "upload": "caffè.txt"})).await;
+        assert_eq!(put_file(relay.port, &upload_path(&bare), body.clone(), &[]).await.0, 200);
+        assert_eq!(relay.uploads.lock().unwrap()[1].call, json!({"account": 3, "chat": "Anna", "name": "caffè.txt"}));
+    });
+}
+
+#[test]
+fn an_upload_answers_the_relays_outcome() {
+    set_public_url();
+    local(async {
+        let relay = FileRelay::start().await;
+        let pending = r#"{"account":3,"chat":"Anna","command":4,"status":"pending","note":"the file may still arrive"}"#;
+        let cases = [
+            (409, json!({"detail": "files-no-grant: No access. (scope)"}), 409, "NOT_SENT", "files-no-grant: No access. (scope)"),
+            (503, json!({"detail": "The administrator of .env does not exist"}), 409, "NOT_SENT", "The administrator of .env does not exist"),
+            (404, json!("not found"), 409, "NOT_SENT", "TeamsRelay refused it (HTTP 404)"),
+            (200, relay_text("files-no-grant: No access. (scope)", true), 409, "NOT_SENT", "files-no-grant: No access. (scope)"),
+            (200, relay_text("files-unknown: It may have been sent.", true), 502, "PROVIDER_ERROR", "files-unknown: It may have been sent."),
+            (200, relay_text(pending, false), 202, "PENDING", "Teams is still sending it: read the chat before sending anything else here"),
+            (500, json!({"detail": "Internal error"}), 502, "PROVIDER_ERROR", "Provider request failed; write outcome may be unknown"),
+        ];
+        for (status, reply, answered, code, message) in cases {
+            *relay.reply.lock().unwrap() = (status, reply);
+            let (got, body) = put_file(relay.port, &relay.link().await, vec![1, 2, 3], &[]).await;
+            assert_eq!((got, body["code"].as_str()), (answered, Some(code)), "{status}: {body}");
+            assert_eq!(body["message"].as_str(), Some(message), "{status}");
+        }
+    });
+}
+
+#[test]
+fn a_cut_upload_reaches_the_relay_cut_and_spends_its_link() {
+    set_public_url();
+    local(async {
+        use tokio::io::AsyncWriteExt;
+        let relay = FileRelay::start().await;
+        let part = "x".repeat(1000);
+        for (count, rest) in [(1, format!("Content-Length: 1000000\r\n\r\n{part}")), (2, format!("Transfer-Encoding: chunked\r\n\r\n3e8\r\n{part}\r\n"))] {
+            let path = relay.link().await;
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", relay.port)).await.unwrap();
+            s.write_all(format!("PUT /files/{path} HTTP/1.1\r\nHost: mcp.test\r\n{rest}").as_bytes()).await.unwrap();
+            relay.until(count, |u| u.bytes.len() == 1000).await;
+            drop(s);
+            relay.until(count, |u| u.complete.is_some()).await;
+            assert_eq!(relay.uploads.lock().unwrap()[count - 1].complete, Some(false));
+            let again = put_file(relay.port, &path, vec![1], &[]).await;
+            assert_eq!((again.0, again.1["code"].as_str()), (409, Some("LINK_USED")));
+        }
+        assert_eq!(relay.uploads.lock().unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn upload_takes_one_plain_name_and_a_caption_only() {
+    set_public_url();
+    local(async {
+        let relay = FileRelay::start().await;
+        let mut ctx = communication_mcp::js::Obj::new();
+        ctx.insert("conversation".into(), json!("Anna"));
+        let message = communication_mcp::identity::resource_id("teams:3", "chat_message", "77", ctx);
+        let code = async |extra: Value| {
+            let mut args = json!({"account_id": "teams:3", "conversation_id": Relay::chat(), "upload": "a.bin"});
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            tool(relay.port, "chat_send", args).await["code"].clone()
+        };
+        for extra in [
+            json!({"files": [file("a.bin", "application/octet-stream", "AAEC")]}),
+            json!({"messages": ["one", "two"]}),
+            json!({"message_id": message}),
+            json!({"thread_id": "1"}),
+            json!({"text": "@VERDI Carla", "mentions": ["VERDI Carla"]}),
+            json!({"upload": "a/b.txt"}),
+            json!({"upload": "a\\b.txt"}),
+            json!({"upload": ".."}),
+            json!({"upload": " "}),
+            json!({"upload": "a\nb"}),
+        ] {
+            assert_eq!(code(extra.clone()).await, json!("INVALID_INPUT"), "{extra}");
+        }
+        assert_ne!(code(json!({"conversation_id": "not-a-handle"})).await, Value::Null);
+        assert!(relay.uploads.lock().unwrap().is_empty());
+    });
 }

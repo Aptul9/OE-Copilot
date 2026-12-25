@@ -5,6 +5,7 @@
 //!   /everflow/*            Authorization: Bearer <EVERFLOW_TOKEN>, read-only routes for Everflow (everflow.rs)
 //!   POST /relay/calendar   Authorization: Bearer <OUTLOOK_MCP_BROKER_KEY>, the agent's calendars of relayed mailboxes
 //!   GET /files/<ticket>    an attachment through a signed ten-minute link, no bearer (files.rs)
+//!   PUT /files/<ticket>    a file of any size for a Teams chat, through a single-use link (files.rs)
 
 use crate::communication::Communication;
 use crate::mcp::{self, Kind, error_body, kind};

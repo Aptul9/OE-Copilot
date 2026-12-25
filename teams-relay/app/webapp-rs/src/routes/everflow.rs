@@ -4,21 +4,20 @@
 
 use crate::route;
 use crate::server::Route;
+use crate::server::take_stream;
 use crate::web::{Error, Req, Res, bytes, http, json, json_with};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http_body_util::BodyExt;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
 pub fn routes() -> Vec<Route> {
-    vec![route!("GET", "/api/everflow/saved", get), route!("GET", "/api/everflow/attachment", attachment)]
+    vec![route!("GET", "/api/everflow/saved", get), route!("GET", "/api/everflow/attachment", attachment), route!("PUT", "/api/everflow/file", file, stream)]
 }
 
-/// Largest attachment /api/everflow/attachment gives.
-const MAX_ATTACHMENT: usize = 20_000_000;
-
-/// ?slot=<n>&chat=<chat as saved>&mid=<numeric id>&index=<1-based, images first, then files, as get_attachment>
-/// (src/app/api/everflow/attachment/route.ts): 200 the bytes; 404 {"error"} no such account, message or index; 409
-/// {"error"} it cannot be given now; 413 {"error"} over 20 MB.
-async fn attachment(req: Req) -> Res {
+/// The refusal of a request that does not carry MCP_TOKEN, as these routes take it.
+fn refused_token(req: &Req) -> Result<(), Error> {
     if crate::config::mcp_token().is_empty() {
         return http(404, "Not found");
     }
@@ -28,6 +27,49 @@ async fn attachment(req: Req) -> Res {
     if !crate::mcp::token_matches(req.header("authorization").as_deref()) {
         return Err(Error::Http(401, "Missing or wrong token".into(), vec![("WWW-Authenticate".into(), "Bearer realm=\"teamsrelay\"".into())]));
     }
+    Ok(())
+}
+
+/// X-Call: the base64url JSON {account, chat, name, text?} of the `chat_send` behind an upload link of the communication
+/// service.
+fn call_of(header: &str) -> Option<(i64, String, String, String)> {
+    let v: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).ok()?).ok()?;
+    let field = |k: &str| v.get(k).and_then(Value::as_str).map(String::from);
+    let (chat, name) = (field("chat")?, field("name")?);
+    let text = if v.get("text").is_some() { field("text")? } else { String::new() };
+    let fits = chat.encode_utf16().count() <= 200 && text.encode_utf16().count() <= 20_000;
+    Some((v.get("account")?.as_i64()?, chat, name, text)).filter(|_| fits)
+}
+
+/// PUT, the body the file of any size, X-Call as call_of reads it: the file sent to the chat as send_message
+/// sends files. 200 the CallToolResult of send_message; any refusal (400, 409 {"detail"}) means nothing was queued.
+async fn file(req: Req) -> Res {
+    refused_token(&req)?;
+    let Some(user) = crate::mcp::mcp_user_id()? else { return http(503, "The administrator of .env does not exist") };
+    let declared = req.declared_length().filter(|l| l.is_finite()).unwrap_or(0.0) as u64;
+    let Some(mut body) = take_stream(&req) else { return http(400, "Missing file") };
+    let sent = match req.header("x-call").and_then(|h| call_of(&h)) {
+        Some((account, chat, name, text)) => crate::mcp::tools::send_upload(&user, account, &chat, &text, &name, &mut body, declared).await,
+        None => crate::mcp::tools::refuse("Missing or invalid X-Call: account, chat (at most 200 characters), name and text (at most 20000)"),
+    };
+    match sent {
+        Ok(result) => Ok(json_with(200, &result)),
+        Err(e) => {
+            // the rest of the file is read and dropped: an answer while it still arrives would be lost with the connection
+            while let Some(Ok(_)) = body.frame().await {}
+            Ok(json_with(409, &json!({ "detail": crate::mcp::tools::error_text(e) })))
+        }
+    }
+}
+
+/// Largest attachment /api/everflow/attachment gives.
+const MAX_ATTACHMENT: usize = 20_000_000;
+
+/// ?slot=<n>&chat=<chat as saved>&mid=<numeric id>&index=<1-based, images first, then files, as get_attachment>
+/// (src/app/api/everflow/attachment/route.ts): 200 the bytes; 404 {"error"} no such account, message or index; 409
+/// {"error"} it cannot be given now; 413 {"error"} over 20 MB.
+async fn attachment(req: Req) -> Res {
+    refused_token(&req)?;
     let slot = integer(req.query_param("slot"), 0, 0xffff_ffff);
     let index = integer(req.query_param("index"), 1, 1000);
     let mid = req.query_param("mid").unwrap_or_default();
@@ -76,15 +118,7 @@ fn integer(v: Option<String>, min: i64, max: i64) -> Option<i64> {
 
 /// ?since=<ms>&max_rows=<n>: {"slots": [{"slot", "snapshot"} | {"slot", "error"}]}, active slots in slot order.
 async fn get(req: Req) -> Res {
-    if crate::config::mcp_token().is_empty() {
-        return http(404, "Not found");
-    }
-    if req.headers.contains_key("origin") {
-        return http(403, "Requests from web pages are not accepted");
-    }
-    if !crate::mcp::token_matches(req.header("authorization").as_deref()) {
-        return Err(Error::Http(401, "Missing or wrong token".into(), vec![("WWW-Authenticate".into(), "Bearer realm=\"teamsrelay\"".into())]));
-    }
+    refused_token(&req)?;
     let since = integer(req.query_param("since"), 0, MAX_SAFE_INTEGER);
     let max_rows = integer(req.query_param("max_rows"), 1, 100_000);
     let (Some(since), Some(max_rows)) = (since, max_rows) else { return http(400, "since (ms) and max_rows (1 to 100000) are required") };

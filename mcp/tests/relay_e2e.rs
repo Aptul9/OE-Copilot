@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef-test";
 const POLICY: &str = "A policy of the tenant refuses file access for this account.";
+const LARGE: usize = 60_000_000;
 
 fn bytes(n: usize) -> Vec<u8> {
     (0..n).map(|i| ((i * 31 + 2) % 251) as u8).collect()
@@ -62,6 +63,19 @@ fn touch(dir: &Path, name: &str) {
     std::fs::write(dir.join(name), "").unwrap();
 }
 
+/// A memory figure of this process from /proc, in bytes.
+fn memory(field: &str) -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with(field)).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 1024
+}
+
+/// The command chat_send's description gives, against this server: the link names the public address.
+async fn curl(file: PathBuf, url: String) -> std::process::Output {
+    let run = move || std::process::Command::new("curl").args(["-sS", "--fail-with-body", "-H", "Host: mcp.test", "-T"]).arg(file).arg(url).output();
+    tokio::task::spawn_blocking(run).await.unwrap().expect("curl")
+}
+
 #[test]
 #[ignore = "needs `e2e::serve` of teamsrelay-web running with the same RELAY_E2E_DIR"]
 fn relay_e2e() {
@@ -75,6 +89,8 @@ fn relay_e2e() {
         getrandom::fill(&mut key).unwrap();
         // SAFETY: set once, before anything reads it
         unsafe { std::env::set_var("COMMUNICATION_ID_KEY", key.iter().map(|b| format!("{b:02x}")).collect::<String>()) };
+        // SAFETY: as above
+        unsafe { std::env::set_var("MCP_PUBLIC_URL", "https://mcp.test/communication") };
         let broker = "http://127.0.0.1:9/api/token-posta";
         let comm = Communication {
             outlook: Outlook::new(Tokens::new(broker, "key").unwrap()),
@@ -114,6 +130,28 @@ fn relay_e2e() {
         let r = send(&member, json!({"text": "@x", "mentions": ["x"], "files": [file("mcp-tiny.bin", 100)]})).await;
         assert_eq!(r["code"], json!("INVALID_INPUT"), "{r}");
         println!("mcp: files with mentions refused INVALID_INPUT: mocked");
+
+        // a file of any size: the tool answers a link and one PUT sends it, through both servers without being held
+        let asked = send(&notes, json!({"upload": "mcp-large.bin", "text": "mcp large caption"})).await;
+        let url = asked["data"]["upload_url"].as_str().unwrap_or_else(|| panic!("{asked}"));
+        let url = url.replace("https://mcp.test/communication", &format!("http://127.0.0.1:{mcp}"));
+        let large = dir.join("mcp-large.bin");
+        std::fs::write(&large, bytes(LARGE)).unwrap();
+        touch(&dir, "measure");
+        wait_for(dir.join("measuring"), 60).await;
+        std::fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before = memory("VmRSS:");
+        let put = curl(large.clone(), url.clone()).await;
+        let grew = memory("VmHWM:").saturating_sub(before);
+        touch(&dir, "measured");
+        let r: Value = serde_json::from_slice(&put.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&put.stderr)));
+        assert!(put.status.success() && done(&r).0, "{}", done(&r).1);
+        assert!(grew < 30_000_000, "the MCP grew by {grew} bytes");
+        println!("mcp: {LARGE} bytes through an upload link with curl, peak memory of the MCP up {grew}: mocked");
+        println!("relay: {}: mocked", wait_for(dir.join("memory"), 60).await);
+        let again = curl(large, url).await;
+        assert!(!again.status.success() && String::from_utf8_lossy(&again.stdout).contains("LINK_USED"), "{again:?}");
+        println!("mcp: the same link again refused LINK_USED: mocked");
 
         // Graph takes the account's file access away, in the other process
         touch(&dir, "refuse");

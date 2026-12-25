@@ -38,17 +38,21 @@ struct Case {
 }
 
 /// The sends in the order they happen: the phone first, then the communication MCP. Each driver repeats the name of its
-/// large file, which the drive numbers.
-const SENDS: [Case; 6] = [
+/// large file, which the drive numbers, and the MCP ends with one through an upload link.
+const SENDS: [Case; 7] = [
     Case { name: "phone-tiny.bin", shown: "phone-tiny.bin", size: 100, salt: 1, to: To::Notes, caption: "" },
     Case { name: "phone-big.bin", shown: "phone-big.bin", size: 4_000_000, salt: 1, to: To::Member, caption: "phone caption" },
     Case { name: "phone-big.bin", shown: "phone-big 1.bin", size: 4_000_000, salt: 1, to: To::Member, caption: "phone caption again" },
     Case { name: "mcp-tiny.bin", shown: "mcp-tiny.bin", size: 100, salt: 2, to: To::Notes, caption: "" },
     Case { name: "mcp-big.bin", shown: "mcp-big.bin", size: 4_000_000, salt: 2, to: To::Member, caption: "mcp caption" },
     Case { name: "mcp-big.bin", shown: "mcp-big 1.bin", size: 4_000_000, salt: 2, to: To::Member, caption: "mcp caption again" },
+    Case { name: "mcp-large.bin", shown: "mcp-large.bin", size: LARGE, salt: 2, to: To::Notes, caption: "mcp large caption" },
 ];
 
 const IMAGE_SIZE: usize = 5_000_000;
+const LARGE: usize = 60_000_000;
+/// The bytes of one upload range of the agent.
+const RANGE: usize = 3_276_800;
 const NOTES_CHAT: &str = "Me Myself (You)";
 const MEMBER_CHAT: &str = "Syn Member";
 
@@ -82,6 +86,13 @@ fn put(dir: &Path, name: &str, text: &str) {
     let tmp = dir.join(format!(".{name}.tmp"));
     std::fs::write(&tmp, text).expect("scratch file");
     std::fs::rename(tmp, dir.join(name)).expect("scratch rename");
+}
+
+/// A memory figure of this process from /proc, in bytes.
+fn memory(field: &str) -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").expect("status");
+    let line = status.lines().find(|l| l.starts_with(field)).expect("field");
+    line.split_whitespace().nth(1).and_then(|n| n.parse::<usize>().ok()).expect("kB") * 1024
 }
 
 struct Reply {
@@ -215,13 +226,8 @@ fn check(sim: &Sim, secrets: &[String], other: &str, member_conv: &str, agent_ta
         assert_eq!((f.size, f.sha256.as_str()), (s.size, digest(&bytes(s.size, s.salt)).as_str()), "bytes of {}", s.shown);
     }
     let ranges: Vec<String> = recs.iter().filter(|r| r.kind == "upload.range").map(|r| r.range.clone().expect("a range")).collect();
-    let want: Vec<String> = SENDS
-        .iter()
-        .flat_map(|s| {
-            if s.size == 100 { vec!["bytes 0-99/100".to_string()] } else { vec!["bytes 0-3276799/4000000".into(), "bytes 3276800-3999999/4000000".into()] }
-        })
-        .collect();
-    assert_eq!(ranges, want, "ranges of every upload");
+    let want: Vec<String> =
+        SENDS.iter().flat_map(|s| (0..s.size).step_by(RANGE).map(|a| format!("bytes {a}-{}/{}", (a + RANGE).min(s.size) - 1, s.size))).collect();
     assert!(recs.iter().filter(|r| r.kind.starts_with("upload.")).all(|r| !r.authz), "no upload request carries Authorization");
     assert_eq!(recs.iter().filter(|r| r.kind == "graph.session").count(), SENDS.len(), "one upload session per send");
     let (members, notes): (Vec<_>, Vec<_>) = SENDS.iter().zip(&files).partition(|(s, _)| s.to == To::Member);
@@ -473,12 +479,27 @@ async fn proof() {
     put(&dir, "ready.json", &json!({ "port": port, "token": relay_token, "notes": NOTES_CHAT, "member": MEMBER_CHAT }).to_string());
     let end = Instant::now() + Duration::from_secs(300);
     let mut refused = None;
+    let mut before = None;
     while !dir.join("done").exists() {
         if refused.is_none() && dir.join("refuse").exists() {
             sim.refuse_files(true);
             refused = Some(sim.recs().len());
             put(&dir, "refused", "");
             println!("phone: Graph refuses the account its files from here: mocked");
+        }
+        // the peak of this process while the large file crosses it; the simulated drive keeps one copy of it
+        if before.is_none() && dir.join("measure").exists() {
+            std::fs::write("/proc/self/clear_refs", "5").expect("clear_refs");
+            before = Some(memory("VmRSS:"));
+            put(&dir, "measuring", "");
+        }
+        if let Some(b) = before
+            && dir.join("measured").exists()
+            && !dir.join("memory").exists()
+        {
+            let grew = memory("VmHWM:").saturating_sub(b);
+            assert!(grew < LARGE + 30_000_000, "the relay grew by {grew} bytes");
+            put(&dir, "memory", &format!("peak memory of the relay up {grew}, the {LARGE} of the simulated drive included"));
         }
         assert!(Instant::now() < end, "the MCP driver did not finish in 300 s");
         tokio::time::sleep(Duration::from_millis(100)).await;

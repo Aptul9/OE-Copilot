@@ -526,6 +526,8 @@ impl State {
                     return bytes_of(graph_error(400, "invalidRange"));
                 }
                 up.total = total;
+                // one allocation: a file of any size then costs its own size, which the memory check of the large one counts on
+                up.data.reserve_exact(total - up.data.len());
                 if a != up.data.len() {
                     return bytes_of((416, next(up.data.len())));
                 }
@@ -695,7 +697,7 @@ impl Sim {
         }
         let (stray, tag) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0u64)));
         let http: Http = {
-            let (stray, st, tag, call) = (stray.clone(), st.clone(), tag.clone(), net.http());
+            let (stray, st, tag, call, net) = (stray.clone(), st.clone(), tag.clone(), net.http(), net.clone());
             Rc::new(move |r: Request| -> LocalBoxFuture<'static, Result<Response, String>> {
                 let parsed = url::Url::parse(&r.url).ok();
                 let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("").to_string();
@@ -716,7 +718,10 @@ impl Sim {
                     stray.set(stray.get() + 1);
                     return Box::pin(async { Err("simulated: no such host".to_string()) });
                 }
-                call(r)
+                // the fake network logs every request, which nothing here reads: with its bodies, a second copy of each file
+                let sent = call(r);
+                net.clear();
+                sent
             })
         };
         Sim { http, st, stray, tag }

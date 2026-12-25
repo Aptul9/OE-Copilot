@@ -1,6 +1,8 @@
-//! Outlook REST v2.0 transport, one for mail and calendars, and the folder tree.
+//! Outlook REST v2.0 transport, one for mail and calendars, and the folder tree. A mailbox goes one of two ways: with a
+//! token of the broker (tokens.rs) from here, or through the computer that holds its sign-in (relayed.rs).
 
 use crate::js::{Obj, encode_uri_component as q, string};
+use crate::relayed::{Ask, Mailbox, Payload, Relayed};
 use crate::tokens::Tokens;
 use crate::{Error, Result, http_client};
 use regex::Regex;
@@ -22,14 +24,34 @@ pub fn rest_base() -> String {
 
 pub struct Outlook {
     pub tokens: Tokens,
+    /// None without TeamsRelay
+    pub relayed: Option<Relayed>,
 }
 
 impl Outlook {
     pub fn new(tokens: Tokens) -> Self {
-        Outlook { tokens }
+        Outlook { tokens, relayed: None }
+    }
+
+    /// The mailbox of a relay behind this exact address, None for one of the broker. The broker comes first, and a mailbox
+    /// of its own needs nothing of TeamsRelay.
+    pub async fn relayed(&self, account: &str) -> Result<Option<Mailbox>> {
+        let Some(r) = self.relayed.as_ref().filter(|_| account.contains('@')) else { return Ok(None) };
+        let has = |l: Result<Vec<crate::tokens::Account>>| l.is_ok_and(|l| l.iter().any(|a| a.upn.eq_ignore_ascii_case(account)));
+        if has(self.tokens.accounts(false).await) {
+            return Ok(None);
+        }
+        match r.find(account).await {
+            // a row the broker sent within two minutes of expiry is not cached
+            Err(_) if has(self.tokens.accounts(true).await) => Ok(None),
+            r => r,
+        }
     }
 
     pub async fn upn(&self, account: Option<&str>) -> Result<String> {
+        if let Some(m) = self.relayed(account.unwrap_or("")).await? {
+            return Ok(m.address);
+        }
         Ok(self.tokens.pick(account, false).await?.upn)
     }
 
@@ -37,13 +59,29 @@ impl Outlook {
         self.request(account, p, "GET", None, &[]).await
     }
 
-    /// One request; a 401 reloads tokens from the broker once and retries. Error bodies are cut short: they may quote
-    /// mail content.
+    /// One request, either way. Error bodies are cut short: they may quote mail content.
     pub async fn request(&self, account: &str, p: &str, method: &str, data: Option<&Value>, extra: &[(&str, &str)]) -> Result<Value> {
         static PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^me(?:[/?]|$)").expect("fixed"));
         if !PATH.is_match(p) || p.contains(['\r', '\n', '\\']) {
             return Err(Error::provider("Invalid Outlook request path"));
         }
+        let path = p.split('?').next().unwrap_or("");
+        let (status, text) = match (self.relayed(account).await?, &self.relayed) {
+            (Some(m), Some(r)) => r.request(&m, &Ask { method, path: p, headers: extra, body: data.map(Payload::Json) }).await?,
+            _ => self.direct(account, p, method, data, extra).await?,
+        };
+        if !(200..300).contains(&status) {
+            return Err(outlook_error(status, method, path, &text));
+        }
+        if text.is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_str(&text).map_err(|_| Error::provider(format!("Outlook API answered non-JSON on {method} {path}")))
+    }
+
+    /// With a token of the broker; a 401 reloads tokens once and retries.
+    async fn direct(&self, account: &str, p: &str, method: &str, data: Option<&Value>, extra: &[(&str, &str)]) -> Result<(u16, String)> {
+        let path = p.split('?').next().unwrap_or("");
         let mut retry = true;
         loop {
             let a = self.tokens.pick(Some(account), !retry).await?;
@@ -60,26 +98,19 @@ impl Outlook {
                 // a POST without a length gets 411 from Outlook (messages/{id}/send)
                 req = req.header("Content-Length", "0");
             }
-            let path = p.split('?').next().unwrap_or("");
             let r = req.send().await.map_err(|e| failed(method, path, e))?;
             let status = r.status().as_u16();
             if status == 401 && retry {
                 retry = false;
                 continue;
             }
-            let text = r.text().await.map_err(|e| failed(method, path, e))?;
-            if !(200..300).contains(&status) {
-                return Err(outlook_error(status, method, path, &text));
-            }
-            if text.is_empty() {
-                return Ok(json!({}));
-            }
-            return serde_json::from_str(&text).map_err(|_| Error::provider(format!("Outlook API answered non-JSON on {method} {path}")));
+            return Ok((status, r.text().await.map_err(|e| failed(method, path, e))?));
         }
     }
 
     /// A file of 3 MB or more on a message: an upload session, then the bytes in ranges under 4 MB to the address it
-    /// gives, which carries its own authorization: no token goes with them.
+    /// gives, which carries its own authorization: no token goes with them. The computer of a relayed mailbox keeps that
+    /// address and gives a name for it (`relay-upload:<name>`): the ranges go through it too.
     pub async fn upload(&self, account: &str, message_id: &str, name: &str, content_type: &str, bytes: &[u8]) -> Result<()> {
         let total = bytes.len();
         let mut item = json!({"AttachmentType": "File", "Name": name, "Size": total});
@@ -90,41 +121,54 @@ impl Outlook {
         let s = self.request(account, &session, "POST", Some(&json!({"AttachmentItem": item})), &[]).await?;
         let url = s.get("UploadUrl").and_then(Value::as_str).unwrap_or("");
         let same_host = |u: &str| url::Url::parse(u).ok().map(|u| u.origin());
-        if url.is_empty() || same_host(url) != same_host(&rest_base()) {
+        let relayed = self.relayed(account).await?;
+        let kept = url.strip_prefix("relay-upload:").map(|name| format!("upload/{name}"));
+        if (relayed.is_some() && kept.is_none()) || (relayed.is_none() && (url.is_empty() || same_host(url) != same_host(&rest_base()))) {
             return Err(Error::comm("PROVIDER_ERROR", "Outlook upload session address is not on the Outlook API host"));
         }
         let mut start = 0;
         while start < total {
             let end = (start + UPLOAD_CHUNK).min(total);
-            let r = http_client()
-                .put(url)
-                .timeout(Duration::from_secs(120))
-                .header("Content-Type", "application/octet-stream")
-                .header("Content-Range", format!("bytes {start}-{}/{total}", end - 1))
-                .body(bytes[start..end].to_vec())
-                .send()
-                .await;
-            let refused = match r {
-                Ok(r) => {
-                    let status = r.status().as_u16();
-                    let text = r.text().await.unwrap_or_default();
-                    match status {
-                        201 if end == total => return Ok(()),
-                        200 if end < total => None,
-                        200..300 => Some(Error::comm("PROVIDER_ERROR", format!("Outlook upload of {name} stopped at byte {end} of {total} with {status}"))),
-                        _ => Some(outlook_error(status, "PUT", "upload session", &text)),
-                    }
+            let range = format!("bytes {start}-{}/{total}", end - 1);
+            let r = match (&relayed, &self.relayed, &kept) {
+                (Some(m), Some(r), Some(path)) => {
+                    r.request(m, &Ask { method: "PUT", path, headers: &[("content-range", &range)], body: Some(Payload::Bytes(&bytes[start..end])) }).await
                 }
-                Err(e) => Some(failed("PUT", "upload session", e)),
+                _ => put(url, &range, bytes[start..end].to_vec()).await,
+            };
+            let refused = match r {
+                Ok((201, _)) if end == total => return Ok(()),
+                Ok((200, _)) if end < total => None,
+                Ok((status @ 200..300, _)) => {
+                    Some(Error::comm("PROVIDER_ERROR", format!("Outlook upload of {name} stopped at byte {end} of {total} with {status}")))
+                }
+                Ok((status, text)) => Some(outlook_error(status, "PUT", "upload session", &text)),
+                Err(e) => Some(e),
             };
             if let Some(e) = refused {
-                let _ = http_client().delete(url).timeout(Duration::from_secs(30)).send().await;
+                match (&relayed, &self.relayed, &kept) {
+                    (Some(m), Some(r), Some(path)) => drop(r.request(m, &Ask { method: "DELETE", path, headers: &[], body: None }).await),
+                    _ => drop(http_client().delete(url).timeout(Duration::from_secs(30)).send().await),
+                }
                 return Err(e);
             }
             start = end;
         }
         Err(Error::comm("PROVIDER_ERROR", format!("Attachment {name} is empty")))
     }
+}
+
+async fn put(url: &str, range: &str, bytes: Vec<u8>) -> Result<(u16, String)> {
+    let r = http_client()
+        .put(url)
+        .timeout(Duration::from_secs(120))
+        .header("Content-Type", "application/octet-stream")
+        .header("Content-Range", range)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| failed("PUT", "upload session", e))?;
+    Ok((r.status().as_u16(), r.text().await.unwrap_or_default()))
 }
 
 /// Byte range per PUT of an upload session: Outlook wants each under 4 MB.

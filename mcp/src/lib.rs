@@ -17,6 +17,7 @@ pub mod mail;
 pub mod mcp;
 pub mod outlook;
 pub mod pacing;
+pub mod relayed;
 pub mod schedule;
 pub mod schema;
 pub mod send;

@@ -37,6 +37,10 @@ impl Gateway {
         Ok(Gateway { base, key: key.to_string() })
     }
 
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
     pub async fn call(&self, path: &str, body: Option<&Value>) -> Result<Value> {
         if !ENDPOINTS.contains(&path) {
             return Err(Error::provider("Unknown communication endpoint"));

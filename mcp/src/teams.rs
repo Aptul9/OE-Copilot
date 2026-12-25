@@ -11,8 +11,8 @@ use url::Url;
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct Teams {
-    url: Url,
-    token: String,
+    pub(crate) url: Url,
+    pub(crate) token: String,
     next: AtomicU64,
 }
 

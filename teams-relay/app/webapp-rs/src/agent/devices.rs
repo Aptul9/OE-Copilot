@@ -127,6 +127,27 @@ impl AppDb {
         v
     }
 
+    /// The owner and the `added` stamp of this slot from one fresh read of its row, when the row is that of a light
+    /// account that can join a meeting: light, not refreshing, not stopped, not being checked, no shared account and no
+    /// relay token. Never cached, and not the browser predicate of `light_mode`.
+    pub fn binding(&self) -> Option<(String, i64)> {
+        self.row(" AND refreshing = 0")
+    }
+
+    /// The same row without the refresh condition: the identity a worker is started on. The flag is transient and does not
+    /// gate the pin; `binding` tests it when Join is advertised or used.
+    pub fn identity(&self) -> Option<(String, i64)> {
+        self.row("")
+    }
+
+    fn row(&self, refreshing: &str) -> Option<(String, i64)> {
+        let sql = format!(
+            "SELECT owner_id, added FROM teams_accounts WHERE slot=? AND light > 0{refreshing} AND stopped = 0 AND check_every = 0 AND checking = 0 \
+             AND shared_account = '' AND relay_token = ''"
+        );
+        self.use_db(|c| c.query_row(&sql, [self.slot], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional(), None).filter(|(owner, _)| !owner.is_empty())
+    }
+
     /// Every status page of the server, none while the web app has not created the table; None when app.db cannot be
     /// read.
     pub fn status_pages(&self) -> Option<Vec<StatusPageRow>> {

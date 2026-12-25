@@ -2,12 +2,14 @@
 //! commands the agent runs on Teams (the same ones the app queues). A refusal is an error whose text the client sees.
 
 use crate::accounts::{account_summary, up_since};
+use crate::agent::files::{Reason, SLOWEST, is_name};
 use crate::appdb::{self, Slot};
 use crate::commands::{self, command_of};
 use crate::js::{self, set, truthy_opt};
 use crate::slotdb::{SlotReader, slot_dir, with_slot};
 use crate::state::{Viewing, key};
 use crate::web::{Error, Res, now_ms};
+use hyper::body::Body;
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -62,6 +64,14 @@ pub struct Wait {
 pub const COMMAND_WAIT: Wait = Wait { timeout_ms: 45_000, poll_ms: 300 };
 const OPEN_WAIT: Wait = Wait { timeout_ms: 30_000, poll_ms: 500 };
 
+/// A call with files waits longer: the agent has 80 s to upload and share and 15 s more to post the message.
+pub const FILE_WAIT: Wait = Wait { timeout_ms: 100_000, poll_ms: 300 };
+
+/// How long send_message waits for the agent.
+pub fn send_wait(a: &Map<String, Value>) -> Wait {
+    if a.contains_key("files") { FILE_WAIT } else { COMMAND_WAIT }
+}
+
 /// The tool `name` with arguments already checked against its schema.
 pub async fn call(user_id: &str, name: &str, a: &Map<String, Value>) -> Value {
     match name {
@@ -70,7 +80,7 @@ pub async fn call(user_id: &str, name: &str, a: &Map<String, Value>) -> Value {
         "read_chat" => answer(read_chat(user_id, a)),
         "refresh_chat" => answer(refresh_chat(user_id, a, OPEN_WAIT).await),
         "list_activity" => answer(list_activity(user_id, a)),
-        "send_message" => answer(send_message(user_id, a, COMMAND_WAIT).await),
+        "send_message" => answer(send_message(user_id, a, send_wait(a)).await),
         "react_message" => answer(react_message(user_id, a, COMMAND_WAIT).await),
         "edit_message" => answer(edit_message(user_id, a, COMMAND_WAIT).await),
         "delete_message" => answer(message_command(user_id, a, "delete", "the delete", COMMAND_WAIT).await),
@@ -346,6 +356,11 @@ struct Ran {
 
 async fn run(slot: i64, kind: &str, arg1: &str, arg2: &str, wait: Wait) -> Res<Ran> {
     let id = commands::queue(slot, kind, arg1, arg2)?;
+    wait_for(slot, id, wait).await
+}
+
+/// Waits for a queued command; past `wait` it is reported pending, and it stays queued.
+async fn wait_for(slot: i64, id: i64, wait: Wait) -> Res<Ran> {
     let deadline = Instant::now() + Duration::from_millis(wait.timeout_ms);
     loop {
         if let Some((st, result)) = status_of(slot, id)?
@@ -363,6 +378,11 @@ async fn run(slot: i64, kind: &str, arg1: &str, arg2: &str, wait: Wait) -> Res<R
 /// What a tool answers once its command ran: the message as the agent saved it right after (null when not among the
 /// saved ones). A failed command may still have reached Teams (the agent stopped while it ran, Teams did not show it).
 fn outcome(s: &Slot, chat: &str, ran: &Ran, what: &str, mid: Option<&str>) -> Res<Value> {
+    outcome_noted(s, chat, ran, what, mid, "Queued, not run yet: the agent runs it within 2 minutes or drops it. read_chat shows the outcome later")
+}
+
+/// outcome with the note a pending command gets.
+fn outcome_noted(s: &Slot, chat: &str, ran: &Ran, what: &str, mid: Option<&str>, pending: &str) -> Res<Value> {
     if ran.status == "failed" {
         return refuse(format!("Teams did not confirm {what}: read_chat (or refresh_chat) shows whether it happened, check before trying again"));
     }
@@ -372,7 +392,7 @@ fn outcome(s: &Slot, chat: &str, ran: &Ran, what: &str, mid: Option<&str>) -> Re
     out.insert("command".into(), json!(ran.id));
     out.insert("status".into(), json!(ran.status));
     if ran.status == "pending" {
-        out.insert("note".into(), json!("Queued, not run yet: the agent runs it within 2 minutes or drops it. read_chat shows the outcome later"));
+        out.insert("note".into(), json!(pending));
         return Ok(Value::Object(out));
     }
     let message = with_slot(s.slot, |r| {
@@ -387,25 +407,195 @@ fn outcome(s: &Slot, chat: &str, ran: &Ran, what: &str, mid: Option<&str>) -> Re
     Ok(Value::Object(out))
 }
 
+static DATA_URL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^data:[^,]*;base64,").expect("fixed"));
+
+/// v without its data: URL prefix and white space.
+fn bare_base64(v: &str) -> String {
+    DATA_URL.replace(v, "").chars().filter(|c| !c.is_whitespace() && *c != '\u{feff}').collect()
+}
+
 /// base64 of an image, a data: URL included.
 fn image_bytes(v: &str) -> Res<Vec<u8>> {
-    static DATA_URL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^data:[^,]*;base64,").expect("fixed"));
-    let bare: String = DATA_URL.replace(v, "").chars().filter(|c| !c.is_whitespace() && *c != '\u{feff}').collect();
-    let data = js::base64_decode_lenient(&bare);
+    let data = js::base64_decode_lenient(&bare_base64(v));
     if data.is_empty() {
         return refuse("image is not base64");
     }
     Ok(data)
 }
 
+const MAX_FILES: usize = 5;
+const FILES_ALONE: &str = "files go alone or with a caption in text: no image, reply_to or mentions with them";
+const FILE_PENDING: &str = "the file may still arrive: read the chat before sending again";
+/// The details of a failed file send a caller may read; any other detail stays in the relay.
+const FILE_DETAILS: [&str; 1] = ["account unknown"];
+const PADDING_OPTIONAL: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new().with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
+/// A file of a call: the name it shows, the type the caller gave it and its bytes.
+#[derive(Clone)]
+pub struct Attached {
+    pub name: String,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+/// What a refused or failed file send answers: the reason, its sentence and, when it is one of the fixed words, the detail.
+fn file_failure(reason: Reason, detail: &str) -> String {
+    let word = if FILE_DETAILS.contains(&detail) { format!(" ({detail})") } else { String::new() };
+    format!("files-{}: {}{word}", reason.as_str(), reason.sentence())
+}
+
+/// The bytes of a file, strict base64 (a data: URL included), 1 byte to 10 MB.
+fn file_bytes(v: &str) -> Res<Vec<u8>> {
+    use base64::Engine;
+    let Ok(data) = PADDING_OPTIONAL.decode(bare_base64(v)) else { return refuse("a file is not base64") };
+    if data.is_empty() {
+        return refuse(file_failure(Reason::Empty, ""));
+    }
+    if data.len() > crate::uploads::MAX_UPLOAD {
+        return refuse("a file is larger than 10 MB");
+    }
+    Ok(data)
+}
+
+fn attached(v: &Value) -> Res<Attached> {
+    let field = |k: &str| v.get(k).and_then(Value::as_str);
+    let (Some(name), Some(mime), Some(data)) = (field("name"), field("mime_type"), field("data")) else {
+        return refuse("each file needs name, mime_type and data as text");
+    };
+    if !is_name(name) {
+        return refuse("a file name is a plain name of 1 to 255 characters: no path, no control character");
+    }
+    if mime.encode_utf16().count() > 200 {
+        return refuse("mime_type is longer than 200 characters");
+    }
+    Ok(Attached { name: name.into(), mime: mime.into(), data: file_bytes(data)? })
+}
+
+/// Every file of the call checked, or the refusal of the first that is not.
+fn attachments(v: Option<&Value>) -> Res<Vec<Attached>> {
+    let Some(list) = v.and_then(Value::as_array).filter(|l| (1..=MAX_FILES).contains(&l.len())) else { return refuse("files: send 1 to 5 files") };
+    list.iter().map(attached).collect()
+}
+
+/// A PNG, JPEG, GIF or WebP by its bytes with an image type goes the inline way, through no OneDrive.
+fn is_inline_image(f: &Attached) -> bool {
+    crate::uploads::image_ext(&f.data).is_some() && f.mime.trim().to_ascii_lowercase().starts_with("image/")
+}
+
+fn unstage(slot: i64, staged: &[String]) {
+    for name in staged {
+        let _ = std::fs::remove_file(crate::uploads::uploads_dir(slot).join(name));
+    }
+}
+
+/// Saves the files to the uploads of the slot and queues the `sendfile` that names them. A failure before the command
+/// is queued removes the files this call saved and nothing else; once it is queued the agent owns them.
+pub fn stage_and_queue(slot: i64, chat: &str, text: &str, files: &[Attached]) -> Res<i64> {
+    let mut staged: Vec<String> = vec![];
+    for f in files {
+        match crate::uploads::save_file(slot, &f.data) {
+            Ok(name) => staged.push(name),
+            Err(e) => {
+                unstage(slot, &staged);
+                return Err(e);
+            }
+        }
+    }
+    let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+    queue_sendfile(slot, chat, text, &staged, &names)
+}
+
+/// The `sendfile` that names the staged uploads, which are removed when it is not queued.
+fn queue_sendfile(slot: i64, chat: &str, text: &str, staged: &[String], names: &[&str]) -> Res<i64> {
+    let named: Vec<Value> = staged.iter().zip(names).map(|(file, name)| json!({ "file": file, "name": name })).collect();
+    commands::queue(slot, "sendfile", chat, &js::stringify(&json!({ "files": named, "text": text }))).inspect_err(|_| unstage(slot, staged))
+}
+
 fn command(kind: &str, fields: Value) -> Res<(String, String, String)> {
     command_of(kind, fields.as_object().expect("an object"))
 }
 
-/// A message, a reply with quote, a message tagging people (@name in the text, name in mentions) or an image with an
-/// optional caption.
+/// Saves an image and queues its `sendimage`. A failure before the command is queued removes the image; once it is
+/// queued the agent owns it.
+async fn send_image(s: &Slot, chat: &str, data: &[u8], text: &str, wait: Wait) -> Res<Ran> {
+    let file = crate::uploads::save_image(s.slot, data)?;
+    let id = commands::queue(s.slot, "sendimage", chat, &js::stringify(&json!({ "file": file, "text": text })))
+        .inspect_err(|_| unstage(s.slot, std::slice::from_ref(&file)))?;
+    wait_for(s.slot, id, wait).await
+}
+
+/// One to five files with an optional caption. One PNG, JPEG, GIF or WebP with an image type keeps the inline image
+/// path; everything else is a `sendfile`, which only an account with a light sign-in of its own can run. Every file is
+/// checked before anything is saved.
+async fn send_files(s: &Slot, a: &Map<String, Value>, wait: Wait) -> Res<Value> {
+    let chat = arg_str(a, "chat");
+    let text = arg_str(a, "text");
+    let mentions = a.get("mentions").and_then(Value::as_array).is_some_and(|m| !m.is_empty());
+    if truthy_opt(a.get("image")) || truthy_opt(a.get("reply_to")) || mentions {
+        return refuse(FILES_ALONE);
+    }
+    let files = attachments(a.get("files"))?;
+    if let [f] = files.as_slice()
+        && is_inline_image(f)
+    {
+        can_act(s, chat)?;
+        let ran = send_image(s, chat, &f.data, text, wait).await?;
+        return outcome_noted(s, chat, &ran, "the image was sent", None, FILE_PENDING);
+    }
+    takes_files(s, chat)?;
+    let id = stage_and_queue(s.slot, chat, text, &files)?;
+    file_outcome(s, chat, id, files.len(), wait).await
+}
+
+/// The refusals of a `sendfile`, before anything is saved.
+fn takes_files(s: &Slot, chat: &str) -> Res<()> {
+    if let Some(why) = commands::files_refusal(s) {
+        return refuse(file_failure(why, ""));
+    }
+    can_act(s, chat)
+}
+
+/// What a call with files answers once its `sendfile` is queued.
+async fn file_outcome(s: &Slot, chat: &str, id: i64, files: usize, wait: Wait) -> Res<Value> {
+    let ran = wait_for(s.slot, id, wait).await?;
+    let reason = ran.result.get("reason").and_then(Value::as_str).and_then(Reason::parse);
+    if let (true, Some(reason)) = (ran.status == "failed", reason) {
+        return refuse(file_failure(reason, ran.result.get("detail").and_then(Value::as_str).unwrap_or("")));
+    }
+    let what = if files == 1 { "the file was sent" } else { "the files were sent" };
+    outcome_noted(s, chat, &ran, what, None, FILE_PENDING)
+}
+
+/// One file of any size for a chat, its body staged in the uploads as it arrives (routes/everflow.rs): the refusals,
+/// slot and `sendfile` of send_message with files. Err: nothing was queued. Ok: the CallToolResult send_message gives,
+/// waited for as long as the agent gives a file of that size.
+pub async fn send_upload<B>(user_id: &str, account: i64, chat: &str, text: &str, name: &str, body: B, declared: u64) -> Res<Value>
+where
+    B: Body<Data = bytes::Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    if !is_name(name) {
+        return refuse("a file name is a plain name of 1 to 255 characters: no path, no control character");
+    }
+    let s = account_of(user_id, Some(account))?;
+    takes_files(&s, chat)?;
+    let file = crate::uploads::save_stream(s.slot, body, declared, crate::uploads::free_space).await?;
+    let size = std::fs::metadata(crate::uploads::uploads_dir(s.slot).join(&file)).map_or(declared, |m| m.len());
+    let id = queue_sendfile(s.slot, chat, text, std::slice::from_ref(&file), &[name])?;
+    let wait = Wait { timeout_ms: FILE_WAIT.timeout_ms + size / SLOWEST * 1000, ..FILE_WAIT };
+    Ok(answer(file_outcome(&s, chat, id, 1, wait).await))
+}
+
+/// A message, a reply with quote, a message tagging people (@name in the text, name in mentions), an image with an
+/// optional caption or files with an optional caption.
 pub async fn send_message(user_id: &str, a: &Map<String, Value>, wait: Wait) -> Res<Value> {
     let s = account_of(user_id, arg_int(a, "account"))?;
+    if a.contains_key("files") {
+        return send_files(&s, a, wait).await;
+    }
     let chat = arg_str(a, "chat");
     let text = arg_str(a, "text");
     let image = truthy_opt(a.get("image"));
@@ -419,14 +609,7 @@ pub async fn send_message(user_id: &str, a: &Map<String, Value>, wait: Wait) -> 
     }
     can_act(&s, chat)?;
     if image {
-        let file = crate::uploads::save_image(s.slot, &image_bytes(arg_str(a, "image"))?)?;
-        let ran = match run(s.slot, "sendimage", chat, &js::stringify(&json!({ "file": file, "text": text })), wait).await {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = std::fs::remove_file(crate::uploads::uploads_dir(s.slot).join(&file));
-                return Err(e);
-            }
-        };
+        let ran = send_image(&s, chat, &image_bytes(arg_str(a, "image"))?, text, wait).await?;
         return outcome(&s, chat, &ran, "the image was sent", None);
     }
     if reply_to {
@@ -581,19 +764,23 @@ fn saved_image(slot: i64, f: Option<&Value>) -> Option<(Vec<u8>, &'static str)> 
     Some((data, crate::uploads::image_type(&extname(f)[1..])))
 }
 
-/// A SharePoint or OneDrive file downloaded with the Teams session (the download command, waited for): its saved name
-/// and bytes, or why not, with the saved name when the download ran but the file has not reached the server yet.
-async fn download(slot: i64, url: &str, raw_name: Option<&Value>, wait: Wait) -> Result<(String, Vec<u8>), (String, Option<String>)> {
+/// A SharePoint or OneDrive file downloaded as the account (the download command, waited for): its saved name
+/// and size, or why not, with the saved name when the download ran but the file has not reached the server yet.
+async fn download(slot: i64, url: &str, raw_name: Option<&Value>, wait: Wait) -> Result<(String, usize), (String, Option<String>)> {
     let mut args = Map::new();
     set(&mut args, "name", raw_name.cloned());
     let ran = run(slot, "download", url, &js::stringify(&Value::Object(args)), wait).await.map_err(|e| (message_of(e), None))?;
     let f = ran.result.get("f").and_then(Value::as_str).filter(|_| ran.result.is_object()).map(String::from);
     let Some(f) = f.filter(|f| ran.status == "done" && FILE_NAME.is_match(f)) else {
-        let note = if ran.status == "pending" { "download still queued: ask again in a minute" } else { "Teams did not give the file" };
+        let note = if ran.status == "pending" {
+            "download still queued: ask again in a minute"
+        } else {
+            ran.result.get("error").and_then(Value::as_str).unwrap_or("Teams did not give the file")
+        };
         return Err((note.into(), None));
     };
     match downloaded(slot, &f, wait).await {
-        Some(data) => Ok((f, data)),
+        Some(size) => Ok((f, size)),
         None => Err(("downloaded, not on the server yet: ask again in a minute".into(), Some(f))),
     }
 }
@@ -604,13 +791,18 @@ fn type_of_file(name: &str) -> &'static str {
     file_type(&ext).unwrap_or(if TEXT_EXT.is_match(&ext) { "text/plain" } else { "application/octet-stream" })
 }
 
-/// The file of a finished download: a relay uploads it to the server right after, so it may come a little later.
-async fn downloaded(slot: i64, f: &str, wait: Wait) -> Option<Vec<u8>> {
-    let file = slot_dir(slot).join("files").join(f);
+fn files_path(slot: i64, f: &str) -> std::path::PathBuf {
+    slot_dir(slot).join("files").join(f)
+}
+
+/// The size of the file of a finished download: a relay uploads it to the server right after, so it may come a little
+/// later.
+async fn downloaded(slot: i64, f: &str, wait: Wait) -> Option<usize> {
+    let file = files_path(slot, f);
     let deadline = Instant::now() + Duration::from_millis(wait.timeout_ms.min(20_000));
     loop {
-        if let Ok(data) = std::fs::read(&file) {
-            return Some(data);
+        if let Ok(meta) = std::fs::metadata(&file) {
+            return Some(meta.len() as usize);
         }
         if Instant::now() > deadline {
             return None;
@@ -721,7 +913,7 @@ async fn file_block(
         return None;
     }
     let app_link = |f: &str| format!("{}/files/{f}?a={}&name={}", crate::config::app_url(), s.slot, js::encode_uri_component(name));
-    let (f, data) = match download(s.slot, url, raw_name, wait).await {
+    let (f, size) = match download(s.slot, url, raw_name, wait).await {
         Ok(got) => got,
         Err((note, saved)) => {
             at.insert("note".into(), json!(note));
@@ -731,11 +923,15 @@ async fn file_block(
     };
     let link = app_link(&f);
     at.insert("link".into(), json!(link));
-    if data.len() > MAX_INLINE {
-        let mb = (data.len() as f64 / 1e6 + 0.5).floor();
+    if size > MAX_INLINE {
+        let mb = (size as f64 / 1e6 + 0.5).floor();
         at.insert("note".into(), json!(format!("{} MB, too large to carry here: open the link signed in to the app", js::number_to_string(mb))));
         return None;
     }
+    let Ok(data) = std::fs::read(files_path(s.slot, &f)) else {
+        at.insert("note".into(), json!("downloaded, not on the server yet: ask again in a minute"));
+        return None;
+    };
     let kind = type_of_file(name);
     Some(if kind.starts_with("image/") {
         json!({ "type": "image", "data": js::base64_std(&data), "mimeType": kind })
@@ -757,8 +953,8 @@ fn too_large(size: usize) -> (u16, String) {
 }
 
 /// One attachment of a saved message of a slot, at most `max` bytes, for Everflow (routes/everflow.rs, as fetchAttachment
-/// of src/lib/mcp/tools.ts): a saved image, a public image link, a SharePoint or OneDrive file the agent downloads with
-/// the Teams session. 404 no such message or index; 409 it cannot be given now (account without a browser, download
+/// of src/lib/mcp/tools.ts): a saved image, a public image link, a SharePoint or OneDrive file the agent downloads as
+/// the account. 404 no such message or index; 409 it cannot be given now (shared account, download
 /// still queued, image not saved yet); 413 over `max`.
 pub async fn attachment_bytes(slot: i64, chat: &str, mid: &str, index: usize, max: usize, wait: Wait) -> Res<Attachment> {
     let m = with_slot(slot, |r| Ok(r.messages(chat).into_iter().find(|x| x.get("mid").and_then(Value::as_str) == Some(mid))))?;
@@ -791,8 +987,11 @@ pub async fn attachment_bytes(slot: i64, chat: &str, mid: &str, index: usize, ma
     }
     let name = x.name.as_ref().map_or_else(|| "file".to_string(), |n| js::string(Some(n)));
     match download(slot, url, x.name.as_ref(), wait).await {
-        Ok((_, data)) if data.len() > max => Ok(Err(too_large(data.len()))),
-        Ok((_, data)) => Ok(Ok((data, type_of_file(&name).to_string(), name))),
+        Ok((_, size)) if size > max => Ok(Err(too_large(size))),
+        Ok((f, _)) => Ok(match std::fs::read(files_path(slot, &f)) {
+            Ok(data) => Ok((data, type_of_file(&name).to_string(), name)),
+            Err(_) => Err((409, "downloaded, not on the server yet: ask again in a minute".into())),
+        }),
         Err((note, _)) => Ok(Err((409, note))),
     }
 }

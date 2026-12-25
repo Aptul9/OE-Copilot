@@ -7,6 +7,7 @@ import {
   MessageArgs,
   parseArgs,
   ReactArgs,
+  stagedUploads,
   TextArgs,
   type CommandType,
   type OpenReason,
@@ -16,7 +17,7 @@ import {
 import { IMAGE_TYPES, MEDIA_NAME, type ImageExt } from "@/shared/slot-db/rows";
 import { cmdResultKey, membersKey, STATE, type Members } from "@/shared/slot-db/state";
 import type { Outcome } from "../commands";
-import { COMMAND_MAX_AGE } from "../commands";
+import { COMMAND_MAX_AGE, dropExpiredUploads } from "../commands";
 import { nowSeconds } from "../context";
 import { markViewing } from "../jobs/conversation";
 import { imageKey } from "../logic/files";
@@ -227,6 +228,11 @@ export function lightHandlers(reads: Reads): Partial<Record<CommandType, Handler
     sendimage: sendImage,
     members,
     sendmentions: sendMentions,
+    // the files go out of the Rust light agent: this one deletes the uploads and ends the command as failed
+    sendfile: async (l, { arg2 }) => {
+      for (const f of stagedUploads(arg2)) fs.rmSync(path.join(l.config.uploadsDir, f), { force: true });
+      return "failed";
+    },
     activity: async () => ((await reads.activity()) ? "done" : "failed"),
     resync: async () => (await reads.list(), "done"),
     // the outcome goes as a push: it also shows that notifications reach the phone
@@ -247,9 +253,12 @@ export async function runLightCommands(l: Light, handlers: Partial<Record<Comman
     const call = ["answer", "hangup", "mute"].includes(cmd.type);
     if ((lane === "calls" && !call) || (lane === "other" && call)) continue;
     const expired = l.store.expirePendingCommands(COMMAND_MAX_AGE);
-    if (expired) log.warn("cmd", "waited too long, not run", { commands: expired });
+    if (expired.length) {
+      dropExpiredUploads(l.config.uploadsDir, expired);
+      log.warn("cmd", "waited too long, not run", { commands: expired.length });
+    }
     if (l.store.commandStatus(cmd.id) !== "pending") continue;
-    log.info("CMD", cmd.type, { id: cmd.id, arg: cmd.type === "download" ? undefined : cmd.arg1 });
+    log.info("CMD", cmd.type, { id: cmd.id, arg: cmd.type === "download" || cmd.type === "sendfile" ? undefined : cmd.arg1 });
     l.store.startCommand(cmd.id);
     const handler = handlers[cmd.type as CommandType];
     let outcome: Outcome = "failed";

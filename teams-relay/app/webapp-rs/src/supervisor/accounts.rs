@@ -4,7 +4,7 @@
 
 use super::broker::{Binding, broker_env};
 use super::config::{AccountsConfig, Env};
-use super::light_host::{LightHost, LightHostLike, fork_host};
+use super::light_host::{InputAck, InputOp, LightHost, LightHostLike, fork_host};
 use super::process::{Command, Lines, ProcessLike, Supervised};
 use futures_util::future::LocalBoxFuture;
 use serde_json::{Value, json};
@@ -288,6 +288,28 @@ impl Accounts {
         Ok(())
     }
 
+    /// An op of the link handoff to the light host of account `n`, which must be wanted and running there. A put the host
+    /// did not answer in time is revoked once, and the revoke is waited for; a probe is never revoked.
+    pub async fn join_input(&self, n: Option<i64>, m: &InputOp) -> Result<InputAck, AccountError> {
+        let n = check(n)?;
+        let Some(host) = self.host.clone() else { return Ok(InputAck::Refused("unsupported")) };
+        let running = || self.accounts.borrow().get(&n).is_some_and(|a| a.light.active() && a.light.running());
+        if !running() {
+            return Ok(InputAck::Refused("inactive"));
+        }
+        let mut ack = host.input(n, m).await;
+        // an answer for a slot that stopped while it was awaited is not an answer: what a put left there is asked back
+        let stale = ack == InputAck::Accepted && !running();
+        if stale {
+            ack = InputAck::Gone;
+        }
+        if (ack == InputAck::Timeout || stale) && m.op() == "put" {
+            let revoke = InputOp { link: None, owner: None, epoch: None, probe: false, ..m.clone() };
+            host.input(n, &revoke).await;
+        }
+        Ok(ack)
+    }
+
     /// Agent first: it would log the browser as gone.
     pub async fn stop(&self, n: Option<i64>) -> Result<(), AccountError> {
         let n = check(n)?;
@@ -444,6 +466,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// How the scripted host answers an op: after this many ms, with this answer.
+    pub type Script = Rc<dyn Fn(i64, &InputOp) -> (u64, InputAck)>;
+
+    /// A light host of a test: its slots are fake processes, and what it was asked to hand over is recorded and answered as
+    /// the test says.
+    pub struct ScriptedHost {
+        pub calls: Rc<RefCell<Vec<String>>>,
+        pub commands: Rc<RefCell<Vec<Command>>>,
+        pub inputs: Rc<RefCell<Vec<(i64, InputOp)>>>,
+        pub script: RefCell<Script>,
+    }
+
+    impl ScriptedHost {
+        pub fn new(calls: Rc<RefCell<Vec<String>>>, commands: Rc<RefCell<Vec<Command>>>) -> Rc<ScriptedHost> {
+            let script: Script = Rc::new(|_, _| (0, InputAck::Accepted));
+            Rc::new(ScriptedHost { calls, commands, inputs: Rc::default(), script: RefCell::new(script) })
+        }
+    }
+
+    impl LightHostLike for ScriptedHost {
+        fn slot(&self, n: i64, command: Box<dyn Fn() -> Command>) -> Rc<dyn ProcessLike> {
+            Rc::new(FakeProcess { name: format!("light-{n}"), calls: self.calls.clone(), stop_ms: 0, wanted: Cell::new(false), command, commands: self.commands.clone() })
+        }
+
+        fn input(&self, n: i64, m: &InputOp) -> LocalBoxFuture<'_, InputAck> {
+            self.inputs.borrow_mut().push((n, m.clone()));
+            let (delay, ack) = (self.script.borrow().clone())(n, m);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                ack
+            })
+        }
+    }
+
     pub struct World {
         pub calls: Rc<RefCell<Vec<String>>>,
         pub commands: Rc<RefCell<Vec<Command>>>,
@@ -570,6 +626,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_light_host_command_carries_the_calling_settings() {
+        let mut c = cfg();
+        c.agent_env.insert("CALLING_MEDIA".into(), "webrtc-rs".into());
+        c.agent_env.insert("CALLING_TURN_PROBE".into(), "0".into());
+        let env = light_command(7, &c, None).env.expect("env");
+        assert_eq!((env["CALLING_MEDIA"].as_str(), env["CALLING_TURN_PROBE"].as_str()), ("webrtc-rs", "0"));
+    }
+
+    #[test]
     fn the_light_agent_runs_alone_and_a_start_stops_it() {
         run(async {
             let (a, w) = accounts_with(cfg(), 0, None);
@@ -660,25 +725,12 @@ pub(crate) mod tests {
     #[test]
     fn the_light_slots_on_the_host_get_the_command_of_a_single_light_process() {
         run(async {
-            struct Host(Rc<RefCell<Vec<String>>>, Rc<RefCell<Vec<Command>>>);
-            impl LightHostLike for Host {
-                fn slot(&self, n: i64, command: Box<dyn Fn() -> Command>) -> Rc<dyn ProcessLike> {
-                    Rc::new(FakeProcess {
-                        name: format!("light-{n}"),
-                        calls: self.0.clone(),
-                        stop_ms: 0,
-                        wanted: Cell::new(false),
-                        command,
-                        commands: self.1.clone(),
-                    })
-                }
-            }
             let c = cfg();
             let calls_: Rc<RefCell<Vec<String>>> = Rc::default();
             let cmds: Rc<RefCell<Vec<Command>>> = Rc::default();
             let mut hc = c.clone();
             hc.light_host = true;
-            let (a, w) = accounts_with(hc, 0, Some(Rc::new(Host(calls_.clone(), cmds.clone()))));
+            let (a, w) = accounts_with(hc, 0, Some(ScriptedHost::new(calls_.clone(), cmds.clone())));
             a.light(Some(2), None).await.expect("light");
             assert_eq!(*calls_.borrow(), ["start light-2"]);
             assert_eq!(*cmds.borrow(), [light_command(2, &c, None)]);

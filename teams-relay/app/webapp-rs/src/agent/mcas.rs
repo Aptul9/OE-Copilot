@@ -597,21 +597,21 @@ impl McasSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent::testing::{Net, Seen, response, run, temp_dir};
     use sha2::Digest;
 
-    const TENANT: &str = "11111111-2222-3333-4444-555555555555";
+    pub(crate) const TENANT: &str = "11111111-2222-3333-4444-555555555555";
     const GATEWAY: &str = "tenant.access.mcas.ms";
     const BOOTSTRAP: &str = "https://mcas-proxyweb.mcas.ms/js-bootstrap.js?McasTsid=42&type=window";
 
     fn stored() -> StoredToken {
-        StoredToken { refresh_token: "old-rt".into(), client_id: TEAMS_WEB_CLIENT.into(), tenant_id: TENANT.into(), region: "emea".into(), expires_on: 2000 }
+        StoredToken { refresh_token: "old-rt".into(), client_id: TEAMS_WEB_CLIENT.into(), tenant_id: TENANT.into(), region: "emea".into(), expires_on: 2000, capture_id: None }
     }
 
     #[derive(Default, Clone)]
-    struct Options {
+    pub(crate) struct Options {
         wrong_state: bool,
         integrity: bool,
         sessions: Option<Value>,
@@ -628,20 +628,23 @@ mod tests {
         Url::parse(u).ok()?.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.to_string())
     }
 
-    fn setup(o: Options) -> (Net, PathBuf, McasSession) {
-        let file = temp_dir().join("mcas-session.json");
-        let cookie = json!({ "name": "ESTSAUTHPERSISTENT", "value": "private-cookie", "domain": ".login.microsoftonline.com", "path": "/", "expires": 90000 });
-        let proxy = json!({ "name": "AdallomAuth00", "value": "private-cookie", "domain": ".mcas.ms", "path": "/", "expires": 90000 });
+    /// The session the browser captured, its cookies ending at `expires` (Unix seconds).
+    pub(crate) fn write_session(file: &Path, expires: i64) {
+        let cookie = json!({ "name": "ESTSAUTHPERSISTENT", "value": "private-cookie", "domain": ".login.microsoftonline.com", "path": "/", "expires": expires });
+        let proxy = json!({ "name": "AdallomAuth00", "value": "private-cookie", "domain": ".mcas.ms", "path": "/", "expires": expires });
         let data = json!({ "userAgent": "browser-ua", "loginHint": "me@example.com", "tenantId": TENANT, "appOrigin": "https://teams.microsoft.com", "bootstrapUrl": BOOTSTRAP, "cookies": [cookie, proxy] });
-        std::fs::write(&file, data.to_string()).expect("session");
+        std::fs::write(file, data.to_string()).expect("session");
+    }
+
+    /// The proxy, Microsoft and the token endpoint, as one answer to a request.
+    pub(crate) fn responder(o: Options) -> Rc<dyn Fn(&Seen) -> crate::agent::http::Response> {
         let settings = json!({
             "suffixDomainName": "mcas.ms", "niptuckSubDomainName": "mcas-proxyweb", "tenantId": "a-different-mcas-internal-tenant",
             "authUserData": "private-proxy-auth", "topFrameSaasId": 42, "topFrameSaasIdParamEnabled": true,
             "extendedTopFrameSaasIdParamEnabled": true, "resolveNavigationRequestByUrlEnabled": true, "urlIntegrityEnforcementEnabled": o.integrity,
         });
-        let net = Net::new();
         let state = Rc::new(RefCell::new((String::new(), String::new())));
-        net.respond(move |s: &Seen| {
+        Rc::new(move |s: &Seen| {
             let u = Url::parse(&s.url).expect("url");
             let host = u.host_str().unwrap_or("");
             if s.method == "GET" {
@@ -692,7 +695,15 @@ mod tests {
             assert_eq!((host, s.header("Origin")), ("login.microsoftonline.com", Some("null")));
             let access = if o.wrong_tenant { format!("header.{}.signature", crate::js::base64_url(br#"{"tid":"other-tenant"}"#)) } else { "new-access".into() };
             response(200, &[], &json!({ "refresh_token": "new-rt", "access_token": access }).to_string())
-        });
+        })
+    }
+
+    fn setup(o: Options) -> (Net, PathBuf, McasSession) {
+        let file = temp_dir().join("mcas-session.json");
+        write_session(&file, 90000);
+        let net = Net::new();
+        let answer = responder(o);
+        net.respond(move |s: &Seen| answer(s));
         let session = McasSession::with_clock(file.clone(), net.http(), Rc::new(|| 1_000_000));
         (net, file, session)
     }

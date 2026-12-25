@@ -8,15 +8,19 @@ use super::jobs::{SIGN_IN_TRY_AFTER, SIGN_IN_TRY_EVERY, SIGN_IN_TRY_WAIT, host_o
 use super::media::behind_mcas;
 use crate::agent::browser::scripts::{self, st};
 use crate::agent::browser::{Page, Point};
+use crate::agent::http::Http;
 use crate::agent::mcas::{McasSession, mcas_session_file};
 use crate::agent::session::{MicrosoftSession, TEAMS_WEB_CLIENT, session_file};
+use crate::agent::store::CaptureId;
 use crate::agent::teams::auth::region_of;
 use crate::agent::token::StoredToken;
 use crate::agent::{info, now_ms, now_s, warn};
 use crate::state::{LightSignIn, key};
+use futures_util::future::LocalBoxFuture;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 
 const SIGN_IN_TRY: &str = "sign_in_try";
@@ -308,19 +312,64 @@ pub async fn capture_light_token(a: &Agent) -> bool {
     }
 }
 
+/// What the capture reads from the page and its browser; the tests give it synthetic cookies, entries and answers.
+pub(super) trait CaptureSource {
+    fn url(&self) -> String;
+    fn refresh_tokens(&self) -> LocalBoxFuture<'_, Vec<MsalEntry>>;
+    fn cookies(&self) -> LocalBoxFuture<'_, Result<Vec<Value>, String>>;
+    fn user_agent(&self) -> LocalBoxFuture<'_, Result<String, String>>;
+    fn capture_mcas<'a>(&'a self, file: &'a Path, http: &'a Http, tenant_id: &'a str, login_hint: &'a str, user_agent: &'a str) -> LocalBoxFuture<'a, bool>;
+    fn warn(&self, message: &str);
+    /// Called just before each persistent write of the capture: "begin", "session", "token", "status", "commit". Tests only.
+    #[cfg(test)]
+    fn before(&self, _write: &str) {}
+}
+
+struct PageSource(Rc<Page>);
+
+impl CaptureSource for PageSource {
+    fn url(&self) -> String {
+        self.0.url()
+    }
+
+    fn refresh_tokens(&self) -> LocalBoxFuture<'_, Vec<MsalEntry>> {
+        Box::pin(refresh_tokens(&self.0))
+    }
+
+    fn cookies(&self) -> LocalBoxFuture<'_, Result<Vec<Value>, String>> {
+        Box::pin(async move { self.0.browser().ok_or("no browser")?.cookies().await })
+    }
+
+    fn user_agent(&self) -> LocalBoxFuture<'_, Result<String, String>> {
+        Box::pin(async move { Ok::<String, String>(crate::js::string(Some(&self.0.eval_js("navigator.userAgent").await?))) })
+    }
+
+    fn capture_mcas<'a>(&'a self, file: &'a Path, http: &'a Http, tenant_id: &'a str, login_hint: &'a str, user_agent: &'a str) -> LocalBoxFuture<'a, bool> {
+        Box::pin(crate::agent::mcas::capture(file, http, &self.0, tenant_id, login_hint, user_agent))
+    }
+
+    fn warn(&self, message: &str) {
+        warn("light", message, &[]);
+    }
+}
+
 async fn capture(a: &Agent) -> Result<bool, String> {
-    let file = &a.config.light_token_file;
     let page = a.page().ok_or("no page")?;
-    let now = now_s();
+    capture_with(a, &PageSource(page), now_s()).await
+}
+
+/// The capture of the light sign-in from `source` at second `now`.
+pub(super) async fn capture_with(a: &Agent, source: &dyn CaptureSource, now: i64) -> Result<bool, String> {
+    let file = &a.config.light_token_file;
     let sign = light_sign_in(a);
-    let browser = sign.browser == Some(true) || sign.mcas == Some(true) || behind_mcas(&page.url());
+    let browser = sign.browser == Some(true) || sign.mcas == Some(true) || behind_mcas(&source.url());
     let fresh = a.store.get_state(FRESH_SIGN_IN).parse::<f64>().unwrap_or(0.0) > sign.at;
     let ending = browser && sign.at != 0.0 && (sign.refused || sign.expires_on - (now as f64) < ENDING as f64);
     if ending && !fresh {
         return Ok(false);
     }
     let previous = StoredToken::load(file);
-    let rt = teams_refresh_token(&refresh_tokens(&page).await);
+    let rt = teams_refresh_token(&source.refresh_tokens().await);
     let tenant_id = rt
         .as_ref()
         .and_then(|r| r.home_account_id.split('.').nth(1).filter(|t| !t.is_empty()).map(String::from))
@@ -356,23 +405,31 @@ async fn capture(a: &Agent) -> Result<bool, String> {
         (None, Some(p)) => p.expires_on,
         (None, None) => return Ok(false),
     };
-    let browser_of = page.browser().ok_or("no browser")?;
-    let cookies = browser_of.cookies().await?;
+    let cookies = source.cookies().await?;
     let region = region_of(&cookies);
     let login = regex::Regex::new(r"(?i)^\.?login\.microsoftonline\.com$").expect("fixed");
     let microsoft: Vec<Map<String, Value>> =
         cookies.iter().filter(|c| login.is_match(c["domain"].as_str().unwrap_or(""))).filter_map(|c| c.as_object().cloned()).collect();
-    let user_agent = crate::js::string(Some(&page.eval_js("navigator.userAgent").await?));
+    let user_agent = source.user_agent().await?;
     let login_hint = email_of(a);
     let estsauth = regex::Regex::new("(?i)^ESTSAUTH(?:PERSISTENT|LIGHT)?$").expect("fixed");
-    if microsoft.iter().any(|c| estsauth.is_match(c.get("name").and_then(Value::as_str).unwrap_or(""))) {
-        let s = MicrosoftSession { user_agent: user_agent.clone(), login_hint: login_hint.clone(), cookies: microsoft };
-        MicrosoftSession::save(&session, &s).map_err(|e| crate::agent::text_of(&e))?;
-    } else if unchanged {
+    let has_session = microsoft.iter().any(|c| estsauth.is_match(c.get("name").and_then(Value::as_str).unwrap_or("")));
+    if !has_session && unchanged {
         return Ok(false);
     }
+    // from here the capture writes: its id takes the fence before the first session, MCAS or token write
+    let capture = CaptureId::fresh();
+    #[cfg(test)]
+    source.before("begin");
+    a.store.begin_meeting_capture(&capture).map_err(|_| "meeting capture begin failed".to_string())?;
+    if has_session {
+        let s = MicrosoftSession { user_agent: user_agent.clone(), login_hint: login_hint.clone(), cookies: microsoft };
+        #[cfg(test)]
+        source.before("session");
+        MicrosoftSession::save(&session, &s).map_err(|e| crate::agent::text_of(&e))?;
+    }
     let mcas_file = mcas_session_file(file);
-    let mut mcas = rt.is_some() && browser && crate::agent::mcas::capture(&mcas_file, &a.http, &page, &tenant_id, &login_hint, &user_agent).await;
+    let mut mcas = rt.is_some() && browser && source.capture_mcas(&mcas_file, &a.http, &tenant_id, &login_hint, &user_agent).await;
     let pick = |own: Option<String>, old: Option<String>| own.or(old).ok_or_else(|| "Cannot read properties of null".to_string());
     let mut token = StoredToken {
         refresh_token: pick(rt.as_ref().map(|r| r.secret.clone()), previous.as_ref().map(|p| p.refresh_token.clone()))?,
@@ -380,6 +437,7 @@ async fn capture(a: &Agent) -> Result<bool, String> {
         tenant_id,
         region: if rt.is_some() { region } else { pick(None, previous.as_ref().map(|p| p.region.clone()))? },
         expires_on,
+        capture_id: None,
     };
     if mcas {
         // the cached tokens of the page may be refused already: a family just validated goes to the light host
@@ -394,6 +452,9 @@ async fn capture(a: &Agent) -> Result<bool, String> {
             }
         }
     }
+    token.capture_id = Some(json!(capture.as_str()));
+    #[cfg(test)]
+    source.before("token");
     token.save(file).map_err(|e| crate::agent::text_of(&e))?;
     let mut row = json!({
         "at": if rt.is_some() { json!(now) } else { crate::web::num(sign.at) },
@@ -408,7 +469,19 @@ async fn capture(a: &Agent) -> Result<bool, String> {
     } else if browser {
         row["browser"] = json!(true);
     }
-    a.store.set_state(key::LIGHT_TOKEN, &crate::js::stringify(&row));
+    // the capture is ready only once its status is saved too; a failure here leaves it pending and is never retried
+    #[cfg(test)]
+    source.before("status");
+    match a.store.set_light_token_status(&capture, &crate::js::stringify(&row)) {
+        Ok(()) => {
+            #[cfg(test)]
+            source.before("commit");
+            if a.store.finish_meeting_capture(&capture).is_err() {
+                source.warn("meeting capture commit failed");
+            }
+        }
+        Err(_) => source.warn("meeting capture status failed"),
+    }
     if let Some(r) = &rt {
         *a.captured.borrow_mut() = Some(r.secret.clone());
     }

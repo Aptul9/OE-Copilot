@@ -1,0 +1,1116 @@
+{
+  "_meta": {
+    "status": "Synthetic test data for the meeting join tests. Every value in it is fictitious.",
+    "derived_from": "The link grammar of the meeting join design (spec section 2, rules A-01 to A-17).",
+    "final_fixture_shape": "The tests read text and kind of each case (kind is code, ids or null) and the template keys prefix, pad_char, total_length and suffix of each generated case. Every other key (id, class, source, parts, note, ruling) is an explanatory note, which the tests ignore.",
+    "source_values": "derived = follows from the stated grammar but no sentence of the design names this exact case. listed = named in the design.",
+    "fictitious_values": {
+      "host": "teams.microsoft.com (the one host the grammar names; every path part below is invented)",
+      "code_12": "123456789012",
+      "thread": "19:meeting_ZmljdGl0aW91cw@thread.v2",
+      "tenant_Tid": "00000000-0000-4000-8000-000000000001",
+      "organizer_Oid": "00000000-0000-4000-8000-000000000002",
+      "passcode": "abc123"
+    },
+    "text_escapes": "Standard JSON escapes. \\t \\n \\r \\f are ASCII whitespace. Non-ASCII characters are written as \\u escapes.",
+    "generated_cases": "Cases under generated_cases carry no literal text. The reader expands the template: the prefix and the pad char repeated until prefix plus padding is exactly total_length characters, then the optional suffix is appended.",
+    "revision": "The 17 ambiguous items A-01 to A-17 are resolved and are cases L-157 to L-176, L-206 and L-207. source ruled = fixed by a rule of the design."
+  },
+  "cases": [
+    {
+      "id": "L-001",
+      "class": "accept-code",
+      "source": "listed",
+      "text": "https://teams.microsoft.com/meet/123456789012",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-002",
+      "class": "accept-code",
+      "source": "listed",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=abc123",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": "abc123"
+      }
+    },
+    {
+      "id": "L-003",
+      "class": "accept-code-boundary",
+      "source": "listed",
+      "note": "code 9 digits, lower bound",
+      "text": "https://teams.microsoft.com/meet/123456789",
+      "kind": "code",
+      "parts": {
+        "code": "123456789",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-004",
+      "class": "accept-code-boundary",
+      "source": "listed",
+      "note": "code 15 digits",
+      "text": "https://teams.microsoft.com/meet/123456789012345",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012345",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-005",
+      "class": "accept-code",
+      "source": "derived",
+      "note": "leading zeros are digits",
+      "text": "https://teams.microsoft.com/meet/000000001",
+      "kind": "code",
+      "parts": {
+        "code": "000000001",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-006",
+      "class": "accept-passcode-boundary",
+      "source": "listed",
+      "note": "passcode 1 character, lower bound",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=a",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": "a"
+      }
+    },
+    {
+      "id": "L-007",
+      "class": "accept-passcode-boundary",
+      "source": "listed",
+      "note": "passcode 32 characters, upper bound (26 letters + 6 digits)",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=abcdefghijklmnopqrstuvwxyz012345",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": "abcdefghijklmnopqrstuvwxyz012345"
+      }
+    },
+    {
+      "id": "L-008",
+      "class": "accept-passcode",
+      "source": "derived",
+      "note": "digits only and upper case only",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=123456",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": "123456"
+      }
+    },
+    {
+      "id": "L-009",
+      "class": "accept-passcode",
+      "source": "derived",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=ABCDEF",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": "ABCDEF"
+      }
+    },
+    {
+      "id": "L-010",
+      "class": "accept-other-query",
+      "source": "listed",
+      "note": "other query parameters ignored, before and after p",
+      "text": "https://teams.microsoft.com/meet/123456789012?foo=bar&p=abc123&utm=x",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": "abc123"
+      }
+    },
+    {
+      "id": "L-011",
+      "class": "accept-other-query",
+      "source": "listed",
+      "note": "other query parameters and no p",
+      "text": "https://teams.microsoft.com/meet/123456789012?foo=bar",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-012",
+      "class": "accept-ids",
+      "source": "listed",
+      "note": "legacy shape, lower-case percent escapes",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:meeting_ZmljdGl0aW91cw@thread.v2",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "id": "L-013",
+      "class": "accept-ids",
+      "source": "derived",
+      "note": "upper-case percent escapes",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3Ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7B%22Tid%22%3A%2200000000-0000-4000-8000-000000000001%22%2C%22Oid%22%3A%2200000000-0000-4000-8000-000000000002%22%7D",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:meeting_ZmljdGl0aW91cw@thread.v2",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "id": "L-014",
+      "class": "accept-ids",
+      "source": "listed",
+      "note": "thread suffix .skype",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.skype/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:meeting_ZmljdGl0aW91cw@thread.skype",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "id": "L-015",
+      "class": "accept-ids",
+      "source": "listed",
+      "note": "other query parameters ignored",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d&anon=true&foo=bar",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:meeting_ZmljdGl0aW91cw@thread.v2",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "id": "L-016",
+      "class": "accept-ids",
+      "source": "derived",
+      "note": "context JSON carries Tid and Oid plus an extra key; only Tid and Oid are read",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%2c%22IsBroadcastMeeting%22%3afalse%7d",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:meeting_ZmljdGl0aW91cw@thread.v2",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "id": "L-017",
+      "class": "accept-whitespace",
+      "source": "listed",
+      "note": "leading space",
+      "text": " https://teams.microsoft.com/meet/123456789012",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-018",
+      "class": "accept-whitespace",
+      "source": "listed",
+      "note": "trailing space",
+      "text": "https://teams.microsoft.com/meet/123456789012 ",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-019",
+      "class": "accept-whitespace",
+      "source": "listed",
+      "note": "tab both sides",
+      "text": "\thttps://teams.microsoft.com/meet/123456789012?p=abc123\t",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": "abc123"
+      }
+    },
+    {
+      "id": "L-020",
+      "class": "accept-whitespace",
+      "source": "listed",
+      "note": "LF both sides",
+      "text": "\nhttps://teams.microsoft.com/meet/123456789012\n",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-021",
+      "class": "accept-whitespace",
+      "source": "listed",
+      "note": "CRLF trailing",
+      "text": "https://teams.microsoft.com/meet/123456789012\r\n",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-022",
+      "class": "accept-whitespace",
+      "source": "derived",
+      "note": "form feed is ASCII whitespace (vertical tab refused, see L-157)",
+      "text": "\fhttps://teams.microsoft.com/meet/123456789012\f",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-023",
+      "class": "accept-whitespace",
+      "source": "listed",
+      "note": "mixed whitespace run both sides",
+      "text": " \t\r\n https://teams.microsoft.com/meet/123456789012?p=abc123 \r\n\t ",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": "abc123"
+      }
+    },
+    {
+      "id": "L-024",
+      "class": "accept-whitespace",
+      "source": "listed",
+      "note": "legacy shape with surrounding whitespace",
+      "text": "  https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d\n",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:meeting_ZmljdGl0aW91cw@thread.v2",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "id": "L-025",
+      "class": "accept-code",
+      "source": "live",
+      "note": "code 16 digits, as Teams gave on 2026-12-25",
+      "text": "https://teams.microsoft.com/meet/1234567890123456?p=abc123",
+      "kind": "code",
+      "parts": {
+        "code": "1234567890123456",
+        "passcode": "abc123"
+      }
+    },
+    {
+      "id": "L-026",
+      "class": "accept-code",
+      "source": "derived",
+      "note": "code 20 digits, upper bound",
+      "text": "https://teams.microsoft.com/meet/12345678901234567890",
+      "kind": "code",
+      "parts": {
+        "code": "12345678901234567890",
+        "passcode": null
+      }
+    },
+    {
+      "id": "L-027",
+      "class": "accept-code",
+      "source": "derived",
+      "note": "the newer host",
+      "text": "https://teams.cloud.microsoft/meet/123456789012?p=abc123",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": "abc123"
+      }
+    },
+    {
+      "id": "L-028",
+      "class": "accept-ids",
+      "source": "derived",
+      "note": "the newer host, legacy shape",
+      "text": "https://teams.cloud.microsoft/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/0?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:meeting_ZmljdGl0aW91cw@thread.v2",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "id": "L-029",
+      "class": "accept-ids",
+      "source": "derived",
+      "note": "the meeting of a channel: the thread with its post",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3aZmljdGl0aW91cw%40thread.tacv2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:ZmljdGl0aW91cw@thread.tacv2;messageid=1700000000000",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "id": "L-101",
+      "class": "refuse-empty",
+      "source": "listed",
+      "text": "",
+      "kind": null
+    },
+    {
+      "id": "L-102",
+      "class": "refuse-empty",
+      "source": "derived",
+      "note": "whitespace only",
+      "text": " \t\r\n ",
+      "kind": null
+    },
+    {
+      "id": "L-103",
+      "class": "refuse-scheme",
+      "source": "listed",
+      "note": "no scheme",
+      "text": "teams.microsoft.com/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-104",
+      "class": "refuse-scheme",
+      "source": "derived",
+      "note": "scheme-relative",
+      "text": "//teams.microsoft.com/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-105",
+      "class": "refuse-scheme",
+      "source": "listed",
+      "note": "http",
+      "text": "http://teams.microsoft.com/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-106",
+      "class": "refuse-scheme",
+      "source": "derived",
+      "text": "ftp://teams.microsoft.com/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-107",
+      "class": "refuse-host",
+      "source": "listed",
+      "note": "teams.live.com",
+      "text": "https://teams.live.com/meet/123456789012?p=abc123",
+      "kind": null
+    },
+    {
+      "id": "L-108",
+      "class": "refuse-host",
+      "source": "listed",
+      "note": "suffix host: the allowed host is only a prefix of the real host",
+      "text": "https://teams.microsoft.com.example.invalid/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-109",
+      "class": "refuse-host",
+      "source": "derived",
+      "note": "subdomain of the allowed host",
+      "text": "https://x.teams.microsoft.com/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-110",
+      "class": "refuse-host",
+      "source": "derived",
+      "note": "other microsoft host",
+      "text": "https://www.microsoft.com/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-111",
+      "class": "refuse-host",
+      "source": "derived",
+      "note": "allowed host appears only in the path",
+      "text": "https://example.invalid/teams.microsoft.com/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-112",
+      "class": "refuse-host",
+      "source": "derived",
+      "note": "legacy shape on another host",
+      "text": "https://teams.live.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-113",
+      "class": "refuse-userinfo",
+      "source": "listed",
+      "text": "https://user@teams.microsoft.com/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-114",
+      "class": "refuse-userinfo",
+      "source": "listed",
+      "text": "https://user:secret@teams.microsoft.com/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-115",
+      "class": "refuse-userinfo",
+      "source": "derived",
+      "note": "user info that spells the allowed host in front of another host",
+      "text": "https://teams.microsoft.com@example.invalid/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-116",
+      "class": "refuse-port",
+      "source": "listed",
+      "text": "https://teams.microsoft.com:8443/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-117",
+      "class": "refuse-port",
+      "source": "derived",
+      "text": "https://teams.microsoft.com:80/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-118",
+      "class": "refuse-code-length",
+      "source": "listed",
+      "note": "8 digits, one under the lower bound",
+      "text": "https://teams.microsoft.com/meet/12345678",
+      "kind": null
+    },
+    {
+      "id": "L-119",
+      "class": "refuse-code-length",
+      "source": "listed",
+      "note": "21 digits, one over the upper bound",
+      "text": "https://teams.microsoft.com/meet/123456789012345678901",
+      "kind": null
+    },
+    {
+      "id": "L-120",
+      "class": "refuse-code-length",
+      "source": "derived",
+      "note": "very long digit run",
+      "text": "https://teams.microsoft.com/meet/12345678901234567890123456789012345",
+      "kind": null
+    },
+    {
+      "id": "L-121",
+      "class": "refuse-code-length",
+      "source": "derived",
+      "note": "empty code with the trailing slash",
+      "text": "https://teams.microsoft.com/meet/",
+      "kind": null
+    },
+    {
+      "id": "L-122",
+      "class": "refuse-code-length",
+      "source": "derived",
+      "note": "no code segment",
+      "text": "https://teams.microsoft.com/meet",
+      "kind": null
+    },
+    {
+      "id": "L-123",
+      "class": "refuse-code-chars",
+      "source": "listed",
+      "note": "9 characters, last is a letter",
+      "text": "https://teams.microsoft.com/meet/12345678a",
+      "kind": null
+    },
+    {
+      "id": "L-124",
+      "class": "refuse-code-chars",
+      "source": "listed",
+      "note": "12 letters",
+      "text": "https://teams.microsoft.com/meet/abcdefghijkl",
+      "kind": null
+    },
+    {
+      "id": "L-125",
+      "class": "refuse-code-chars",
+      "source": "derived",
+      "note": "spaces inside the code, percent-encoded",
+      "text": "https://teams.microsoft.com/meet/123%20456%20789",
+      "kind": null
+    },
+    {
+      "id": "L-126",
+      "class": "refuse-code-chars",
+      "source": "derived",
+      "note": "full-width digits (U+FF11..U+FF19), not ASCII 0-9",
+      "text": "https://teams.microsoft.com/meet/\uff11\uff12\uff13\uff14\uff15\uff16\uff17\uff18\uff19",
+      "kind": null
+    },
+    {
+      "id": "L-127",
+      "class": "refuse-code-chars",
+      "source": "derived",
+      "note": "sign in front of 9 digits",
+      "text": "https://teams.microsoft.com/meet/-123456789",
+      "kind": null
+    },
+    {
+      "id": "L-128",
+      "class": "refuse-passcode",
+      "source": "listed",
+      "note": "33 characters, one over the upper bound",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=abcdefghijklmnopqrstuvwxyz0123456",
+      "kind": null
+    },
+    {
+      "id": "L-129",
+      "class": "refuse-passcode",
+      "source": "listed",
+      "note": "passcode with a space, percent-encoded",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=ab%20cd",
+      "kind": null
+    },
+    {
+      "id": "L-130",
+      "class": "refuse-passcode",
+      "source": "listed",
+      "note": "passcode with a raw space inside the text",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=ab cd",
+      "kind": null
+    },
+    {
+      "id": "L-131",
+      "class": "refuse-passcode",
+      "source": "derived",
+      "note": "hyphen is not a letter or digit",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=ab-cd",
+      "kind": null
+    },
+    {
+      "id": "L-132",
+      "class": "refuse-passcode",
+      "source": "derived",
+      "note": "non-ASCII letter (e with acute, UTF-8 percent-encoded)",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=caf%C3%A9",
+      "kind": null
+    },
+    {
+      "id": "L-133",
+      "class": "refuse-passcode",
+      "source": "derived",
+      "note": "decoded character is punctuation",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=ab%21",
+      "kind": null
+    },
+    {
+      "id": "L-134",
+      "class": "refuse-shape",
+      "source": "listed",
+      "note": "an l/message link",
+      "text": "https://teams.microsoft.com/l/message/19:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@thread.v2/1700000000000?context=%7b%22contextType%22%3a%22chat%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-135",
+      "class": "refuse-shape",
+      "source": "derived",
+      "text": "https://teams.microsoft.com/l/chat/0/0?users=someone",
+      "kind": null
+    },
+    {
+      "id": "L-136",
+      "class": "refuse-shape",
+      "source": "derived",
+      "text": "https://teams.microsoft.com/l/channel/19%3aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%40thread.tacv2/General",
+      "kind": null
+    },
+    {
+      "id": "L-137",
+      "class": "refuse-shape",
+      "source": "derived",
+      "note": "meetup-join without the /l/ prefix",
+      "text": "https://teams.microsoft.com/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-138",
+      "class": "refuse-shape",
+      "source": "derived",
+      "note": "bare host, with and without trailing slash",
+      "text": "https://teams.microsoft.com",
+      "kind": null
+    },
+    {
+      "id": "L-139",
+      "class": "refuse-shape",
+      "source": "derived",
+      "text": "https://teams.microsoft.com/",
+      "kind": null
+    },
+    {
+      "id": "L-140",
+      "class": "refuse-shape",
+      "source": "derived",
+      "note": "scheme only",
+      "text": "https://",
+      "kind": null
+    },
+    {
+      "id": "L-141",
+      "class": "refuse-shape",
+      "source": "derived",
+      "note": "NUL inside an otherwise valid link",
+      "text": "https://teams.microsoft.com/meet/12345\u00006789012",
+      "kind": null
+    },
+    {
+      "id": "L-142",
+      "class": "refuse-whitespace",
+      "source": "derived",
+      "note": "non-ASCII whitespace is not trimmed: NBSP in front",
+      "text": "\u00a0https://teams.microsoft.com/meet/123456789012",
+      "kind": null
+    },
+    {
+      "id": "L-143",
+      "class": "refuse-whitespace",
+      "source": "derived",
+      "note": "non-ASCII whitespace is not trimmed: U+3000 behind",
+      "text": "https://teams.microsoft.com/meet/123456789012\u3000",
+      "kind": null
+    },
+    {
+      "id": "L-144",
+      "class": "refuse-ids-thread",
+      "source": "listed",
+      "note": "notes thread",
+      "text": "https://teams.microsoft.com/l/meetup-join/48%3anotes/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-145",
+      "class": "refuse-ids-thread",
+      "source": "listed",
+      "note": "group chat thread, not a meeting thread",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3aZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-146",
+      "class": "refuse-ids-thread",
+      "source": "listed",
+      "note": "one-to-one thread",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3aaaaa_bbbb%40unq.gbl.spaces/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-147",
+      "class": "refuse-ids-thread",
+      "source": "derived",
+      "note": "meeting prefix with a suffix other than .v2 or .skype",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v3/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-148",
+      "class": "refuse-ids-thread",
+      "source": "derived",
+      "note": "meeting prefix with the channel suffix .tacv2",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.tacv2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-149",
+      "class": "refuse-ids-context",
+      "source": "derived",
+      "note": "no context parameter",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000",
+      "kind": null
+    },
+    {
+      "id": "L-150",
+      "class": "refuse-ids-context",
+      "source": "derived",
+      "note": "Oid missing",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-151",
+      "class": "refuse-ids-context",
+      "source": "derived",
+      "note": "Tid missing",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-152",
+      "class": "refuse-ids-context",
+      "source": "derived",
+      "note": "Tid is not a GUID",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%22not-a-guid%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-153",
+      "class": "refuse-ids-context",
+      "source": "derived",
+      "note": "Oid is not a GUID",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2212345%22%7d",
+      "kind": null
+    },
+    {
+      "id": "L-154",
+      "class": "refuse-ids-context",
+      "source": "derived",
+      "note": "context is not JSON",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=notjson",
+      "kind": null
+    },
+    {
+      "id": "L-155",
+      "class": "refuse-ids-context",
+      "source": "derived",
+      "note": "context is a JSON array",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%5b%5d",
+      "kind": null
+    },
+    {
+      "id": "L-156",
+      "class": "refuse-ids-context",
+      "source": "derived",
+      "note": "Tid and Oid present but not strings",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a1%2c%22Oid%22%3a2%7d",
+      "kind": null
+    },
+    {
+      "id": "L-157",
+      "class": "refuse-whitespace",
+      "source": "ruled",
+      "note": "vertical tab around the link is not ASCII whitespace",
+      "text": "\u000bhttps://teams.microsoft.com/meet/123456789012\u000b",
+      "kind": null,
+      "ruling": "A-01 text"
+    },
+    {
+      "id": "L-158",
+      "class": "refuse-whitespace",
+      "source": "ruled",
+      "note": "TAB inside the code is not stripped",
+      "text": "https://teams.microsoft.com/meet/1234567\t89012",
+      "kind": null,
+      "ruling": "A-10 text"
+    },
+    {
+      "id": "L-159",
+      "class": "refuse-whitespace",
+      "source": "ruled",
+      "note": "LF inside the code is not stripped",
+      "text": "https://teams.microsoft.com/meet/1234567\n89012",
+      "kind": null,
+      "ruling": "A-10 text"
+    },
+    {
+      "id": "L-160",
+      "class": "refuse-passcode",
+      "source": "ruled",
+      "note": "empty p value",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=",
+      "kind": null,
+      "ruling": "A-02 text"
+    },
+    {
+      "id": "L-161",
+      "class": "refuse-port",
+      "source": "ruled",
+      "note": "explicit default port",
+      "text": "https://teams.microsoft.com:443/meet/123456789012",
+      "kind": null,
+      "ruling": "A-03 text"
+    },
+    {
+      "id": "L-162",
+      "class": "accept-code",
+      "source": "ruled",
+      "note": "scheme and host compared ASCII case-insensitively",
+      "text": "HTTPS://TEAMS.MICROSOFT.COM/meet/123456789012",
+      "kind": "code",
+      "parts": {
+        "code": "123456789012",
+        "passcode": null
+      },
+      "ruling": "A-04"
+    },
+    {
+      "id": "L-163",
+      "class": "refuse-host",
+      "source": "ruled",
+      "note": "trailing dot host",
+      "text": "https://teams.microsoft.com./meet/123456789012",
+      "kind": null,
+      "ruling": "A-05 text"
+    },
+    {
+      "id": "L-164",
+      "class": "refuse-shape",
+      "source": "ruled",
+      "note": "trailing slash after the code",
+      "text": "https://teams.microsoft.com/meet/123456789012/",
+      "kind": null,
+      "ruling": "A-06 text"
+    },
+    {
+      "id": "L-165",
+      "class": "refuse-shape",
+      "source": "ruled",
+      "note": "extra segment after the code",
+      "text": "https://teams.microsoft.com/meet/123456789012/extra",
+      "kind": null,
+      "ruling": "A-06 text"
+    },
+    {
+      "id": "L-166",
+      "class": "refuse-shape",
+      "source": "ruled",
+      "note": "fragment",
+      "text": "https://teams.microsoft.com/meet/123456789012#frag",
+      "kind": null,
+      "ruling": "A-07"
+    },
+    {
+      "id": "L-167",
+      "class": "refuse-passcode",
+      "source": "ruled",
+      "note": "repeated p",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=abc&p=def",
+      "kind": null,
+      "ruling": "A-08"
+    },
+    {
+      "id": "L-168",
+      "class": "refuse-passcode",
+      "source": "ruled",
+      "note": "p is tested raw, percent escapes are not decoded",
+      "text": "https://teams.microsoft.com/meet/123456789012?p=%41%42",
+      "kind": null,
+      "ruling": "A-09"
+    },
+    {
+      "id": "L-169",
+      "class": "refuse-shape",
+      "source": "ruled",
+      "note": "path case is significant",
+      "text": "https://teams.microsoft.com/Meet/123456789012",
+      "kind": null,
+      "ruling": "A-11"
+    },
+    {
+      "id": "L-170",
+      "class": "accept-ids",
+      "source": "ruled",
+      "note": "legacy shape, thread not percent-encoded",
+      "text": "https://teams.microsoft.com/l/meetup-join/19:meeting_x@thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:meeting_x@thread.v2",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      },
+      "ruling": "A-12"
+    },
+    {
+      "id": "L-171",
+      "class": "refuse-ids-thread",
+      "source": "ruled",
+      "note": "empty meeting id",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null,
+      "ruling": "A-13"
+    },
+    {
+      "id": "L-172",
+      "class": "refuse-ids-thread",
+      "source": "ruled",
+      "note": "missing message segment",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null,
+      "ruling": "A-13"
+    },
+    {
+      "id": "L-173",
+      "class": "accept-ids",
+      "source": "ruled",
+      "note": "legacy shape, p is one more ignored parameter",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/1700000000000?p=abc123&context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:meeting_x@thread.v2",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      },
+      "ruling": "A-14"
+    },
+    {
+      "id": "L-174",
+      "class": "accept-ids",
+      "source": "ruled",
+      "note": "upper-case hex in Tid, parts are lower-cased",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%22AAAAAAAA-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": "ids",
+      "parts": {
+        "thread": "19:meeting_x@thread.v2",
+        "tenant": "aaaaaaaa-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      },
+      "ruling": "A-16"
+    },
+    {
+      "id": "L-175",
+      "class": "refuse-ids-context",
+      "source": "ruled",
+      "note": "braced GUID",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%22%7b00000000-0000-4000-8000-000000000001%7d%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null,
+      "ruling": "A-16"
+    },
+    {
+      "id": "L-176",
+      "class": "refuse-ids-context",
+      "source": "ruled",
+      "note": "two context parameters",
+      "text": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/1700000000000?context=%7b%7d&context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d",
+      "kind": null,
+      "ruling": "A-17"
+    }
+  ],
+  "generated_cases": [
+    {
+      "id": "L-201",
+      "class": "accept-length-boundary",
+      "source": "listed",
+      "kind": "code",
+      "note": "total text exactly 2048 characters, no surrounding whitespace; the padding rides in an ignored query parameter",
+      "template": {
+        "prefix": "https://teams.microsoft.com/meet/123456789012?p=abc123&x=",
+        "pad_char": "a",
+        "total_length": 2048
+      },
+      "parts": {
+        "code": "123456789012",
+        "passcode": "abc123"
+      }
+    },
+    {
+      "id": "L-202",
+      "class": "refuse-length-boundary",
+      "source": "listed",
+      "kind": null,
+      "note": "total text exactly 2049 characters, one over the limit",
+      "template": {
+        "prefix": "https://teams.microsoft.com/meet/123456789012?p=abc123&x=",
+        "pad_char": "a",
+        "total_length": 2049
+      }
+    },
+    {
+      "id": "L-203",
+      "class": "refuse-length-boundary",
+      "source": "listed",
+      "kind": null,
+      "note": "far over the limit, 5000 characters",
+      "template": {
+        "prefix": "https://teams.microsoft.com/meet/123456789012?p=abc123&x=",
+        "pad_char": "a",
+        "total_length": 5000
+      }
+    },
+    {
+      "id": "L-204",
+      "class": "accept-length-boundary",
+      "source": "derived",
+      "kind": "ids",
+      "note": "legacy shape at exactly 2048 characters; the padding rides in an ignored query parameter appended after context",
+      "template": {
+        "prefix": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d&x=",
+        "pad_char": "a",
+        "total_length": 2048
+      },
+      "parts": {
+        "thread": "19:meeting_ZmljdGl0aW91cw@thread.v2",
+        "tenant": "00000000-0000-4000-8000-000000000001",
+        "organizer": "00000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "id": "L-205",
+      "class": "refuse-length-boundary",
+      "source": "derived",
+      "kind": null,
+      "note": "legacy shape at exactly 2049 characters",
+      "template": {
+        "prefix": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ZmljdGl0aW91cw%40thread.v2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-000000000001%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d&x=",
+        "pad_char": "a",
+        "total_length": 2049
+      }
+    },
+    {
+      "id": "L-206",
+      "class": "accept-length-boundary",
+      "source": "ruled",
+      "kind": "code",
+      "note": "2048 characters after trimming, then one trailing LF: the limit counts the trimmed text",
+      "template": {
+        "prefix": "https://teams.microsoft.com/meet/123456789012?p=abc123&x=",
+        "pad_char": "a",
+        "total_length": 2048,
+        "suffix": "\n"
+      },
+      "parts": {
+        "code": "123456789012",
+        "passcode": "abc123"
+      },
+      "ruling": "A-15"
+    },
+    {
+      "id": "L-207",
+      "class": "refuse-length-boundary",
+      "source": "ruled",
+      "kind": null,
+      "note": "2049 characters after trimming, then one trailing LF",
+      "template": {
+        "prefix": "https://teams.microsoft.com/meet/123456789012?p=abc123&x=",
+        "pad_char": "a",
+        "total_length": 2049,
+        "suffix": "\n"
+      },
+      "ruling": "A-15"
+    }
+  ],
+  "ambiguous_not_cases": []
+}

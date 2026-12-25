@@ -71,9 +71,8 @@ describe("light host process", () => {
     expect(seen({ slot: 3, event: "stopped" })).toBe(false);
     expect(messages.some((m) => m.slot === 3 && m.event === "exited")).toBe(false);
     // slot 3 still writes its own lines: a stopped slot 2 must not have taken the host down
-    const before = lines.filter((l) => l.startsWith("[3] ")).length;
     send({ op: "start", slot: 3, env: { ...slotEnv(3), LIGHT_POLL: "30" } });
-    await until(() => lines.filter((l) => l.startsWith("[3] ")).length > before, 20_000, "a new line of slot 3");
+    await until(() => logged(/^\[3\] light: start slot=3 poll=30/) > 0, 20_000, "the restarted slot 3 start line");
     expect(logged(/^\[3\] light: start slot=3 poll=30/)).toBe(1);
   }, 60_000);
 

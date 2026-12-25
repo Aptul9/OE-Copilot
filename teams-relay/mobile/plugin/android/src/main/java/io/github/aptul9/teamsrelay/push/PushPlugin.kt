@@ -3,19 +3,24 @@ package io.github.aptul9.teamsrelay.push
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.DownloadManager
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.URLUtil
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
 import app.tauri.annotation.Command
@@ -83,6 +88,7 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         // The web app reads the open chat only while its window has the focus (app/src/lib/in-use.ts), as a page in
         // Chrome has it once shown; a WebView has none until it is touched
         webView.requestFocus()
+        webView.setDownloadListener { url, agent, disposition, type, _ -> download(url, agent, disposition, type) }
         Notices.channels(activity)
         Shortcuts.publish(activity)
         // Tauri registers the plugin once the activity has resumed, and calls no onResume for it then
@@ -98,6 +104,30 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
         if (wanted.isNotEmpty()) activity.requestPermissions(wanted.toTypedArray(), 7301)
         askFullScreen()
         Registration.sync()
+    }
+
+    // A file of the relay the web page downloads: the WebView hands it over and does nothing by itself. Android saves it
+    // among the downloads, with the session of the page, and says so in a notification of its own that opens it.
+    private fun download(url: String, agent: String?, disposition: String?, type: String?) {
+        val origin = Core.relay()
+        if (origin.isEmpty() || !url.startsWith("$origin/")) return
+        val uri = Uri.parse(url)
+        val name = (uri.getQueryParameter("name") ?: URLUtil.guessFileName(url, disposition, type)).replace(Regex("[/\\\\:*?\"<>|\\p{Cntrl}]"), "_")
+        try {
+            val request = DownloadManager.Request(uri)
+                .setTitle(name)
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            CookieManager.getInstance().getCookie(url)?.let { request.addRequestHeader("Cookie", it) }
+            agent?.let { request.addRequestHeader("User-Agent", it) }
+            // before Android 10 the shared folder asks for a permission the app does not have
+            if (Build.VERSION.SDK_INT >= 29) request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            else request.setDestinationInExternalFilesDir(activity, Environment.DIRECTORY_DOWNLOADS, name)
+            activity.getSystemService(DownloadManager::class.java).enqueue(request)
+            Toast.makeText(activity, "Downloading $name", Toast.LENGTH_SHORT).show()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "download not started: ${e.javaClass.simpleName}")
+            Toast.makeText(activity, "The file could not be downloaded", Toast.LENGTH_LONG).show()
+        }
     }
 
     // Android 14 and later let only calling and alarm apps ring full screen over the lock screen (CallActivity) unless
@@ -145,12 +175,14 @@ class PushPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun onResume(activity: AppCompatActivity) {
         shown = activity
+        CallService.stop(activity)
         Registration.sync()
         startWatch()
     }
 
     override fun onPause(activity: AppCompatActivity) {
         main.removeCallbacks(watch)
+        CallService.start(activity)
     }
 
     @Command

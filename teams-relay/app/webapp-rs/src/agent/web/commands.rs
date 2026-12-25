@@ -347,6 +347,12 @@ async fn run_command(a: &Rc<Agent>, c: &PendingCommand) -> &'static str {
     }
 }
 
+/// Files go out of the light agent only: the uploads the command names are deleted and it ends as failed.
+fn refuse_files(a: &Agent, c: &PendingCommand) -> &'static str {
+    crate::agent::files::drop_uploads(&a.config.uploads_dir, &c.arg2);
+    "failed"
+}
+
 /// Every pending command, oldest first, marked running while it runs; the chat list read after each one.
 pub async fn run_pending_commands(a: &Rc<Agent>) {
     let interrupted = a.store.interrupted_commands();
@@ -354,11 +360,18 @@ pub async fn run_pending_commands(a: &Rc<Agent>) {
         warn("cmd", "stopped while running, not run again: unconfirmed", &[("commands", interrupted.into())]);
     }
     for c in a.store.pending_commands() {
-        let expired = a.store.expire_pending_commands(COMMAND_MAX_AGE);
-        if expired > 0 {
-            warn("cmd", "waited too long, not run", &[("commands", expired.into())]);
+        let expired = a.store.expire_pending_commands(COMMAND_MAX_AGE, &Default::default());
+        if !expired.is_empty() {
+            crate::agent::files::drop_expired_uploads(&a.config.uploads_dir, &expired);
+            warn("cmd", "waited too long, not run", &[("commands", expired.len().into())]);
         }
         if a.store.command_status(c.id).as_deref() != Some("pending") {
+            continue;
+        }
+        // no page is needed to refuse it, and Teams is not touched
+        if c.kind == "sendfile" {
+            a.store.start_command(c.id);
+            a.store.finish_command(c.id, refuse_files(a, &c));
             continue;
         }
         // the call watch takes them at its next look
@@ -386,5 +399,105 @@ pub async fn run_pending_commands(a: &Rc<Agent>) {
         };
         a.store.finish_command(c.id, outcome);
         jobs::scan_chats(a).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::config::{Env, load};
+    use crate::agent::run::Notify;
+    use crate::agent::store::Store;
+    use crate::agent::testing::{run, temp_dir};
+    use futures_util::future::LocalBoxFuture;
+
+    struct Quiet;
+
+    impl Notify for Quiet {
+        fn message<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> LocalBoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn alert<'a>(&'a self, _: &'a str, _: &'a str) -> LocalBoxFuture<'a, usize> {
+            Box::pin(async { 1 })
+        }
+        fn notice<'a>(&'a self, _: &'a str, _: &'a str) -> LocalBoxFuture<'a, usize> {
+            Box::pin(async { 1 })
+        }
+        fn call<'a>(&'a self, _: &'a str, _: &'a str, _: i64, _: i64, _: bool) -> LocalBoxFuture<'a, usize> {
+            Box::pin(async { 1 })
+        }
+        fn device_count(&self) -> usize {
+            1
+        }
+    }
+
+    #[test]
+    fn sendfile_ends_failed_and_removes_the_uploads_it_names() {
+        run(async {
+            let dir = temp_dir();
+            let mut env: Env = [("ACCOUNT", "7"), ("DOMAIN", "relay.example")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            env.insert("DB_PATH".into(), dir.join("messages.db").display().to_string());
+            env.insert("APP_DB".into(), dir.join("app.db").display().to_string());
+            let config = load(&env).expect("config");
+            std::fs::create_dir_all(&config.uploads_dir).expect("uploads");
+            let uploads = config.uploads_dir.clone();
+            let store = Rc::new(Store::open(&config.db_path).expect("store"));
+            let a = Agent::new(super::super::Parts {
+                config,
+                store: store.clone(),
+                notifier: Rc::new(Quiet),
+                http: crate::agent::http::slot_http(),
+                checked_only: Box::new(|| false),
+                light_mode: Box::new(|| true),
+            });
+            for f in ["0123456789abcdef.bin", "secret.bin"] {
+                std::fs::write(uploads.join(f), "x").expect("upload");
+            }
+            let arg2 =
+                json!({ "files": [{ "file": "0123456789abcdef.bin", "name": "a.pdf" }, { "file": "secret.bin", "name": "b.pdf" }], "text": "x" }).to_string();
+            let id = store.enqueue("sendfile", "Anna", &arg2);
+            run_pending_commands(&a).await;
+            assert_eq!(store.command_status(id).as_deref(), Some("failed"));
+            let left: Vec<String> =
+                std::fs::read_dir(&uploads).expect("dir").filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+            assert_eq!(left, ["secret.bin"]);
+        });
+    }
+
+    #[test]
+    fn an_expired_sendfile_loses_its_uploads_and_a_fresh_one_is_refused_the_same_way() {
+        run(async {
+            let dir = temp_dir();
+            let mut env: Env = [("ACCOUNT", "7"), ("DOMAIN", "relay.example")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            env.insert("DB_PATH".into(), dir.join("messages.db").display().to_string());
+            env.insert("APP_DB".into(), dir.join("app.db").display().to_string());
+            let config = load(&env).expect("config");
+            std::fs::create_dir_all(&config.uploads_dir).expect("uploads");
+            let uploads = config.uploads_dir.clone();
+            let store = Rc::new(Store::open(&config.db_path).expect("store"));
+            let a = Agent::new(super::super::Parts {
+                config,
+                store: store.clone(),
+                notifier: Rc::new(Quiet),
+                http: crate::agent::http::slot_http(),
+                checked_only: Box::new(|| false),
+                light_mode: Box::new(|| true),
+            });
+            for f in ["0123456789abcdef.bin", "fedcba9876543210.bin", "0000000000000001.bin", "secret.bin"] {
+                std::fs::write(uploads.join(f), "x").expect("upload");
+            }
+            let named =
+                |file: &str| json!({ "files": [{ "file": file, "name": "a.pdf" }, { "file": "../secret.bin", "name": "../b" }], "text": "x" }).to_string();
+            let old = crate::agent::now_s() - COMMAND_MAX_AGE - 5;
+            let expired = store.enqueue_at(old, "sendfile", "Anna", &named("0123456789abcdef.bin"));
+            let fresh = store.enqueue("sendfile", "Anna", &named("fedcba9876543210.bin"));
+            run_pending_commands(&a).await;
+            assert_eq!(store.command_status(expired).as_deref(), Some("failed"));
+            assert_eq!(store.command_status(fresh).as_deref(), Some("failed"));
+            let mut left: Vec<String> =
+                std::fs::read_dir(&uploads).expect("dir").filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+            left.sort();
+            assert_eq!(left, ["0000000000000001.bin", "secret.bin"]);
+        });
     }
 }

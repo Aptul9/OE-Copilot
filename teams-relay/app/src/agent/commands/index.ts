@@ -1,4 +1,6 @@
-import { CALL_COMMANDS, type CommandStatus, type CommandType } from "@/shared/slot-db/commands";
+import fs from "node:fs";
+import path from "node:path";
+import { CALL_COMMANDS, stagedUploads, type CommandStatus, type CommandType } from "@/shared/slot-db/commands";
 import type { Agent } from "../context";
 import { scanChats } from "../jobs/chat-list";
 import { errorText, log } from "../log";
@@ -31,6 +33,17 @@ export const COMMAND_MAX_AGE = 120;
 // The call watch runs answer, hangup and mute (src/agent/jobs/calls.ts): here they end as failed, with nothing done
 const byCallWatch: Handler = async () => "failed";
 
+// Files go out of the light agent only: here the uploads the command names are deleted and it ends as failed
+const sendFile: Handler = async (a, { arg2 }) => {
+  for (const f of stagedUploads(arg2)) fs.rmSync(path.join(a.config.uploadsDir, f), { force: true });
+  return "failed";
+};
+
+// The uploads of the sendfile commands that waited too long and ended without running
+export function dropExpiredUploads(uploadsDir: string, expired: PendingCommand[]) {
+  for (const c of expired) if (c.type === "sendfile") for (const f of stagedUploads(c.arg2)) fs.rmSync(path.join(uploadsDir, f), { force: true });
+}
+
 // One handler per command type of the web app and of the local relay (src/shared/slot-db/commands.ts)
 const HANDLERS: Record<CommandType, Handler> = {
   open,
@@ -53,6 +66,7 @@ const HANDLERS: Record<CommandType, Handler> = {
   mute: byCallWatch,
   call,
   editmentions: editMentions,
+  sendfile: sendFile,
 };
 
 // resync and recheck end as done whatever happened on Teams, like in the Python agent; an unknown type ends as done
@@ -77,7 +91,10 @@ export async function runPendingCommands(a: Agent) {
   for (const cmd of a.store.pendingCommands()) {
     // the commands before this one may have taken minutes: its age counts when its turn comes
     const expired = a.store.expirePendingCommands(COMMAND_MAX_AGE);
-    if (expired) log.warn("cmd", "waited too long, not run", { commands: expired });
+    if (expired.length) {
+      dropExpiredUploads(a.config.uploadsDir, expired);
+      log.warn("cmd", "waited too long, not run", { commands: expired.length });
+    }
     if (a.store.commandStatus(cmd.id) !== "pending") continue;
     // the call watch takes them at its next look, within CALL_LOOK_MS: a call rings a few seconds only
     if (CALL_COMMANDS.includes(cmd.type as CommandType)) continue;
@@ -88,7 +105,7 @@ export async function runPendingCommands(a: Agent) {
     // says the chat is opening meanwhile; signed out, the open fails at once with its reason. So does a call, which
     // opens its chat first, for as long as it may still be placed.
     if ((cmd.type === "open" || cmd.type === "call") && a.health?.teams !== "ok" && a.health?.teams !== "login") continue;
-    log.info("CMD", cmd.type, { id: cmd.id, arg: cmd.type === "download" ? undefined : cmd.arg1 });
+    log.info("CMD", cmd.type, { id: cmd.id, arg: cmd.type === "download" || cmd.type === "sendfile" ? undefined : cmd.arg1 });
     a.store.startCommand(cmd.id);
     // the page sees the input of a command as trusted input, as the owner's: it is the agent's own
     a.store.finishCommand(cmd.id, await asAgent(a.tp.page, () => runCommand(a, cmd)));

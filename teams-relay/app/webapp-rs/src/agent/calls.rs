@@ -6,7 +6,9 @@ use super::config::Env;
 use super::http::send;
 use super::run::Light;
 use super::token::SPACES;
+use super::hold::{self, SignIn};
 use super::{Fail, R, info, now_ms, text_of, warn};
+use crate::calling::meeting::END_WORDS;
 use crate::push::notify::keep_slot;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -149,14 +151,44 @@ fn owned_registration(file: &std::path::Path) -> R<Option<(String, String)>> {
     Ok(Some((endpoint, registrar)))
 }
 
+/// What a child was started on: the sign-in stamp and the slot identity (owner and `added`) both samples agreed on.
+#[derive(Clone, PartialEq)]
+struct Pin {
+    stamp: SignIn,
+    owner: String,
+    added: i64,
+}
+
+/// The binding the host checks before it holds or dispatches a pasted link.
+#[derive(Clone, PartialEq)]
+pub struct JoinBinding {
+    pub stamp: SignIn,
+    pub owner: String,
+    pub epoch: i64,
+}
+
+/// Why a join was not sent: the binding no longer holds, or the worker refused it with this text.
+#[derive(Debug, PartialEq, Eq)]
+pub enum JoinDispatchError {
+    Rebound,
+    Worker(String),
+}
+
 #[derive(Default)]
 struct State {
     child: Option<Rc<dyn Worker>>,
+    /// the current child was started on a valid binding, and announced `join` in its readiness message
+    pin: Option<Pin>,
+    ready_join: bool,
+    /// what `call_join` says now; None before the first write of this run
+    published: Option<bool>,
     stopped: bool,
     notified: i64,
     logged_call: i64,
+    /// the call whose meeting end was written to `meeting_end`
+    meeting_ended: i64,
     sequence: i64,
-    pending: HashMap<i64, oneshot::Sender<bool>>,
+    pending: HashMap<i64, oneshot::Sender<Result<(), String>>>,
 }
 
 pub struct NativeCalls {
@@ -181,6 +213,65 @@ impl NativeCalls {
         self.me.upgrade()
     }
 
+    fn is_current(&self, child: &Rc<dyn Worker>) -> bool {
+        self.state.borrow().child.as_ref().is_some_and(|c| Rc::ptr_eq(c, child))
+    }
+
+    /// The sign-in stamp and the slot identity of the registered run, both valid; None otherwise. `at_use`: the identity is
+    /// the row that can join now (`binding`, refresh flag tested); else the row a worker is started on (`identity`, the
+    /// transient flag does not gate the pin).
+    fn sample_pin(l: &Light, at_use: bool) -> Option<Pin> {
+        let slot = l.config.slot;
+        let stamp = hold::sign_in(slot)?;
+        let app = hold::app_db(slot)?;
+        let (owner, added) = if at_use { app.binding()? } else { app.identity()? };
+        Some(Pin { stamp, owner, added })
+    }
+
+    fn publish_join(&self, l: &Light, on: bool) {
+        if self.state.borrow().published != Some(on) {
+            self.state.borrow_mut().published = Some(on);
+            l.store.set_state(crate::state::key::CALL_JOIN, if on { "1" } else { "0" });
+        }
+    }
+
+    /// Join as the host decides it now, for the host only: a current connected child that announced `join`, started on a
+    /// valid binding, that a fresh sample of the sign-in and of the slot row still match. Never advertised for a Node, a
+    /// broker-backed or an unstamped child.
+    pub fn join_binding(&self) -> Option<JoinBinding> {
+        self.bound_child().map(|(_, binding)| binding)
+    }
+
+    /// The child a join is sent to and the binding it was found under, from the same sample.
+    fn bound_child(&self) -> Option<(Rc<dyn Worker>, JoinBinding)> {
+        let (child, pin) = {
+            let s = self.state.borrow();
+            if !s.ready_join || s.stopped {
+                return None;
+            }
+            (s.child.clone()?, s.pin.clone()?)
+        };
+        if !child.connected() {
+            return None;
+        }
+        let l = self.l.upgrade()?;
+        let now = Self::sample_pin(&l, true)?;
+        (now == pin).then_some((child, JoinBinding { stamp: pin.stamp, owner: pin.owner, epoch: pin.added }))
+    }
+
+    /// `call_join` follows the binding: set while it holds, cleared (and the held work forgotten) when it does not.
+    pub fn refresh_join(&self) {
+        if !self.state.borrow().ready_join {
+            return;
+        }
+        let Some(l) = self.l.upgrade() else { return };
+        let on = self.join_binding().is_some();
+        if !on {
+            hold::forget_slot_work(l.config.slot);
+        }
+        self.publish_join(&l, on);
+    }
+
     fn stopped(&self) -> bool {
         self.state.borrow().stopped
     }
@@ -197,6 +288,9 @@ impl NativeCalls {
         }
         let Some(l) = self.l.upgrade() else { return Ok(()) };
         let dir = l.config.light_token_file.parent().map(std::path::PathBuf::from).unwrap_or_default();
+        // no child of an earlier run advertises Join while this one starts; the binding it is started on is sampled first
+        self.publish_join(&l, false);
+        let before = Self::sample_pin(&l, false);
         let r = Self::authz(&l, 20_000).await?;
         if !r.ok() {
             return Err(Fail::Other(format!("calling discovery {}", r.status)));
@@ -242,9 +336,18 @@ impl NativeCalls {
         ] {
             env.insert(k.into(), v);
         }
+        let after = Self::sample_pin(&l, false);
         let spawned = (self.spawn)(&l.config.calling_host, &["--mode=serve"], &env).map_err(Fail::Other)?;
         let worker = spawned.worker.clone();
-        self.state.borrow_mut().child = Some(worker.clone());
+        {
+            let mut s = self.state.borrow_mut();
+            s.child = Some(worker.clone());
+            s.pin = match (before, after) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                _ => None,
+            };
+            s.ready_join = false;
+        }
         let Some(me) = self.rc() else { return Ok(()) };
         let mut messages = spawned.messages;
         let on = me.clone();
@@ -262,7 +365,7 @@ impl NativeCalls {
         Ok(())
     }
 
-    fn on_message(&self, child: &Rc<dyn Worker>, m: Value) {
+    pub(crate) fn on_message(&self, child: &Rc<dyn Worker>, m: Value) {
         let Some(l) = self.l.upgrade() else { return };
         if m.get("refreshToken").is_some_and(crate::js::truthy) {
             let (l2, child) = (l.clone(), child.clone());
@@ -287,6 +390,11 @@ impl NativeCalls {
         }
         if m.get("stage") == Some(&json!("worker-ready")) {
             l.store.set_state(crate::state::key::CALL_AUDIO, "1");
+            let join = m.get("caps").and_then(Value::as_array).is_some_and(|c| c.iter().any(|x| x == "join"));
+            if join && self.is_current(child) {
+                self.state.borrow_mut().ready_join = true;
+                self.refresh_join();
+            }
         }
         if let Some(e) = m.get("error").filter(|e| crate::js::truthy(e)) {
             warn("calling", &crate::js::string(Some(e)), &[]);
@@ -298,7 +406,8 @@ impl NativeCalls {
         if let Some(id) = m.get("command").and_then(Value::as_f64) {
             let waiting = self.state.borrow_mut().pending.remove(&(id as i64));
             if let Some(tx) = waiting {
-                let _ = tx.send(m.get("ok").is_some_and(crate::js::truthy));
+                let refusal = m.get("error").and_then(Value::as_str).unwrap_or("").to_string();
+                let _ = tx.send(if m.get("ok").is_some_and(crate::js::truthy) { Ok(()) } else { Err(refusal) });
             }
         }
         if let Some(Value::Object(c)) = m.get("call") {
@@ -308,15 +417,20 @@ impl NativeCalls {
 
     fn on_call(&self, l: &Light, mut c: Map<String, Value>) {
         let caller = c.get("caller").and_then(Value::as_str).unwrap_or("").to_string();
-        let bare = caller.trim_start_matches("8:orgid:").to_string();
-        let named = {
-            let list = l.list.borrow();
-            list.members
-                .iter()
-                .find(|(_, members)| members.iter().any(|m| *m == caller || m.ends_with(&bare)))
-                .and_then(|(thread, _)| list.names.get(thread).cloned())
+        // a meeting call is named by the worker: the chat it joined, never a person of the chat list
+        let caller = if c.get("meeting").is_some_and(Value::is_object) {
+            caller
+        } else {
+            let bare = caller.trim_start_matches("8:orgid:").to_string();
+            let named = {
+                let list = l.list.borrow();
+                list.members
+                    .iter()
+                    .find(|(_, members)| members.iter().any(|m| *m == caller || m.ends_with(&bare)))
+                    .and_then(|(thread, _)| list.names.get(thread).cloned())
+            };
+            named.filter(|n| !n.is_empty()).unwrap_or(caller)
         };
-        let caller = named.filter(|n| !n.is_empty()).unwrap_or(caller);
         c.insert("caller".into(), json!(caller));
         let num = |k: &str| crate::js::number(c.get(k));
         let since = num("since");
@@ -326,6 +440,15 @@ impl NativeCalls {
             self.state.borrow_mut().logged_call = since_i;
             let seconds = if flag("answered") { ((now_ms() - since_i) / 1000).max(0) } else { 0 };
             l.store.add_call(&caller, since_i, seconds);
+        }
+        if flag("ended")
+            && since_i != 0
+            && self.state.borrow().meeting_ended != since_i
+            && let Some(end) = c.get("meeting").and_then(|m| m.get("end")).and_then(Value::as_str).filter(|w| END_WORDS.contains(w))
+        {
+            self.state.borrow_mut().meeting_ended = since_i;
+            let row = json!({ "since": since_i, "caller": caller, "end": end, "seen": now_ms() });
+            l.store.set_state(crate::state::key::MEETING_END, &crate::js::stringify(&row));
         }
         let text = crate::js::stringify(&Value::Object(c.clone()));
         l.store.set_state(crate::state::key::CALL, &text);
@@ -356,14 +479,23 @@ impl NativeCalls {
             };
             warn("calling", &format!("worker exited ({how}), starting again in 10 s"), &[]);
         }
-        {
+        let current = {
             let mut s = self.state.borrow_mut();
-            if s.child.as_ref().is_some_and(|c| Rc::ptr_eq(c, worker)) {
+            let current = s.child.as_ref().is_some_and(|c| Rc::ptr_eq(c, worker));
+            if current {
                 s.child = None;
+                s.pin = None;
+                s.ready_join = false;
             }
             s.pending.clear();
-        }
+            current
+        };
         if let Some(l) = self.l.upgrade() {
+            // only the current child resets Join and forgets the held work: a late exit of an earlier one touches neither
+            if current {
+                self.publish_join(&l, false);
+                hold::forget_slot_work(l.config.slot);
+            }
             l.store.set_state(crate::state::key::CALL_AUDIO, "0");
             let ended = crate::js::stringify(&json!({ "caller": "", "since": 0, "seen": now_ms(), "ringing": false, "active": false }));
             l.store.set_state(crate::state::key::CALL, &ended);
@@ -397,8 +529,33 @@ impl NativeCalls {
     /// A command to the worker; false when it is not connected, refused it, or did not answer in 30 s (then it is
     /// ended).
     pub async fn command(&self, op: &str, args: Map<String, Value>) -> bool {
+        self.command_with_error(op, args).await.is_ok()
+    }
+
+    /// The same, with the text of the refusal: empty when the worker gave none, or was not there to give one.
+    pub async fn command_with_error(&self, op: &str, args: Map<String, Value>) -> Result<(), String> {
         let child = self.state.borrow().child.clone();
-        let Some(child) = child.filter(|c| c.connected()) else { return false };
+        let Some(child) = child.filter(|c| c.connected()) else { return Err(String::new()) };
+        let (id, rx) = self.post(&child, op, args)?;
+        self.answer(op, id, rx).await
+    }
+
+    /// A join to the child the binding was found on: the stamp of the child and a fresh sample of the sign-in and of
+    /// the slot row must both be `expected`. Nothing is awaited between that comparison and the send.
+    pub async fn join_with_binding(&self, expected: &SignIn, args: Map<String, Value>) -> Result<(), JoinDispatchError> {
+        let sent = match self.bound_child() {
+            Some((child, binding)) if binding.stamp == *expected => self.post(&child, "join", args),
+            _ => {
+                self.refresh_join();
+                return Err(JoinDispatchError::Rebound);
+            }
+        };
+        let (id, rx) = sent.map_err(JoinDispatchError::Worker)?;
+        self.answer("join", id, rx).await.map_err(JoinDispatchError::Worker)
+    }
+
+    /// The message to the child, and the channel its answer comes on.
+    fn post(&self, child: &Rc<dyn Worker>, op: &str, args: Map<String, Value>) -> Result<(i64, oneshot::Receiver<Result<(), String>>), String> {
         let id = {
             let mut s = self.state.borrow_mut();
             s.sequence += 1;
@@ -412,11 +569,15 @@ impl NativeCalls {
         msg.extend(args);
         if !child.send(&Value::Object(msg)) {
             self.state.borrow_mut().pending.remove(&id);
-            return false;
+            return Err(String::new());
         }
+        Ok((id, rx))
+    }
+
+    async fn answer(&self, op: &str, id: i64, rx: oneshot::Receiver<Result<(), String>>) -> Result<(), String> {
         match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(ok)) => ok,
-            Ok(Err(_)) => false,
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(String::new()),
             Err(_) => {
                 self.state.borrow_mut().pending.remove(&id);
                 warn("calling", &format!("worker did not answer {op} in 30 s, worker ended"), &[]);
@@ -424,15 +585,20 @@ impl NativeCalls {
                 if let Some(c) = child {
                     c.kill(SIGTERM);
                 }
-                false
+                Err(String::new())
             }
         }
     }
 
     /// Calls end: the worker is ended, killed after 25 s if it is still there.
     pub fn stop(&self) {
-        self.state.borrow_mut().stopped = true;
+        {
+            let mut s = self.state.borrow_mut();
+            s.stopped = true;
+            s.ready_join = false;
+        }
         if let Some(l) = self.l.upgrade() {
+            self.publish_join(&l, false);
             l.store.set_state(crate::state::key::CALL_AUDIO, "0");
         }
         let child = self.state.borrow().child.clone();

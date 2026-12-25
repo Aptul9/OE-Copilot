@@ -33,6 +33,21 @@ async function freePort(): Promise<number> {
 async function openTeams(page: Page) {
   await page.route("https://teams.microsoft.com/**", (r) => r.fulfill({ contentType: "text/html", body: `<html><body>${fixture("chat-list.html")}</body></html>` }));
   await page.goto("https://teams.microsoft.com/v2/");
+  // Teams shows a clicked chat in its header, and the agent waits for that after every row click: the captured list has no
+  // header, so the chat the agent parks on would never open. A click on a row sets the title, as in open-chat.test.ts.
+  await page.evaluate(() => {
+    document.body.insertAdjacentHTML("afterbegin", '<h2 data-tid="chat-title"></h2>');
+    const titles = document.querySelectorAll<HTMLElement>('[data-tid="chat-title"]');
+    if (titles.length !== 1) throw new Error(`the fixture has ${titles.length} chat titles, the row click sets exactly one`);
+    document.addEventListener(
+      "click",
+      (e) => {
+        const row = e.target instanceof Element ? e.target.closest<HTMLElement>('[role="treeitem"][aria-level="2"][id^="menu"]') : null;
+        if (row) titles[0].textContent = (row.innerText || "").split(/\s+(?:\d{1,2}:\d{2}|\d{1,2}\/\d{1,2})/)[0].replace(/^(Available|Away|Busy|Offline)\s+/, "").trim();
+      },
+      true,
+    );
+  });
 }
 
 async function startChrome() {

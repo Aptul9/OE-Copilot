@@ -220,9 +220,15 @@ export class SlotStore {
   }
 
   // Commands still waiting after `maxAge` seconds end as failed: a message queued while Teams was signed out or the
-  // agent was down must not go out minutes later, when nobody expects it any more. Number of commands expired.
-  expirePendingCommands(maxAge: number, now = nowSeconds()): number {
-    return this.db.prepare("UPDATE commands SET status='failed' WHERE status='pending' AND ts < ?").run(now - maxAge).changes;
+  // agent was down must not go out minutes later, when nobody expects it any more. The commands this call ended.
+  expirePendingCommands(maxAge: number, now = nowSeconds()): PendingCommand[] {
+    return this.db.transaction(() => {
+      const late = this.db
+        .prepare("SELECT id, type, COALESCE(arg1, '') AS arg1, COALESCE(arg2, '') AS arg2, COALESCE(ts, 0) AS ts FROM commands WHERE status='pending' AND ts < ? ORDER BY id")
+        .all(now - maxAge) as PendingCommand[];
+      const end = this.db.prepare("UPDATE commands SET status='failed' WHERE id=? AND status='pending'");
+      return late.filter((c) => end.run(c.id).changes === 1);
+    })();
   }
 
   // A call that rang, for the call log of the web app: the last CALL_LOG_SIZE are kept

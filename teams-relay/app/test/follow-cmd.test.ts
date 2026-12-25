@@ -2,7 +2,7 @@
 // Teams shows it within a second, so the app reads its outcome every CALL_CMD_EVERY ms, for about ten seconds, and the
 // other commands as before.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CALL_CMD_EVERY, CALL_CMD_TRIES, CALL_START_TRIES, followCmd, reasonText } from "@/lib/client";
+import { CALL_CMD_EVERY, CALL_CMD_TRIES, CALL_START_TRIES, followCmd, reasonText, runCmd } from "@/lib/client";
 import { CALL_REASONS } from "@/shared/slot-db/commands";
 
 afterEach(() => {
@@ -54,6 +54,30 @@ describe("following a command", () => {
     expect(reasonText({ reason: "not-one" })).toBe("Only a 1:1 chat can be called.");
     expect(reasonText({ reason: "busy" })).toBe("A call rings or is on in this account.");
     for (const none of [null, {}, { reason: "other" }, "busy"]) expect(reasonText(none)).toBe("Teams did not get to it in time.");
+  });
+
+  it("tells the progress of a command each time it moves, and follows it past its tries while it does", async () => {
+    vi.useFakeTimers();
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(reads < 6 ? { status: "running", result: null, progress: 20 * Math.floor(reads++ / 2) } : { status: "done", result: { f: "a.pdf" } }), { status: 200 })),
+    );
+    const told: number[] = [];
+    const outcome = followCmd(9, 2, 3, CALL_CMD_EVERY, (percent) => told.push(percent));
+    await vi.advanceTimersByTimeAsync(7 * CALL_CMD_EVERY);
+    await expect(outcome).resolves.toEqual({ status: "done", result: { f: "a.pdf" } });
+    expect(told).toEqual([0, 20, 40]);
+  });
+
+  it("keeps the sentence of a command the server refuses, not that of a server that failed", async () => {
+    for (const [status, detail] of [
+      [409, "A shared account cannot download files."],
+      [500, undefined],
+    ] as const) {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ detail: "A shared account cannot download files." }), { status })));
+      await expect(runCmd("/api/download", {}, 2)).resolves.toEqual({ status: "failed", result: null, detail });
+    }
   });
 
   it("gives up as failed after its tries", async () => {

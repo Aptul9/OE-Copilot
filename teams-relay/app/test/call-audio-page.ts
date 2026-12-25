@@ -3,9 +3,10 @@
 // the test reads (window.peak), each state lands in window.states, and every microphone track the page gets is kept
 // in window.micTracks to check it was released.
 import { CallAudio, callAudioUrl, type CallAudioState } from "@/lib/call-audio/call-audio";
+import type { CallDevices } from "@/lib/call-audio/devices";
 
 type TestWindow = Window & {
-  startCall?: (url?: string) => void;
+  startCall?: (url?: string, devices?: CallDevices) => void;
   call?: CallAudio;
   states?: CallAudioState[];
   micTracks?: MediaStreamTrack[];
@@ -23,9 +24,10 @@ navigator.mediaDevices.getUserMedia = async (c) => {
   return stream;
 };
 
-w.startCall = (url?: string) => {
+w.startCall = (url?: string, devices?: CallDevices) => {
   w.call = new CallAudio({
     url: url ?? callAudioUrl(location),
+    devices,
     onState: (s) => w.states?.push(s),
     output: (ctx) => {
       analyser = ctx.createAnalyser();

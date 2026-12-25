@@ -82,7 +82,9 @@ export class CallAudio {
 
   start() {
     void this.player.ready().catch(() => this.update({ link: "unavailable", reason: "This browser cannot play the call" }));
-    void this.useSpeaker(this.devices.speaker);
+    // a context starts on the default speaker: in headless Chrome, one started from a tap was left suspended after
+    // setSinkId("") on the speaker it already played on
+    if (this.devices.speaker) void this.useSpeaker(this.devices.speaker);
     this.link.start();
     void this.ctx.resume().catch(() => undefined);
     // a page not allowed to play yet stays suspended until a tap

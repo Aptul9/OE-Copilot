@@ -137,9 +137,32 @@ export const InCall = z.object({
 });
 export type InCall = z.infer<typeof InCall>;
 
+// The phases of the card of a meeting call in progress: the Rust SESSION_PHASES (joining, lobby, in, ended) without
+// ended, which the phone never sees as a phase, only as the word of an end in a callend event
+export const MEETING_PHASES = ["joining", "lobby", "in"] as const;
+// How a meeting ended, as a callend event says it (the Rust END_WORDS); left and cancelled are the user's own and tell nothing
+export const MEETING_END_WORDS = ["left", "cancelled", "ended", "removed", "denied", "not-found", "mismatch", "refused", "media", "timeout", "error"] as const;
+export const MeetingEnd = z.enum(MEETING_END_WORDS);
+export type MeetingEnd = z.infer<typeof MeetingEnd>;
+// A person of the meeting, name cut at 60 characters; lobby: waiting to be let in
+export const MeetingPerson = z.object({ name: z.string(), muted: z.boolean(), lobby: z.boolean() });
+export type MeetingPerson = z.infer<typeof MeetingPerson>;
+// The meeting of a call in progress as the event stream sends it: at most 30 people, those in the meeting first
+export const MeetingView = z.object({
+  phase: z.enum(MEETING_PHASES),
+  end: MeetingEnd.optional(),
+  count: z.number(),
+  waiting: z.number(),
+  people: z.array(MeetingPerson),
+});
+export type MeetingView = z.infer<typeof MeetingView>;
+// A meeting that ended a moment ago (the callend event lists the ones of the last 10 seconds)
+export const CallEnd = z.object({ acc: z.number(), caller: z.string(), since: z.number(), end: MeetingEnd });
+export type CallEnd = z.infer<typeof CallEnd>;
+
 // A call of an account of the user (acc: its slot), as the event stream sends it to the app: ringing now, or in
-// progress (active), with Teams' own mute state when known
-export type RingingCall = { acc: number; caller: string; since: number; active?: boolean; muted?: boolean };
+// progress (active), with Teams' own mute state when known and, for a meeting, its view
+export type RingingCall = { acc: number; caller: string; since: number; active?: boolean; muted?: boolean; meeting?: MeetingView };
 
 // The call the account is ringing with now, if any
 export function ringingCall(c: CallState | null, now: number): { caller: string; since: number } | null {

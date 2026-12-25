@@ -305,6 +305,7 @@ function Guscio({ accesso2fa }: { accesso2fa: Modo2fa }) {
         <SchedaEvento
           scheda={scheda}
           senzaTeams={senzaTeams}
+          teamsrelay={oe.pers.interfaccia.teamsrelay}
           onChiudi={chiudiScheda}
           onElimina={(evento, uid) => void elimina(evento, uid)}
           preparate={preparate}

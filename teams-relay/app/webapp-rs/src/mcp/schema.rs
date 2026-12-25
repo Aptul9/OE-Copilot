@@ -167,6 +167,41 @@ mod tests {
     }
 
     #[test]
+    fn send_message_files() {
+        let file = |name: &str, mime: &str, data: &str| json!({"name": name, "mime_type": mime, "data": data});
+        let send = |files: Value| v("send_message", json!({"chat": "x", "text": "caption", "files": files}));
+        let ok = file("a.pdf", "application/pdf", "aGk=");
+        let parsed = send(json!([ok.clone(), {"name": "b", "mime_type": "", "data": "", "extra": 1}])).unwrap();
+        assert_eq!(parsed["files"], json!([ok, {"name": "b", "mime_type": "", "data": ""}]));
+        assert!(send(json!(vec![ok.clone(); 5])).is_ok());
+        assert!(send(json!([file(&"n".repeat(255), &"t".repeat(200), &"A".repeat(14_000_000))])).is_ok());
+
+        assert_eq!(send(json!(vec![ok.clone(); 6])).unwrap_err(), "files: Too big: expected array to have <=5 items");
+        assert_eq!(send(json!([])).unwrap_err(), "files: Too small: expected array to have >=1 items");
+        assert_eq!(send(json!("a.pdf")).unwrap_err(), "files: Invalid input: expected array, received string");
+        assert_eq!(send(json!(["a.pdf"])).unwrap_err(), "files.0: Invalid input: expected object, received string");
+        assert_eq!(send(json!([file("", "text/plain", "aGk=")])).unwrap_err(), "files.0.name: Too small: expected string to have >=1 characters");
+        assert_eq!(send(json!([file(&"n".repeat(256), "text/plain", "aGk=")])).unwrap_err(), "files.0.name: Too big: expected string to have <=255 characters");
+        assert_eq!(send(json!([file("a", &"t".repeat(201), "aGk=")])).unwrap_err(), "files.0.mime_type: Too big: expected string to have <=200 characters");
+        assert_eq!(
+            send(json!([file("a", "text/plain", &"A".repeat(14_000_001))])).unwrap_err(),
+            "files.0.data: Too big: expected string to have <=14000000 characters"
+        );
+        assert_eq!(send(json!([{"name": "a", "data": "aGk="}])).unwrap_err(), "files.0.mime_type: Invalid input: expected string, received undefined");
+        assert_eq!(send(json!([{"mime_type": "a", "data": "aGk="}])).unwrap_err(), "files.0.name: Invalid input: expected string, received undefined");
+        assert_eq!(send(json!([{"name": "a", "mime_type": "b"}])).unwrap_err(), "files.0.data: Invalid input: expected string, received undefined");
+        assert_eq!(
+            send(json!([{"name": 1, "mime_type": 2, "data": null}])).unwrap_err(),
+            "files.0.name: Invalid input: expected string, received number, files.0.mime_type: Invalid input: expected string, received number, files.0.data: Invalid input: expected string, received null"
+        );
+
+        let description = tool("send_message").unwrap()["description"].as_str().unwrap();
+        for part in ["OneDrive", "only with the members of the chat", "PNG, JPEG, GIF or WebP", "100 s"] {
+            assert!(description.contains(part), "{part}");
+        }
+    }
+
+    #[test]
     fn unknown_keys_dropped() {
         assert_eq!(v("read_chat", json!({"chat": "x", "zz": 1})).unwrap(), json!({"chat": "x"}).as_object().unwrap().clone());
         assert_eq!(v("list_accounts", json!({"a": 1})).unwrap(), Map::new());

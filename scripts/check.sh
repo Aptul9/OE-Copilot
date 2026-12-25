@@ -117,6 +117,7 @@ check_teams_relay() {
   step "teams-relay: images"
   # the two build targets of docker-compose.yml; the browsers image runs node agent.cjs --check and node
   # supervisor.cjs --check while it builds. Plain docker build: Compose on Windows fails renaming its build metadata file
+  # --target browsers now also builds the calling stage (glibc, libwebrtc): it downloads LLVM and the libwebrtc archive, and the stage needs about 6.5 GB of storage
   docker build -q --target web -t teamsrelay app
   docker build -q --target browsers -t teamsrelay-browsers app
 }

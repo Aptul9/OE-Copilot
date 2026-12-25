@@ -1,6 +1,6 @@
 ---
 name: accounts
-description: How account ids, resource handles and error codes work on this communication server. Use before the first call of a session, when a call fails with UNKNOWN_ACCOUNT, INVALID_RESOURCE, ACCOUNT_MISMATCH, RESOURCE_MISMATCH or PROVIDER_ERROR, or when an id comes from another system.
+description: How account ids, resource handles and error codes work on this communication server. Use before the first call of a session, when a call fails with UNKNOWN_ACCOUNT, INVALID_RESOURCE, ACCOUNT_MISMATCH, RESOURCE_MISMATCH, PROVIDER_ERROR or NOT_SENT, or when an id comes from another system.
 ---
 
 # Accounts, handles and errors
@@ -49,6 +49,9 @@ A result is `{account_id, provider, data}`. A failure is `{code, message}` with 
 | `UNREACHABLE`, `INTERRUPTED` | A backend did not answer | Retry once later |
 | `NOT_APPROVED`, `APPROVAL_*` | The user's form: nothing was sent | `safe-send` skill |
 | `PROVIDER_ERROR` | The provider failed; for a write the outcome is unknown | See below |
+| `NOT_SENT` | A Teams file send was refused before anything reached the chat; the message gives the reason | Fix what it names, then send again (`no-grant`, `policy`: Microsoft gives the account no file access, nothing here fixes that) |
+
+A Teams file goes through the OneDrive of the account, with its own Teams sign-in and nothing to set up; it is shared read-only with the people in the chat at that moment, so a member added later cannot open it. A single PNG, JPEG, GIF or WebP image goes inline and needs neither.
 
 After `PROVIDER_ERROR` on a send, reply, forward or chat message, never resend straight away: look first (`email_list` with `folder_id: "sentitems"`, or `chat_read` on the conversation). The message may already have left.
 

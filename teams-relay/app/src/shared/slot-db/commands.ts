@@ -31,6 +31,9 @@ export const COMMAND_TYPES = [
   "call",
   // edit with people tagged (EditMentionArgs), queued by the local relay for an edit that carries mentions
   "editmentions",
+  // files for a chat from a light account, through OneDrive (FileArgs): run by the light agent only, the other agents end
+  // it as failed
+  "sendfile",
 ] as const;
 export type CommandType = (typeof COMMAND_TYPES)[number];
 
@@ -75,6 +78,14 @@ export type DownloadArgs = z.infer<typeof DownloadArgs>;
 // caption, possibly empty
 export const ImageArgs = z.object({ file: text, text });
 export type ImageArgs = z.infer<typeof ImageArgs>;
+
+// sendfile: the files the web app left in data/N/uploads (file: 16 hex characters and .bin) with the name each shows,
+// and the caption, possibly empty. The agent deletes the uploads whatever happened.
+export const FILE_UPLOAD = /^[0-9a-f]{16}\.bin$/;
+export const FileArgs = z.object({ files: z.array(z.object({ file: text, name: text })).catch([]), text });
+export type FileArgs = z.infer<typeof FileArgs>;
+// The uploads a sendfile names, the ones this command owns
+export const stagedUploads = (arg2: string | null | undefined): string[] => parseArgs(FileArgs, arg2).files.map((f) => f.file).filter((f) => FILE_UPLOAD.test(f));
 
 // sendmentions: the message in order, text and people tagged with @ (their names as the members list shows them).
 // members (arg1 the chat) needs no argument: the names go to the state row members:<chat>.
@@ -125,6 +136,11 @@ export const CALL_REASONS = ["late", "busy", "signed-out", ...OPEN_PROBLEMS, "no
 export type CallReason = (typeof CALL_REASONS)[number];
 export const CallResult = z.object({ reason: z.enum(CALL_REASONS) });
 export type CallResult = z.infer<typeof CallResult>;
+// Why a meeting join asked from the app did not start, in the state row cmd_result:<id>: a call rings or is on, the
+// meeting is not live or gave no target, the chat changed, the link is not a meeting link, the observation or the link
+// was lost, the account changed, or it cannot join meetings
+export const JOIN_REASONS = ["busy", "not-live", "no-target", "stale-chat", "bad-link", "expired", "rebound", "unsupported"] as const;
+export type JoinReason = (typeof JOIN_REASONS)[number];
 // The last open of a chat as the app follows it, in the messages event of the event stream (src/lib/slotdb.ts)
 export type OpenStatus = { id: number; status: "pending" | "done" | "failed"; reason?: OpenReason };
 

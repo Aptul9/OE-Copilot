@@ -7,6 +7,7 @@ use super::chatsvc::ChatSvc;
 use super::commands::{Lane, Reads, mark_read, people_of, prefetch_chats, run_light_commands, save_chat};
 use super::config::Config;
 use super::detector::Detector;
+use super::files;
 use super::host::Abort;
 use super::list::{ListInput, light_list, listed_chats, others_of, presence_word, unnamed_chats, unnamed_people};
 use super::mcas::{McasSession, mcas_session_file};
@@ -88,6 +89,11 @@ pub struct ChatList {
     pub members: IndexMap<String, Vec<String>>,
 }
 
+/// The file a `sendfile` task sends now: the chat it is for, which the lane keeps its other commands of waiting for.
+pub struct FileTask {
+    pub chat: String,
+}
+
 /// What a light agent works with (Light of src/agent/light/context.ts).
 pub struct Light {
     pub config: Config,
@@ -101,6 +107,12 @@ pub struct Light {
     pub chatsvc: ChatSvc,
     /// you: object id and name, from the access token
     pub me: RefCell<(String, String)>,
+    /// the tenant of the sign-in `me` was read under (lower case), empty when none: another tenant at a later redeem means
+    /// `me` is stale
+    pub me_tenant: RefCell<String>,
+    /// the generation of the sign-in (`LightSignIn.at`, new at each new sign-in of the slot) `me` was read under: another
+    /// generation means another user may have signed in, and `me` is stale. None: not recorded
+    pub me_at: Cell<Option<f64>>,
     pub list: RefCell<ChatList>,
     /// names of people, kept for the life of the slot; the conversations whose messages were read for a name
     pub people: RefCell<IndexMap<String, Person>>,
@@ -123,6 +135,14 @@ pub struct Light {
     pub calls_wanted: Box<dyn Fn() -> bool>,
     pub status: Option<StatusCollector>,
     pub spawn: Spawn,
+    /// the `sendfile` running as a task of its own, if any (agent/commands.rs)
+    pub file_task: RefCell<Option<FileTask>>,
+    pub(crate) file_handle: RefCell<Option<tokio::task::JoinHandle<()>>>,
+    /// the `download` running as a task of its own, if any
+    pub(crate) download_handle: RefCell<Option<tokio::task::JoinHandle<()>>>,
+    /// the `sendfile` and `download` commands that wait for one of those tasks: they do not expire
+    pub(crate) held: RefCell<HashSet<i64>>,
+    pub(crate) abort: RefCell<Abort>,
     /// told once that calls are off on its shared account
     no_calls_told: Cell<bool>,
 }
@@ -151,6 +171,8 @@ impl Light {
             http: p.http,
             chatsvc: ChatSvc::default(),
             me: RefCell::new((String::new(), String::new())),
+            me_tenant: RefCell::default(),
+            me_at: Cell::new(None),
             list: RefCell::new(ChatList::default()),
             people: RefCell::new(IndexMap::new()),
             authors_read: RefCell::new(HashMap::new()),
@@ -167,8 +189,23 @@ impl Light {
             calls_wanted: p.calls_wanted,
             status: p.status,
             spawn: p.spawn,
+            file_task: RefCell::new(None),
+            file_handle: RefCell::new(None),
+            download_handle: RefCell::new(None),
+            held: RefCell::default(),
+            abort: RefCell::new(Abort::new()),
             no_calls_told: Cell::new(false),
         })
+    }
+
+    /// Cancels and awaits the `sendfile` and `download` tasks still in flight when the slot stops.
+    pub async fn stop_file_task(&self) {
+        let handles = [self.file_handle.borrow_mut().take(), self.download_handle.borrow_mut().take()];
+        for h in handles.into_iter().flatten() {
+            h.abort();
+            let _ = h.await;
+        }
+        *self.file_task.borrow_mut() = None;
     }
 
     /// The token for chatsvc, as the agent knows itself.
@@ -177,12 +214,33 @@ impl Light {
         self.api.auth(Some((&oid, &name))).await
     }
 
-    fn sign_in(&self) -> LightSignIn {
+    /// The capture the local sign-in proves now, for the meeting join: the capture row read before and after the status
+    /// and the token metadata, a status that says `refused: false` and no local sign-out. None unless all of it agrees.
+    pub fn meeting_capture(&self) -> Option<super::hold::Capture> {
+        let file = self.config.light_token_file.clone();
+        super::hold::capture_from(&super::hold::Reads {
+            fence: &|| self.store.meeting_capture().map_err(drop),
+            status: &|| serde_json::from_str(&self.store.get_state(key::LIGHT_TOKEN)).ok(),
+            token: &|| super::token::StoredToken::load(&file),
+            broker: self.token.broker_backed(),
+            signed_out: self.signed_out.get(),
+        })
+    }
+
+    pub(crate) fn sign_in(&self) -> LightSignIn {
         LightSignIn::parse_value(&serde_json::from_str(&self.store.get_state(key::LIGHT_TOKEN)).unwrap_or(Value::Null))
     }
 
     fn set_sign_in(&self, s: &LightSignIn) {
         self.store.set_state(key::LIGHT_TOKEN, &crate::js::stringify(&sign_json(s)));
+    }
+}
+
+impl Drop for Light {
+    fn drop(&mut self) {
+        for h in [self.file_handle.get_mut().take(), self.download_handle.get_mut().take()].into_iter().flatten() {
+            h.abort();
+        }
     }
 }
 
@@ -331,7 +389,14 @@ pub async fn renew_sign_in(l: &Light, renewed: &mut Renewed) -> R<()> {
 
 /// Who you are, from the access token; the identity row of the account when the browser never wrote one.
 async fn identify(l: &Light) -> R<()> {
+    let tenant_before = l.token.tenant_id();
+    let at_before = l.sign_in().at;
     let auth = l.api.auth(None).await?;
+    let tenant = l.token.tenant_id();
+    // another sign-in landed in between: the oid read now may belong to it or not
+    if (tenant_before.is_some() && tenant_before != tenant) || l.sign_in().at != at_before {
+        return Err(Fail::Other("the sign-in changed while the account was identified".into()));
+    }
     let Some(oid) = auth.oid.clone().filter(|o| !o.is_empty()) else { return Err(Fail::Other("no object id in the access token".into())) };
     let saved = Identity::parse(Some(&l.store.get_state(key::ME)));
     // a slot mapped to a shared account reads that account only, and never the chats of a slot signed in as someone else
@@ -351,10 +416,13 @@ async fn identify(l: &Light) -> R<()> {
     }
     let name = [saved.name.clone(), auth.name.clone().unwrap_or_default()].into_iter().find(|n| !n.is_empty()).unwrap_or_default();
     *l.me.borrow_mut() = (oid, name);
+    *l.me_tenant.borrow_mut() = tenant.unwrap_or_default().to_ascii_lowercase();
+    l.me_at.set(Some(at_before));
     if l.store.get_state(key::ME).is_empty() {
         let me = Identity { name: auth.name.unwrap_or_default(), email: auth.upn.unwrap_or_default(), ..saved };
         l.store.set_state(key::ME, &crate::js::stringify(&me.json()));
     }
+    files::identity::sync(l);
     Ok(())
 }
 
@@ -405,6 +473,10 @@ async fn list_once(l: &Rc<Light>) -> R<()> {
         identify(l).await?;
     }
     let chats = l.api.chats().await?;
+    // a sign-in of another tenant is read as another account before anything is saved for this one
+    if files::identity::sync(l) {
+        identify(l).await?;
+    }
     let listed = listed_chats(&chats, CHAT_LIMIT);
     let oid = l.me.borrow().0.clone();
     let missing = unnamed_people(&listed, &oid, &l.people.borrow());
@@ -756,6 +828,10 @@ pub async fn sync_native_calls(l: &Rc<Light>, mut want: bool) -> R<()> {
             c.stop();
         }
     }
+    let calls = l.calls.borrow().clone();
+    if let Some(c) = calls {
+        c.refresh_join();
+    }
     Ok(())
 }
 
@@ -794,6 +870,7 @@ async fn round(l: &Rc<Light>, t: &mut Timers, renewed: &mut Renewed, reads: &Rea
     if now >= t.renewal {
         t.renewal = now + 60_000;
         renew_sign_in(l, renewed).await?;
+        files::identity::sync(l);
     }
     if now >= t.presence {
         t.presence = now + PRESENCE_EVERY_MS;
@@ -833,6 +910,7 @@ async fn round(l: &Rc<Light>, t: &mut Timers, renewed: &mut Renewed, reads: &Rea
     if now >= t.health {
         t.health = now + HEALTH_EVERY_MS;
         write_health(l).await;
+        files::identity::sync(l);
     }
     run_light_commands(l, reads, lane).await;
     Ok(())
@@ -851,55 +929,62 @@ struct Timers {
 
 /// The slot until `abort` (none: for good).
 pub async fn run_light(l: Rc<Light>, abort: Abort) {
-    let native = l.config.native_calls;
-    if native {
-        // the light host aborts the slot and owns the process signals: a call ends at once, not after the read in progress
-        let w = Rc::downgrade(&l);
-        let a = abort.clone();
-        tokio::task::spawn_local(async move {
-            a.wait().await;
-            let calls = w.upgrade().and_then(|l| l.calls.borrow().clone());
-            if let Some(c) = calls {
-                c.stop();
-            }
-        });
-        if let Err(e) = sync_native_calls(&l, (l.calls_wanted)()).await {
-            warn("calling", &text_of(&e), &[]);
-        }
+    *l.abort.borrow_mut() = abort.clone();
+    if abort.aborted() {
+        l.stop_file_task().await;
+        return;
     }
+    let native = l.config.native_calls;
     let reads = Rc::new(reads(&l));
     let mut renewed = Renewed::default();
     let mut t = Timers { health: 0, viewing: 0, renewal: 0, presence: 0, calls: now_ms() + 5_000, receipts: 0, prefetch: 0, prefetched: HashSet::new() };
-    // call controls have their own lane: a chat-list read or message command must not hold an answer or hang-up
-    if native {
-        l.store.interrupted_commands();
-    }
-    let lane_done = Rc::new(Cell::new(false));
-    if native {
-        let (l2, r2, done) = (l.clone(), reads.clone(), lane_done.clone());
-        tokio::task::spawn_local(keep_slot(async move {
-            while !done.get() {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if done.get() {
-                    break;
-                }
-                run_light_commands(&l2, &r2, Lane::Calls).await;
+    let call_lane: RefCell<Option<tokio::task::JoinHandle<()>>> = RefCell::new(None);
+    let body = async {
+        if native {
+            if let Err(e) = sync_native_calls(&l, (l.calls_wanted)()).await {
+                warn("calling", &text_of(&e), &[]);
             }
-        }));
-    }
-    let lane = if native { Lane::Other } else { Lane::All };
-    while !abort.aborted() {
-        if let Err(e) = round(&l, &mut t, &mut renewed, &reads, lane).await {
-            warn("loop", &text_of(&e), &[]);
+            // call controls have their own lane: a chat-list read or message command must not hold an answer or hang-up
+            l.store.interrupted_commands();
+            let (l2, r2, a2) = (l.clone(), reads.clone(), abort.clone());
+            *call_lane.borrow_mut() = Some(tokio::task::spawn_local(keep_slot(async move {
+                while !a2.aborted() {
+                    tokio::select! {
+                        biased;
+                        _ = a2.wait() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
+                    if a2.aborted() {
+                        break;
+                    }
+                    run_light_commands(&l2, &r2, Lane::Calls).await;
+                }
+            })));
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        let lane = if native { Lane::Other } else { Lane::All };
+        while !abort.aborted() {
+            if let Err(e) = round(&l, &mut t, &mut renewed, &reads, lane).await {
+                warn("loop", &text_of(&e), &[]);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = abort.wait() => {}
+        _ = body => {}
     }
-    lane_done.set(true);
+    if let Some(h) = call_lane.into_inner() {
+        h.abort();
+        let _ = h.await;
+    }
+    // a call ends before the file on its way is waited for
     let calls = l.calls.borrow().clone();
     if let Some(c) = calls {
         c.stop();
     }
+    l.stop_file_task().await;
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

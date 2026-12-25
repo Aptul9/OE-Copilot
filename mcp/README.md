@@ -30,6 +30,7 @@ Skills: the guides in `src/skills/<name>/SKILL.md` (`accounts`, `mail-sweep`, `s
 | `/everflow/*` | Read-only routes for Everflow, `Authorization: Bearer <EVERFLOW_TOKEN>`; see "Everflow" |
 | `POST /relay/calendar` | One calendar read of a mailbox on a relay, for the OE Copilot agent: `Authorization: Bearer <OUTLOOK_MCP_BROKER_KEY>`, body and answer as its `/api/communication/read`, paths under `me/calendars` and `me/calendarview`. From the container network only: 404 with `X-Forwarded-For` |
 | `GET /files/<ticket>` | One attachment through a download link (see "Download links"): no bearer, same `Host` and `Origin` rules as `/mcp`. 404 unknown link, 410 expired, 400 `{code, message}` for a tool error, 502 provider failure |
+| `PUT /files/<ticket>` | One file of any size for a Teams chat through an upload link (see "Upload links"): the same `Host` and `Origin` rules, no bearer. 200 the receipt of `chat_send`, 202 `PENDING`, 409 `NOT_SENT` or `LINK_USED`, 410 expired, 404 unknown link, 502 `PROVIDER_ERROR`; errors as `{code, message}` |
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -42,7 +43,7 @@ Skills: the guides in `src/skills/<name>/SKILL.md` (`accounts`, `mail-sweep`, `s
 | `OUTLOOK_MCP_CALENDAR_URL` | `http://gateway:3000` | OE Copilot calendar gateway of `/everflow/calls`, reached with `OUTLOOK_MCP_BROKER_KEY` (the gateway's `AGENTE_CHIAVE`); an invalid address turns that route off |
 | `SLACK_WORKSPACES` | `/slackcli/workspaces.json` (image) | slackcli workspace store; unset = no Slack |
 | `COMMUNICATION_ID_KEY` | | Key of the resource handles; compose sets it to `MCP_HTTP_TOKEN`, so handles survive restarts |
-| `MCP_PUBLIC_URL` | `https://<first non-loopback MCP_HTTP_HOSTS name>/communication` | Public base of the download links |
+| `MCP_PUBLIC_URL` | `https://<first non-loopback MCP_HTTP_HOSTS name>/communication` | Public base of the download and upload links |
 | `SCHEDULE_FILE` | `/state/scheduled.json` (image) | The scheduled mails, on the volume `communication-mcp_state`; unset or unreadable = scheduling off (`SCHEDULE_UNAVAILABLE`), the rest works |
 | `PORT` | `8190` | Listen port |
 | `BIND_HOST` | `127.0.0.1` (`0.0.0.0` in the image) | Listen address |
@@ -127,11 +128,17 @@ The answer is a receipt: `status` (`confirmed`, `unconfirmed`, `partial` for a b
 
 Outlook files: under 3,000,000 bytes in one POST on `attachments`; from there up to Outlook's 150 MB, through an upload session (`attachments/createUploadSession`, then PUT ranges of 3 MiB to its pre-authenticated `UploadUrl`, no token, until 201). A new message whose files reach 3,000,000 bytes in total is built as a draft, its files attached one by one, then sent (`sendmail` carries them inline in one request; with the approval every mail goes as a draft anyway). A draft this call made is deleted when a later step fails. An Outlook refusal is the tool error `PROVIDER_ERROR` with Outlook's status, error code and message (`Outlook answered 413 on POST me/messages/{id}/attachments: ErrorX: ...`).
 
-Outlook lists follow same-collection pagination links (at most 20 pages) and report `has_more`, `incomplete` and `stop_reason`. Teams reads its saved chat window: no search, no threads, no uploads. Google Chat search scans recent topics.
+Outlook lists follow same-collection pagination links (at most 20 pages) and report `has_more`, `incomplete` and `stop_reason`. Teams reads its saved chat window: no search, no threads. Google Chat search scans recent topics.
 
 ### Download links
 
 `email_attachment` and `chat_attachment` take `download: true`: the answer is `{download_url, expires_at}` in place of the bytes, at once, so the bytes never pass through the model. The client saves the file with `curl -fsSL -o <file> <url>`. The link works ten minutes, with no token: it is the tool call itself, signed with the handle key and its expiry (`src/files.rs`, `identity::ticket`). The server keeps nothing; the GET fetches the attachment from the provider and answers it with its type and, when the provider gives it, its name. Outlook attached items and links have no file (`NO_FILE`); Teams gives one attachment per link, `index` picks it.
+
+### Upload links
+
+`chat_send` on a Teams account takes `upload: "<file name>"`, with `text` as the optional caption, for a file too large to pass through the model (about 1 MB and up). Nothing is sent by that call: it answers `{upload_url, expires_at}`, and `curl -sS --fail-with-body -T <file> "<upload_url>"` sends the file and prints the receipt of `chat_send`, or `{code, message}`. `--fail-with-body` (curl 7.76) keeps the reason that `-f` alone would drop. The MCP passes the body to TeamsRelay as it arrives (`PUT /api/everflow/file`), TeamsRelay writes it to disk, and neither holds it in memory or caps its size; TeamsRelay keeps 5 GB of its disk free.
+
+The link is signed like a download link but is its own kind, takes one upload, and the upload must start within ten minutes. The call behind it is kept in memory, so a restart voids the links given. An upload cut half way sends nothing and uses the link up. The answer waits as long as TeamsRelay's agent gives the file, 100 seconds and one more per megabyte; past that it is `PENDING`. Uploads are not paced, and always go through OneDrive, images too.
 
 Slack: the calls slackcli 0.19.1 made, from the same workspace store (browser session: `xoxc` token and `d` cookie, sent only to the https `*.slack.com` workspace origin), with its pacing (two calls at a time, 200 ms between starts) and retries (a 429 for any call, a 5xx or network failure for reads only). Answers keep the slackcli `--json` shapes. Edit and delete check that the message is the user's own.
 
@@ -142,7 +149,9 @@ Slack: the calls slackcli 0.19.1 made, from the same workspace store (browser se
 - `serverInfo.version` is `5.0.0`.
 - Outlook upload sessions for files of 3 MB or more, a 40 MiB body limit (4 MiB there), and Outlook's status and message in its tool errors exist only here.
 - Download links (`download` on `email_attachment` and `chat_attachment`, `GET /files/*`) exist only here.
+- Upload links (`upload` on a Teams `chat_send`, `PUT /files/*`) exist only here.
 - The 2026-07-28 protocol revision, skills, resources, the approval form, the receipts and scheduled mail exist only here. The descriptions of the sending tools say so; the others match (`NOTES` in `ts/src/communication.ts`).
+- `chat_send` with `files` on a Teams account exists only here (the TypeScript server answers `UNSUPPORTED_CAPABILITY`): the TeamsRelay `send_message` tool gets `files` and the optional caption `text`, and waits for it up to 100 seconds (`CALL_TIMEOUT` is 120 seconds). The relay sends the files through the OneDrive of the account, with its own Teams sign-in and nothing to set up, shared read-only with the people in the chat at the moment of sending (a member added later cannot open the file); one PNG, JPEG, GIF or WebP file with an `image/*` type goes inline instead. `message_id` and `mentions` with files are `INVALID_INPUT`. A relay error `files-<reason>: <sentence>` (13 reasons, the optional ` (<detail>)` kept) is `NOT_SENT` (`files-no-grant`: Microsoft gave the account no file access), except `files-unknown` (the message may have posted), which is `PROVIDER_ERROR`; `status: pending` stays `PENDING`; any other relay error is `Teams request failed`. Nothing is retried and no text is sent in place of a file. The limits (5 files, 6,000,000 base64 characters each) and the typing pace (the caption only) are unchanged.
 
 ## Checks
 

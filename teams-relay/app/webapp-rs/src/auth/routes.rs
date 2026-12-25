@@ -229,16 +229,34 @@ fn trusted(u: &str, relative: bool) -> bool {
     origin_of(u).is_some_and(|o| origin_of(&crate::config::app_url()).as_deref() == Some(o.as_str()))
 }
 
+/// The address validateOrigin judges: the Origin, else the Referer; `Origin: null` of a same-origin request is the app.
+fn origin_to_check(r: &Req) -> String {
+    let origin = r.header("origin");
+    let text = origin.clone().filter(|o| !o.is_empty()).or_else(|| r.header("referer")).unwrap_or_default();
+    let inferred = (origin.as_deref() == Some("null") && r.header("sec-fetch-site").as_deref() == Some("same-origin"))
+        .then(|| origin_of(&crate::config::app_url()).unwrap_or_default());
+    inferred.unwrap_or(text)
+}
+
+/// The rule of check_origin for the routes outside /api/auth that change something: the Origin, else the Referer, must
+/// be the origin of APP_URL, whether or not the request carries cookies.
+pub(crate) fn require_app_origin(r: &Req) -> crate::web::Res<()> {
+    let check = origin_to_check(r);
+    if check.is_empty() || check == "null" {
+        return Err(crate::web::err(403, "Missing or null Origin"));
+    }
+    if !trusted(&check, false) {
+        return Err(crate::web::err(403, "Invalid origin"));
+    }
+    Ok(())
+}
+
 /// validateOrigin: with cookies (or when forced) the Origin, or the Referer, must be the app's.
 fn check_origin(ctx: &Ctx, force: bool) -> Out<()> {
-    let origin = ctx.r.header("origin");
-    let text = origin.clone().filter(|o| !o.is_empty()).or_else(|| ctx.r.header("referer")).unwrap_or_default();
     if !(force || ctx.r.header("cookie").is_some()) {
         return Ok(());
     }
-    let inferred = (origin.as_deref() == Some("null") && ctx.r.header("sec-fetch-site").as_deref() == Some("same-origin"))
-        .then(|| origin_of(&crate::config::app_url()).unwrap_or_default());
-    let check = inferred.unwrap_or(text);
+    let check = origin_to_check(ctx.r);
     if check.is_empty() || check == "null" {
         return Err(api_error(403, "MISSING_OR_NULL_ORIGIN", "Missing or null Origin"));
     }
@@ -595,6 +613,52 @@ fn revoke_other_sessions(ctx: &mut Ctx) -> Out<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(headers: &[(&str, &str)]) -> Req {
+        let mut h = hyper::header::HeaderMap::new();
+        for (k, v) in headers {
+            h.append(hyper::header::HeaderName::from_bytes(k.as_bytes()).expect("name"), hyper::header::HeaderValue::from_str(v).expect("value"));
+        }
+        Req { method: "POST".into(), path: "/api/x".into(), query: String::new(), headers: h, body: bytes::Bytes::new(), params: vec![], stream_id: None }
+    }
+
+    fn refusal(headers: &[(&str, &str)]) -> Option<(u16, String)> {
+        match require_app_origin(&request(headers)) {
+            Ok(()) => None,
+            Err(Error::Http(status, detail, _)) => Some((status, detail)),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn the_app_origin_is_required_as_check_origin_does_for_the_other_routes() {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let before = std::env::var("APP_URL").ok();
+        // SAFETY: the tests that set the environment hold TEST_ENV
+        unsafe { std::env::set_var("APP_URL", "https://relay.test") };
+        let missing = Some((403, "Missing or null Origin".to_string()));
+        let invalid = Some((403, "Invalid origin".to_string()));
+        assert_eq!(refusal(&[]), missing);
+        assert_eq!(refusal(&[("origin", "")]), missing);
+        assert_eq!(refusal(&[("origin", "null")]), missing);
+        assert_eq!(refusal(&[("origin", "null"), ("sec-fetch-site", "cross-site")]), missing);
+        assert_eq!(refusal(&[("origin", "null"), ("sec-fetch-site", "same-origin")]), None);
+        assert_eq!(refusal(&[("origin", "https://evil.example")]), invalid);
+        assert_eq!(refusal(&[("origin", "http://relay.test")]), invalid);
+        assert_eq!(refusal(&[("origin", "https://relay.test.evil.example")]), invalid);
+        assert_eq!(refusal(&[("origin", "https://relay.test")]), None);
+        assert_eq!(refusal(&[("referer", "https://relay.test/settings?x=1")]), None);
+        assert_eq!(refusal(&[("referer", "https://evil.example/settings")]), invalid);
+        assert_eq!(refusal(&[("origin", ""), ("referer", "https://relay.test/")]), None, "an empty Origin falls back on the Referer");
+        assert_eq!(refusal(&[("origin", "https://evil.example"), ("referer", "https://relay.test/")]), invalid, "a given Origin is not overridden");
+        // SAFETY: as above
+        unsafe {
+            match before {
+                Some(v) => std::env::set_var("APP_URL", v),
+                None => std::env::remove_var("APP_URL"),
+            }
+        };
+    }
 
     #[test]
     fn emails() {

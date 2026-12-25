@@ -279,6 +279,13 @@ describe("scheda dell'evento", () => {
     expect(senza.partecipa).toBeNull();
     expect(senza.apriInTeams).toBeNull();
   });
+  it("Partecipa da TeamsRelay porta link e casella dopo il #, solo con l'indirizzo e per le riunioni Teams di lavoro", () => {
+    expect(azioniEvento(ev(), new Set()).daTeamsRelay).toBeNull();
+    const url = new URL(azioniEvento(ev(), new Set(["ROAR"]), "https://teams.example/").daTeamsRelay!);
+    expect(url.origin + url.pathname + url.search).toBe("https://teams.example/");
+    expect(Object.fromEntries(new URLSearchParams(url.hash.slice(1)))).toEqual({ meeting: "https://teams.microsoft.com/l/meetup-join/1", account: "a@x.it" });
+    for (const online_url of [null, "https://meet.google.com/abc", "https://teams.live.com/meet/1"]) expect(azioniEvento(ev({ online_url }), new Set(), "https://teams.example").daTeamsRelay).toBeNull();
+  });
   it("una riunione Teams di un calendario Google compare, una non Teams no", () => {
     expect(azioniEvento(ev({ is_google: true }), new Set()).apriInTeams).not.toBeNull();
     expect(azioniEvento(ev({ is_google: true, online_url: "https://meet.google.com/abc" }), new Set()).apriInTeams).toBeNull();

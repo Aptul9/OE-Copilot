@@ -10,7 +10,7 @@ use crate::outlook::Outlook;
 use crate::pacing::Pacing;
 use crate::send::{DraftUpdate, InlineFile, SendOptions, SendResult};
 use crate::slack::Slack;
-use crate::teams::{Teams, unpack};
+use crate::teams::{Teams, files_error, unpack};
 use crate::{Error, Result, calendar, mail, send, unsupported};
 use serde_json::{Value, json};
 
@@ -558,7 +558,21 @@ impl Communication {
         Ok(r)
     }
 
+    /// The file of an upload link (files.rs), passed on to the relay as it arrives. Not paced: the upload takes its own
+    /// time and the relay's agent sends one file at a time.
+    pub async fn chat_upload(&self, a: &Account, x: &Args, body: reqwest::Body) -> Result<Value> {
+        let r = self.chat_with(a, "send", x, Some(body)).await?;
+        if r.get("status").and_then(Value::as_str) == Some("pending") {
+            return Err(Error::comm("PENDING", "Teams is still sending it: read the chat before sending anything else here"));
+        }
+        Ok(r)
+    }
+
     pub async fn chat(&self, a: &Account, op: &str, x: &Args) -> Result<Value> {
+        self.chat_with(a, op, x, None).await
+    }
+
+    async fn chat_with(&self, a: &Account, op: &str, x: &Args, upload: Option<reqwest::Body>) -> Result<Value> {
         let acct = a.account_id.as_str();
         if ["edit", "delete", "react"].contains(&op) && !x.get("message_id").is_some_and(truthy) {
             return Err(Error::comm("INVALID_INPUT", "message_id required"));
@@ -664,11 +678,11 @@ impl Communication {
         }
         let text_empty = s(x, "text").is_none_or(|t| t.trim().is_empty());
         let has_files = x.get("files").and_then(Value::as_array).is_some_and(|f| !f.is_empty());
-        if op == "send" && text_empty && !has_files {
+        if op == "send" && text_empty && !has_files && upload.is_none() {
             return Err(Error::comm("INVALID_INPUT", "Message text or files required"));
         }
-        if op == "send" && has_files && a.provider == "teams" {
-            return unsupported(&a.provider, "file uploads");
+        if op == "send" && has_files && a.provider == "teams" && (m.is_some() || x.get("mentions").and_then(Value::as_array).is_some_and(|l| !l.is_empty())) {
+            return Err(Error::comm("INVALID_INPUT", "Teams files go alone or with a caption in text: no message_id or mentions with them"));
         }
         match a.provider.as_str() {
             "slack" if self.slack.is_some() => {
@@ -837,7 +851,25 @@ impl Communication {
                 set(&mut args, "reply_to", if op == "send" { m.as_ref().map(|m| json!(m.native)) } else { None });
                 set(&mut args, "reaction", x.get("emoji").cloned());
                 set(&mut args, "index", x.get("index").cloned());
-                let raw = teams.call(tool, Value::Object(args)).await;
+                if op == "send" && has_files {
+                    let list = x.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                    let files = list.iter().map(|f| json!({"name": f.get("name"), "mime_type": f.get("mime_type"), "data": f.get("data")}));
+                    args.insert("files".into(), Value::Array(files.collect()));
+                }
+                let uploaded = upload.is_some();
+                let raw = match upload {
+                    Some(body) => {
+                        set(&mut args, "name", x.get("upload").cloned());
+                        teams.upload(&Value::Object(args), body).await?
+                    }
+                    None => teams.call(tool, Value::Object(args)).await,
+                };
+                if op == "send"
+                    && (has_files || uploaded)
+                    && let Some(e) = files_error(&raw)
+                {
+                    return Err(e);
+                }
                 if op == "attachment" {
                     if truthy_opt(raw.get("isError")) {
                         return Err(Error::comm("PROVIDER_ERROR", "Teams attachment request failed"));

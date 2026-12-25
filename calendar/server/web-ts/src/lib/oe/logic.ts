@@ -477,21 +477,27 @@ export function coloriDinamici(
 }
 
 // ---- Scheda dell'evento ---------------------------------------------------------
-export type AzioniEvento = { partecipa: string | null; apriInTeams: { account: string; url: string } | null; elimina: string | null };
+export type AzioniEvento = { partecipa: string | null; daTeamsRelay: string | null; apriInTeams: { account: string; url: string } | null; elimina: string | null };
 
 /**
  * Cosa si può fare da una scheda nel browser. "Apri in Outlook" non c'è: serve Outlook su un PC.
  * "Apri in Teams" ci sta per le caselle Microsoft e per ogni riunione con un link Teams, non per le
  * caselle che in Teams non esistono come account né per le copie di un'azienda inoltrata, e nel
  * browser solo se la riunione ha un link da aprire.
+ * "Partecipa da TeamsRelay" c'è per le riunioni Teams di lavoro quando `teamsrelay` ha l'indirizzo di TeamsRelay: lo apre con il link
+ * e la casella dopo il #, che il browser non manda a nessun server.
  */
-export function azioniEvento(p: Evento, senzaTeams: Set<string>): AzioniEvento {
+export function azioniEvento(p: Evento, senzaTeams: Set<string>, teamsrelay = ""): AzioniEvento {
   const casellaRemota = !!p.remoto && !p.is_google;
   const linkTeams = /teams\.(microsoft\.com|live\.com)/i.test(p.online_url || "");
   const teams =
     (casellaRemota || linkTeams) && String(p.account || "").includes("@") && !senzaTeams.has(p.alias ?? "") && !p.inoltrata_da && !!p.online_url;
   return {
     partecipa: p.online_url ? encodeURI(p.online_url) : null,
+    daTeamsRelay:
+      teamsrelay && /teams\.(microsoft\.com|cloud\.microsoft)/i.test(p.online_url || "")
+        ? `${teamsrelay.replace(/\/+$/, "")}/#${new URLSearchParams({ meeting: p.online_url as string, account: p.account || "" })}`
+        : null,
     apriInTeams: teams ? { account: p.account, url: p.online_url as string } : null,
     elimina: p.is_local && p.uid ? p.uid : null,
   };

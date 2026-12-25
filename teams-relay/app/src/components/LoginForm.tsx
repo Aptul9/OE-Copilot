@@ -35,7 +35,8 @@ export function LoginForm({ next }: { next: string }) {
     // an MCP client signing in (OAuth): the client of better-auth already follows it to the consent screen
     if ((data as { redirect?: unknown } | null)?.redirect === true) return;
     // full navigation: the remote desktop is served by Caddy, outside the Next.js router
-    window.location.href = next;
+    // a meeting asked for in the fragment (askedMeeting) goes on to the app
+    window.location.href = next + (next.includes("#") ? "" : window.location.hash);
   }
 
   return (

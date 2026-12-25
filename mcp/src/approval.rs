@@ -40,9 +40,23 @@ const LOOK_ONCE: &str = "Accepted, but not seen in Sent yet. Look there once bef
 pub struct Approvals {
     used: Mutex<HashMap<String, i64>>,
     free: Mutex<HashMap<String, i64>>,
+    /// The chat_send calls behind the upload links given and not used (files.rs), by the key in the ticket
+    uploads: Mutex<HashMap<String, (i64, Args)>>,
 }
 
 impl Approvals {
+    pub(crate) fn hold_upload(&self, key: &str, expires: i64, call: Args) {
+        let now = now_s();
+        let mut uploads = self.uploads.lock().expect("approvals");
+        uploads.retain(|_, (e, _)| *e >= now);
+        uploads.insert(key.to_string(), (expires, call));
+    }
+
+    /// The call of an upload link, the first time only.
+    pub(crate) fn take_upload(&self, key: &str) -> Option<Args> {
+        self.uploads.lock().expect("approvals").remove(key).map(|(_, call)| call)
+    }
+
     /// True the first time only.
     fn take(&self, nonce: &str, expires: i64) -> bool {
         let now = now_s();
@@ -488,15 +502,30 @@ pub async fn chat_call(c: &Communication, name: &str, x: &Args) -> Value {
     tool_result(run.await)
 }
 
+/// The PUT of an upload link: the file of the `chat_send` behind it, answered as chat_send answers.
+pub async fn upload_call(c: &Communication, x: &Args, body: reqwest::Body) -> Result<Value> {
+    let a = c.account(s(x, "account_id").unwrap_or(""), "chat").await?;
+    let r = c.chat_upload(&a, x, body).await?;
+    Ok(wrap(&a, one(&a, s(x, "conversation_id").unwrap_or(""), &r, &texts(x)[0])))
+}
+
+/// The receipt of a call that sends one message.
+fn one(a: &Account, conversation: &str, r: &Value, asked: &str) -> Value {
+    let mut o = receipt(a, conversation, r, asked);
+    let done = o.get("status") == Some(&json!("confirmed"));
+    o.insert("note".into(), json!(if done { DONE } else { "Not confirmed by the provider. Read the chat once before anything else." }));
+    Value::Object(o)
+}
+
 async fn chat(c: &Communication, a: &Account, op: &str, x: &Args) -> Result<Value> {
+    if op == "send" && x.contains_key("upload") {
+        return crate::files::upload_link(c, a, x);
+    }
     let conversation = s(x, "conversation_id").unwrap_or("");
     let r = if op == "send" { c.chat_send(a, x).await? } else { c.chat(a, op, x).await? };
     let list = texts(x);
     if !x.contains_key("messages") {
-        let mut o = receipt(a, conversation, &r, &list[0]);
-        let done = o.get("status") == Some(&json!("confirmed"));
-        o.insert("note".into(), json!(if done { DONE } else { "Not confirmed by the provider. Read the chat once before anything else." }));
-        return Ok(Value::Object(o));
+        return Ok(one(a, conversation, &r, &list[0]));
     }
     let sent = r.get("sent").and_then(Value::as_array).cloned().unwrap_or_default();
     let messages: Vec<Obj> = sent.iter().zip(&list).map(|(v, t)| receipt(a, conversation, v, t)).collect();

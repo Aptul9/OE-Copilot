@@ -3,6 +3,7 @@
 //!   FONTI     /app/fonti.json (le caselle da leggere)               ANDROID_DB  /android-calendario (la cartella di calendar.db, in sola lettura)
 //!   BATTITO   /stato/battito.json (il segno di vita del servizio)   ACCESSI   /stato/accessi.json (lo stato degli accessi dal rilevatore)
 //!   TZ        Europe/Rome                                            GOOGLE_STATE  la cartella di tokens.json (gmail.json, google-web.json)
+//!   RELE_URL  il servizio di comunicazione, per le caselle di tipo "rele" (rele.rs); vuota, non si leggono
 //!   ULTIME_LETTURE  ultime-letture.json accanto a tokens.json (l'ultima lettura riuscita di ogni casella)
 
 use oe_agente::diretto::{GestoreToken, OpzioniToken};
@@ -10,6 +11,7 @@ use oe_agente::fonte::{Adesso, Livello, adesso_vero};
 use oe_agente::google_communication::GoogleCommunication;
 use oe_rete::trasporto::{Trasporto, TrasportoReqwest};
 use oe_agente::http::servi;
+use oe_agente::rele::Rele;
 use oe_agente::server::{Agente, OpzioniAgente, carica_fonti, contesto_di, nomi_fonti, registro_su_stderr, strip};
 use oe_nucleo::errori::Errore;
 use oe_nucleo::pyfmt::py_repr_str;
@@ -81,10 +83,20 @@ async fn avvia(zona: String, adesso: Adesso, registro: oe_agente::fonte::Registr
         let google = Rc::new(GoogleCommunication::nuovo(&cartella_google, trasporto.clone(), None));
         let tokens = Rc::new(GestoreToken::nuovo(
             percorso_tokens,
-            OpzioniToken { token_posta: Some(token_posta.clone()), adesso: Some(adesso.clone()), trasporto, strict: false },
+            OpzioniToken { token_posta: Some(token_posta.clone()), adesso: Some(adesso.clone()), trasporto: trasporto.clone(), strict: false },
         ));
         let mut ctx = contesto_di(accessi.clone(), &zona, Some(adesso.clone()), Some(registro.clone()));
         ctx.tokens = Some(tokens.clone());
+        ctx.rele = match strip(&env("RELE_URL", "")) {
+            "" => None,
+            url => match Rele::nuovo(url, &chiave, trasporto) {
+                Ok(r) => Some(Rc::new(r)),
+                Err(e) => {
+                    registro(Livello::Error, &e);
+                    None
+                }
+            },
+        };
         // le fonti si leggono prima di controllare la chiave, come in Python: un fonti.json che manca ferma l'avvio con 1
         let fonti = carica_fonti(&PathBuf::from(env("FONTI", "/app/fonti.json")), &cartella_db, &ctx)?;
         Ok((chiave, porta, accessi, token_posta, fonti, tokens, google, ultime_letture))

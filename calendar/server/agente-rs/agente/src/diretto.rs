@@ -1289,6 +1289,8 @@ pub struct CalendarioDiretto {
     pub calendari: Vec<String>,
     ctx: Contesto,
     tokens: Rc<GestoreToken>,
+    /// La legge il PC che ha il suo accesso (rele.rs), non un token di qui.
+    rele: Option<Rc<crate::rele::Rele>>,
     stato: RefCell<Stato>,
     tipo: RefCell<Option<String>>,
     conteggio: Cell<Option<f64>>,
@@ -1347,11 +1349,30 @@ impl CalendarioDiretto {
             calendari: calendari.unwrap_or_default().iter().map(|c| py_strip(c).to_lowercase()).collect(),
             ctx,
             tokens,
+            rele: None,
             stato: RefCell::new(Stato::non_letto()),
             tipo: RefCell::new(tipo),
             conteggio: Cell::new(None),
             cache_calendari: RefCell::new(None),
         }
+    }
+
+    /// Da qui in poi si legge per relè, anche se la stessa casella avesse un accesso salvato.
+    pub fn per_rele(&mut self) {
+        self.rele = self.ctx.rele.clone();
+        *self.tipo.borrow_mut() = Some("outlook".to_string());
+    }
+
+    pub fn e_per_rele(&self) -> bool {
+        self.rele.is_some()
+    }
+
+    /// Google o Microsoft, dall'accesso salvato; None senza.
+    fn google(&self) -> Option<bool> {
+        if self.rele.is_some() {
+            return Some(false);
+        }
+        self.tokens.voce_account(&self.account).map(|v| s(&v.borrow(), "provider").as_deref() == Some("google"))
     }
 
     pub fn stato(&self) -> Stato {
@@ -1368,6 +1389,10 @@ impl CalendarioDiretto {
 
     /// Lo stesso trasporto del gateway di posta e calendari: un 401 rinnova il token una volta e riprova.
     async fn richiesta_json(&self, url: &str, intestazioni: &[(&str, String)]) -> Result<Json, ErroreLettura> {
+        if let Some(r) = &self.rele {
+            let prefer = intestazioni.iter().find(|(k, _)| *k == "Prefer").map(|(_, v)| v.as_str());
+            return r.leggi(&self.account, url, prefer).await.map_err(ErroreLettura::Casella);
+        }
         let senza_calendario = self.tokens.voce_account(&self.account).and_then(|v| shared_di(&v.borrow())).is_some_and(|sh| !sh.ha("calendar"));
         if senza_calendario {
             return Err(ErroreLettura::Casella("calendar capability disabled".to_string()));
@@ -1386,10 +1411,9 @@ impl CalendarioDiretto {
                 return Ok(scelti.clone());
             }
         }
-        let Some(voce) = self.tokens.voce_account(&self.account) else {
+        let Some(google) = self.google() else {
             return Err(ErroreAccesso::Scaduto(format!("La casella {} non ha credenziali salvate (Accedi di nuovo nella finestra Account)", self.account)).into());
         };
-        let google = s(&voce.borrow(), "provider").as_deref() == Some("google");
         *self.tipo.borrow_mut() = Some(if google { "caldav" } else { "outlook" }.to_string());
         let mut scelti: Vec<CalInfo> = Vec::new();
         let mut tutti: Vec<CalInfo> = Vec::new();
@@ -1501,8 +1525,7 @@ impl CalendarioDiretto {
     }
 
     async fn leggi_eventi(&self, inizio: DateTime, fine: DateTime, cals: &[CalInfo], zona: &Rc<str>) -> Result<(Vec<Json>, usize), ErroreLettura> {
-        let Some(voce) = self.tokens.voce_account(&self.account) else { return Err(ErroreLettura::Casella("Cannot read properties of undefined (reading 'provider')".to_string())) };
-        let google = s(&voce.borrow(), "provider").as_deref() == Some("google");
+        let Some(google) = self.google() else { return Err(ErroreLettura::Casella("Cannot read properties of undefined (reading 'provider')".to_string())) };
         let tz = fuso_iana(zona).map_err(ErroreLettura::Nucleo)?;
         // Allarga di 1 giorno in UTC la query HTTP per coprire i giorni interi a cavallo della mezzanotte
         let istante = |w: DateTime, ore: i64| -> Result<String, ErroreLettura> {

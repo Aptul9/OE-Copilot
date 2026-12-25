@@ -140,10 +140,10 @@ pub fn registro_su_stderr(zona: &str, adesso: Adesso) -> Registro {
 pub fn contesto_di(accessi: PathBuf, zona: &str, adesso: Option<Adesso>, registro: Option<Registro>) -> Contesto {
     let adesso = adesso.unwrap_or_else(|| Rc::new(adesso_vero));
     let registro = registro.unwrap_or_else(|| registro_su_stderr(zona, adesso.clone()));
-    Contesto { accessi, zona: zona.to_string(), adesso, registro, tokens: None }
+    Contesto { accessi, zona: zona.to_string(), adesso, registro, tokens: None, rele: None }
 }
 
-/// _carica_fonti: fonti.json elenca le caselle da leggere (tipo "android", "outlook" o "google"). Un file che manca o non ha la forma giusta
+/// _carica_fonti: fonti.json elenca le caselle da leggere (tipo "android", "outlook", "google" o "rele"). Un file che manca o non ha la forma giusta
 /// ferma l'avvio.
 pub fn carica_fonti(percorso: &Path, cartella_db: &Path, ctx: &Contesto) -> Esito<Vec<Fonte>> {
     let testo = leggi_utf8(percorso).map_err(|e| Errore::Altro(crate::fonte::messaggio_sistema(&e, percorso, None)))?;
@@ -158,7 +158,9 @@ pub fn carica_fonti(percorso: &Path, cartella_db: &Path, ctx: &Contesto) -> Esit
     for v in &elenco {
         let Json::Obj(voce) = v else { return Err(Errore::Altro(format!("'{}' object has no attribute 'get'", py_tipo(v)))) };
         let tipo = voce.get("tipo").and_then(Json::as_str);
-        if matches!(tipo, Some("android" | "outlook" | "google")) {
+        if tipo == Some("rele") && ctx.rele.is_none() {
+            (ctx.registro)(Livello::Error, "RELE_URL mancante: una casella di tipo rele non si legge");
+        } else if matches!(tipo, Some("android" | "outlook" | "google" | "rele")) {
             for k in ["id", "nome", "account"] {
                 if !voce.contains_key(k) {
                     return Err(Errore::Altro(format!("KeyError: {}", py_repr_str(k))));
@@ -180,7 +182,11 @@ pub fn carica_fonti(percorso: &Path, cartella_db: &Path, ctx: &Contesto) -> Esit
                         Rc::new(GestoreToken::nuovo(PathBuf::from("/stato/tokens.json"), crate::diretto::OpzioniToken { token_posta: None, adesso: Some(ctx.adesso.clone()), trasporto, strict: false }))
                     }
                 };
-                fonti.push(Fonte::Diretto(CalendarioDiretto::nuovo(id, nome, account, calendari, ctx.clone(), gestore)));
+                let mut f = CalendarioDiretto::nuovo(id, nome, account, calendari, ctx.clone(), gestore);
+                if tipo == Some("rele") {
+                    f.per_rele();
+                }
+                fonti.push(Fonte::Diretto(f));
             } else {
                 fonti.push(Fonte::Android(CalendarioAndroid::nuovo(id, nome, account, cartella_db.to_path_buf(), calendari, ctx.clone())));
             }
@@ -1379,6 +1385,8 @@ impl Agente {
                     .iter()
                     .map(|f| {
                         let s = f.stato();
+                        // l'accesso di una casella per relè si rifà sul suo PC: qui non c'è niente da configurare né da rifare
+                        let rele = f.per_rele();
                         let voce = self.o.tokens.as_ref().and_then(|t| t.voce_account(f.account())).map(|v| v.borrow().clone());
                         let errore = voce.as_ref().and_then(|v| v.get("errore").filter(|e| oe_rete::js::vero(e)).cloned());
                         let provider = voce.as_ref().and_then(|v| v.get("provider").filter(|p| !p.is_null()).cloned()).unwrap_or_else(|| Json::from(if f.tipo().as_deref() == Some("caldav") { "google" } else { "microsoft" }));
@@ -1388,8 +1396,8 @@ impl Agente {
                             "nome": f.nome(),
                             "account": f.account(),
                             "provider": provider,
-                            "configurato": voce.is_some(),
-                            "scaduto": voce.is_none() || errore.is_some(),
+                            "configurato": voce.is_some() || rele,
+                            "scaduto": !rele && (voce.is_none() || errore.is_some()),
                             "stato": if errore.is_some() { "errore".to_string() } else { s.stato },
                             "msg": msg,
                         }

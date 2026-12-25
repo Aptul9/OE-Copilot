@@ -1,17 +1,18 @@
-//! The user's yes before anything leaves an account, and the receipt after it.
+//! The user's yes before a mail leaves an account, and the receipt after any message.
 //!
-//! A call that would send answers `input_required` with a form (MCP 2026-07-28, elicitation): the client shows it to the
-//! user and repeats the call with the answer. A mail is first saved as a draft, the form shows that draft as the mailbox
+//! A call that would send a mail answers `input_required` with a form (MCP 2026-07-28, elicitation): the client shows it to the
+//! user and repeats the call with the answer. The mail is first saved as a draft, the form shows that draft as the mailbox
 //! holds it, and the yes sends that same draft: what was read is what goes. A client that cannot show a form sends
 //! nothing. `requestState` carries, signed, what the yes is for: the tool, its arguments, the draft and its content. It
-//! works once.
+//! works once. In the form the user can also let the same OpenCode session send for an hour without asking. Chat messages
+//! go without a form.
 //!
 //! The receipt is the server's own check of the sent message, so the caller has no reason to read it back.
 
 use crate::communication::{Account, Args, Communication, tool_result};
 use crate::identity::{resource, resource_id};
 use crate::js::{Obj, set, string, stringify, truthy, truthy_opt};
-use crate::{Error, Result, unsupported};
+use crate::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -22,22 +23,40 @@ use std::time::Duration;
 const TTL_S: i64 = 12 * 3600;
 /// The form's name in inputRequests and inputResponses.
 const FORM: &str = "approval";
+/// How long "do not ask again" lasts.
+const FREE_S: i64 = 3600;
 /// Waits before each look in Sent: Outlook files a sent message there a moment after it takes it.
 const LOOKS_MS: [u64; 6] = [300, 700, 1500, 2500, 4000, 6000];
 const DONE: &str = "Sent and checked by the server. Do not read it back.";
 const LOOK_ONCE: &str = "Accepted, but not seen in Sent yet. Look there once before anything else, and never send it again without looking.";
 
-/// The approvals already used, until they expire.
+/// The approvals already used, and the sessions the user lets send without asking, until they expire. A restart forgets
+/// both: it asks again.
 #[derive(Default)]
-pub struct Approvals(Mutex<HashMap<String, i64>>);
+pub struct Approvals {
+    used: Mutex<HashMap<String, i64>>,
+    free: Mutex<HashMap<String, i64>>,
+}
 
 impl Approvals {
     /// True the first time only.
     fn take(&self, nonce: &str, expires: i64) -> bool {
         let now = now_s();
-        let mut used = self.0.lock().expect("approvals");
+        let mut used = self.used.lock().expect("approvals");
         used.retain(|_, e| *e > now);
         used.insert(nonce.to_string(), expires).is_none()
+    }
+
+    fn free(&self, session: &str) {
+        let now = now_s();
+        let mut free = self.free.lock().expect("approvals");
+        free.retain(|_, e| *e > now);
+        free.insert(session.to_string(), now + FREE_S);
+    }
+
+    /// Until when this session sends without asking, None when it asks.
+    fn free_until(&self, session: Option<&str>, now: i64) -> Option<i64> {
+        self.free.lock().expect("approvals").get(session?).copied().filter(|e| *e > now)
     }
 }
 
@@ -93,11 +112,11 @@ pub fn iso_ms(ms: i64) -> Option<String> {
     jiff::Timestamp::from_millisecond(ms).ok().map(|t| t.to_string())
 }
 
-/// The tools whose call puts words in front of someone else.
+/// The tools whose call sends a mail.
 pub fn gated(name: &str, x: &Args) -> bool {
     match name {
         "email_send" | "email_reply" | "email_reply_all" | "email_forward" => !truthy_opt(x.get("draft")),
-        "email_draft_send" | "chat_send" | "chat_edit" => true,
+        "email_draft_send" => true,
         _ => false,
     }
 }
@@ -106,6 +125,11 @@ pub fn gated(name: &str, x: &Args) -> bool {
 fn can_ask(params: &Value) -> bool {
     let caps = params.pointer("/_meta").and_then(|m| m.get("io.modelcontextprotocol/clientCapabilities"));
     caps.and_then(|c| c.get("elicitation")).and_then(Value::as_object).is_some_and(|e| e.is_empty() || e.contains_key("form"))
+}
+
+/// The OpenCode session behind the call. It is the client's word: enough to tell one chat from another, no proof.
+fn session(params: &Value) -> Option<&str> {
+    params.get("_meta").and_then(|m| m.get("ai.opencode/sessionID")).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
 /// A gated tools/call: the form, or once it is answered the receipt or the refusal.
@@ -155,11 +179,12 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
     if !modern || !can_ask(params) {
         return Err(Error::comm(
             "APPROVAL_UNAVAILABLE",
-            "Nothing was sent: sending needs the user's approval in a form, and this client cannot show one (MCP 2026-07-28 with elicitation). Save it with draft: true and tell the user to send it, or call from a client that shows forms",
+            "Nothing was sent: a mail needs the user's approval in a form, and this client cannot show one (MCP 2026-07-28 with elicitation). Save it with draft: true and tell the user to send it, or call from a client that shows forms",
         ));
     }
-    let (family, op) = name.split_once('_').ok_or_else(|| Error::provider("tool"))?;
-    let a = c.account(s(x, "account_id").unwrap_or(""), family).await?;
+    let op = name.strip_prefix("email_").ok_or_else(|| Error::provider("tool"))?;
+    let a = c.account(s(x, "account_id").unwrap_or(""), "email").await?;
+    let session = session(params);
     let args = sha(&Value::Object(x.clone()));
     let state = match params.get("requestState").and_then(Value::as_str) {
         Some(raw) => Some(open_state(raw, name, &args)?),
@@ -168,29 +193,25 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
     let answer = params.get("inputResponses").and_then(|r| r.get(FORM));
     if let (Some(st), Some(answer)) = (&state, answer) {
         // an accept is not enough: a client may accept a form nobody filled in
-        let yes = answer.get("action").and_then(Value::as_str) == Some("accept") && answer.pointer("/content/decision").and_then(Value::as_str) == Some("send");
-        if !yes {
+        let accepted = answer.get("action").and_then(Value::as_str) == Some("accept");
+        let decision = answer.pointer("/content/decision").and_then(Value::as_str).filter(|_| accepted);
+        if !matches!(decision, Some("send" | "send_hour")) {
             if let (true, Some(d)) = (st.made, &st.draft) {
                 let _ = c.email(&a, "draft_delete", &draft_args(&a, d)).await;
             }
             return Err(Error::comm("NOT_APPROVED", "The user did not approve it: nothing was sent. Do not ask again unless the user wants it"));
         }
-        if family == "chat" {
-            take(c, st)?;
-            return Ok(Step::Done(wrap(&a, chat(c, &a, op, x).await?)));
-        }
         let handle = st.draft.clone().ok_or_else(|| Error::provider("approval without a draft"))?;
         let draft = c.draft_shown(&a, &handle).await?;
         if draft.digest() == st.shown {
             take(c, st)?;
-            return Ok(Step::Done(wrap(&a, mail(c, &a, &handle, &draft).await?)));
+            if let (Some("send_hour"), Some(id)) = (decision, session) {
+                c.approvals.free(id);
+            }
+            return Ok(Step::Done(wrap(&a, mail(c, &a, &handle, &draft, session).await?)));
         }
         let text = format!("The draft changed after you saw it. This is how it is now.\n\n{}", mail_text(&a, &draft));
-        return Ok(Step::Ask(form(name, &args, &text, "Send this email", Some((&handle, st.made, draft.digest())))));
-    }
-    if family == "chat" {
-        let (text, title) = chat_text(c, &a, op, x).await?;
-        return Ok(Step::Ask(form(name, &args, &text, title, None)));
+        return Ok(Step::Ask(form(name, &args, &text, session.is_some(), (&handle, st.made, draft.digest()))));
     }
     let (handle, made) = match state.and_then(|st| st.draft.map(|d| (d, st.made))) {
         Some(d) => d,
@@ -206,7 +227,8 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
         if d.to.is_empty() && d.cc.is_empty() && d.bcc.is_empty() { Err(Error::comm("INVALID_INPUT", "Draft has no recipients")) } else { Ok(d) }
     });
     match shown {
-        Ok(d) => Ok(Step::Ask(form(name, &args, &mail_text(&a, &d), "Send this email", Some((&handle, made, d.digest()))))),
+        Ok(d) if c.approvals.free_until(session, now_s()).is_some() => Ok(Step::Done(wrap(&a, mail(c, &a, &handle, &d, session).await?))),
+        Ok(d) => Ok(Step::Ask(form(name, &args, &mail_text(&a, &d), session.is_some(), (&handle, made, d.digest())))),
         Err(e) => {
             if made {
                 let _ = c.email(&a, "draft_delete", &draft_args(&a, &handle)).await;
@@ -235,18 +257,22 @@ fn wrap(a: &Account, data: Value) -> Value {
 }
 
 /// One field only: OpenChamber gives each field its own page and does not go past an empty one, optional or not.
-fn form(name: &str, args: &str, message: &str, yes: &str, draft: Option<(&str, bool, String)>) -> Value {
+/// The hour is offered only to a client that says which session it is.
+fn form(name: &str, args: &str, message: &str, hour: bool, (handle, made, shown): (&str, bool, String)) -> Value {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).expect("random nonce");
     let mut ctx = Obj::new();
     ctx.insert("args".into(), json!(args));
     ctx.insert("exp".into(), json!(now_s() + TTL_S));
     ctx.insert("nonce".into(), json!(crate::js::base64_url(&nonce)));
-    if let Some((handle, made, shown)) = draft {
-        ctx.insert("draft".into(), json!(handle));
-        ctx.insert("made".into(), json!(made));
-        ctx.insert("shown".into(), json!(shown));
+    ctx.insert("draft".into(), json!(handle));
+    ctx.insert("made".into(), json!(made));
+    ctx.insert("shown".into(), json!(shown));
+    let mut choices = vec![json!({"const": "send", "title": "Send this email"})];
+    if hour {
+        choices.push(json!({"const": "send_hour", "title": "Send, and do not ask again in this chat for 1 hour"}));
     }
+    choices.push(json!({"const": "refuse", "title": "Do not send"}));
     json!({
         "resultType": "input_required",
         "inputRequests": {FORM: {"method": "elicitation/create", "params": {
@@ -255,7 +281,7 @@ fn form(name: &str, args: &str, message: &str, yes: &str, draft: Option<(&str, b
             "requestedSchema": {
                 "type": "object",
                 "properties": {
-                    "decision": {"type": "string", "title": "Goes out only if you choose to send it", "description": literal_markdown(message), "oneOf": [{"const": "send", "title": yes}, {"const": "refuse", "title": "Do not send"}]},
+                    "decision": {"type": "string", "title": "Goes out only if you choose to send it", "description": literal_markdown(message), "oneOf": choices},
                 },
                 "required": ["decision"],
             },
@@ -312,44 +338,6 @@ fn texts(x: &Args) -> Vec<String> {
     }
 }
 
-/// The form's text, after the checks the send itself makes: a call that cannot work never reaches the user.
-async fn chat_text(c: &Communication, a: &Account, op: &str, x: &Args) -> Result<(String, &'static str)> {
-    if x.contains_key("messages") && ["text", "files", "message_id", "mentions"].iter().any(|k| x.contains_key(*k)) {
-        return Err(Error::comm("INVALID_INPUT", "messages goes alone: no text, files, message_id or mentions with it"));
-    }
-    if a.provider == "teams" && x.get("thread_id").is_some_and(truthy) {
-        return unsupported(&a.provider, "threads");
-    }
-    let list = texts(x);
-    for t in &list {
-        let mut one = x.clone();
-        one.remove("messages");
-        one.insert("text".into(), json!(t));
-        c.chat(a, &format!("check_{op}"), &one).await?;
-    }
-    let mut out =
-        vec![format!("From: {}", c.account_label(a).await), format!("Chat: {}", c.conversation_label(a, s(x, "conversation_id").unwrap_or("")).await)];
-    if op == "edit" {
-        out.push("New text of a message you already sent there".into());
-    } else if x.get("message_id").is_some_and(truthy) {
-        out.push("As a reply to a message in that chat".into());
-    } else if x.get("thread_id").is_some_and(truthy) {
-        out.push("In a thread of that chat".into());
-    }
-    let files: Vec<String> = x.get("files").and_then(Value::as_array).map(|l| l.iter().map(|f| string(f.get("name"))).collect()).unwrap_or_default();
-    if !files.is_empty() {
-        out.push(format!("Files: {}", files.join(", ")));
-    }
-    if list.len() > 1 {
-        for (i, t) in list.iter().enumerate() {
-            out.push(format!("\nMessage {} of {}:\n{t}", i + 1, list.len()));
-        }
-    } else {
-        out.push(format!("\n{}", list[0]));
-    }
-    Ok((out.join("\n"), if op == "edit" { "Change the message" } else { "Send this message" }))
-}
-
 /// The same words: markup, spacing and punctuation a provider rewrites do not count.
 pub fn same_text(a: &str, b: &str) -> bool {
     let words = |t: &str| crate::html::html_unescape(t).chars().filter(|c| c.is_alphanumeric()).collect::<String>();
@@ -359,7 +347,7 @@ pub fn same_text(a: &str, b: &str) -> bool {
 }
 
 /// Sends the approved draft and finds it in Sent.
-async fn mail(c: &Communication, a: &Account, handle: &str, d: &Draft) -> Result<Value> {
+async fn mail(c: &Communication, a: &Account, handle: &str, d: &Draft, session: Option<&str>) -> Result<Value> {
     let sent = c.email(a, "draft_send", &draft_args(a, handle)).await;
     let gmail_id = sent.as_ref().ok().and_then(|r| r.get("message_id")).and_then(Value::as_str).map(String::from);
     let mut copy = None;
@@ -389,9 +377,19 @@ async fn mail(c: &Communication, a: &Account, handle: &str, d: &Draft) -> Result
     o.insert("cc".into(), json!(m.cc));
     o.insert("bcc".into(), json!(m.bcc));
     o.insert("files".into(), files);
-    o.insert("matches_approved".into(), json!(same));
-    o.insert("note".into(), json!(if same { DONE } else { "Sent. The copy in Sent differs from the approved text: tell the user." }));
+    o.insert("text_matches".into(), json!(same));
+    set(&mut o, "no_form_until", c.approvals.free_until(session, now_s()).and_then(|t| iso_ms(t * 1000)).map(Value::String));
+    o.insert("note".into(), json!(if same { DONE } else { "Sent. The copy in Sent differs from the draft: tell the user." }));
     Ok(Value::Object(o))
+}
+
+/// chat_send and chat_edit: no form, the receipt in place of the provider's answer.
+pub async fn chat_call(c: &Communication, name: &str, x: &Args) -> Value {
+    let run = async {
+        let a = c.account(s(x, "account_id").unwrap_or(""), "chat").await?;
+        Ok(wrap(&a, chat(c, &a, name.trim_start_matches("chat_"), x).await?))
+    };
+    tool_result(run.await)
 }
 
 async fn chat(c: &Communication, a: &Account, op: &str, x: &Args) -> Result<Value> {
@@ -418,7 +416,7 @@ async fn chat(c: &Communication, a: &Account, op: &str, x: &Args) -> Result<Valu
 
 /// One chat message out of the provider's own answer: Teams gives the message it shows, Slack its ts, Google Chat the
 /// created message.
-fn receipt(a: &Account, conversation: &str, r: &Value, approved: &str) -> Obj {
+fn receipt(a: &Account, conversation: &str, r: &Value, asked: &str) -> Obj {
     let mut o = Obj::new();
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(String::from);
     let (ok, at, id, got) = match a.provider.as_str() {
@@ -426,7 +424,7 @@ fn receipt(a: &Account, conversation: &str, r: &Value, approved: &str) -> Obj {
             let m = r.get("message").filter(|m| truthy(m));
             let got = text(m.and_then(|m| m.get("text")));
             // the relay gives the newest saved message of the user: its id and time count only when it is this one
-            let this = m.filter(|_| got.as_deref().is_some_and(|g| same_text(g, approved)));
+            let this = m.filter(|_| got.as_deref().is_some_and(|g| same_text(g, asked)));
             (
                 r.get("status").and_then(Value::as_str) == Some("done"),
                 text(this.and_then(|m| m.get("time"))),
@@ -460,7 +458,7 @@ fn receipt(a: &Account, conversation: &str, r: &Value, approved: &str) -> Obj {
     set(&mut o, "sent_at", at.map(Value::String));
     set(&mut o, "message_id", id.map(Value::String));
     set(&mut o, "permalink", r.get("permalink").cloned());
-    set(&mut o, "matches_approved", got.map(|g| json!(same_text(&g, approved))));
+    set(&mut o, "text_matches", got.map(|g| json!(same_text(&g, asked))));
     o
 }
 
@@ -479,10 +477,8 @@ mod tests {
             assert!(gated(name, &x(json!({"draft": false}))));
             assert!(!gated(name, &x(json!({"draft": true}))));
         }
-        for name in ["email_draft_send", "chat_send", "chat_edit"] {
-            assert!(gated(name, &x(json!({}))));
-        }
-        for name in ["email_draft_update", "email_draft_delete", "email_manage", "chat_react", "chat_delete", "chat_read"] {
+        assert!(gated("email_draft_send", &x(json!({}))));
+        for name in ["email_draft_update", "email_draft_delete", "email_manage", "chat_send", "chat_edit", "chat_react", "chat_delete"] {
             assert!(!gated(name, &x(json!({}))));
         }
     }
@@ -499,12 +495,13 @@ mod tests {
 
     #[test]
     fn a_state_is_for_one_call_once() {
-        let f = form("chat_send", "abc", "m", "Send", None);
+        let f = form("email_send", "abc", "m", true, ("d", true, "x".into()));
         let raw = f["requestState"].as_str().unwrap();
-        let st = open_state(raw, "chat_send", "abc").ok().unwrap();
-        assert!(open_state(raw, "chat_send", "other").is_err());
-        assert!(open_state(raw, "chat_edit", "abc").is_err());
-        assert!(open_state(&format!("{raw}x"), "chat_send", "abc").is_err());
+        let st = open_state(raw, "email_send", "abc").ok().unwrap();
+        assert_eq!((st.draft.as_deref(), st.made, st.shown.as_str()), (Some("d"), true, "x"));
+        assert!(open_state(raw, "email_send", "other").is_err());
+        assert!(open_state(raw, "email_reply", "abc").is_err());
+        assert!(open_state(&format!("{raw}x"), "email_send", "abc").is_err());
         let used = Approvals::default();
         assert!(used.take(&st.nonce, st.expires));
         assert!(!used.take(&st.nonce, st.expires));
@@ -512,11 +509,34 @@ mod tests {
     }
 
     #[test]
+    fn an_hour_for_one_session() {
+        let a = Approvals::default();
+        let now = now_s();
+        assert_eq!(a.free_until(Some("s1"), now), None);
+        a.free("s1");
+        assert!(a.free_until(Some("s1"), now).is_some());
+        assert_eq!(a.free_until(Some("s2"), now), None);
+        assert_eq!(a.free_until(None, now), None);
+        assert_eq!(a.free_until(Some("s1"), now + FREE_S + 1), None);
+        // offered only when the client names its session
+        let choices = |hour| {
+            form("email_send", "a", "m", hour, ("d", true, "x".into()))["inputRequests"]["approval"]["params"]["requestedSchema"]["properties"]["decision"]["oneOf"].as_array().unwrap().len()
+        };
+        assert_eq!((choices(true), choices(false)), (3, 2));
+    }
+
+    #[test]
     fn the_form_shows_the_text_as_it_is() {
-        assert_eq!(literal_markdown("To: a@x.it\n\n# hi *you*\n  - [ok](https://evil.it/a_b)\n1. <b>"), "To: a@x\\.it  \n  \n\\# hi \\*you\\*  \n\u{a0}\u{a0}\\- \\[ok\\]\\(https://evil\\.it/a\\_b\\)  \n1\\. \\<b\\>");
-        let f = form("chat_send", "abc", "Chat: Bob\n\nhello", "Send", None);
+        assert_eq!(
+            literal_markdown("To: a@x.it\n\n# hi *you*\n  - [ok](https://evil.it/a_b)\n1. <b>"),
+            "To: a@x\\.it  \n  \n\\# hi \\*you\\*  \n\u{a0}\u{a0}\\- \\[ok\\]\\(https://evil\\.it/a\\_b\\)  \n1\\. \\<b\\>"
+        );
+        let f = form("email_send", "abc", "To: Bob\n\nhello", false, ("d", true, "x".into()));
         let p = &f["inputRequests"]["approval"]["params"];
-        assert_eq!((p["message"].as_str(), p["requestedSchema"]["properties"]["decision"]["description"].as_str()), (Some("Chat: Bob\n\nhello"), Some("Chat: Bob  \n  \nhello")));
+        assert_eq!(
+            (p["message"].as_str(), p["requestedSchema"]["properties"]["decision"]["description"].as_str()),
+            (Some("To: Bob\n\nhello"), Some("To: Bob  \n  \nhello"))
+        );
     }
 
     #[test]
@@ -530,21 +550,18 @@ mod tests {
     #[test]
     fn receipts_by_provider() {
         let t = receipt(&account("teams"), "c", &json!({"status": "done", "message": {"id": "h", "time": "2026-12-24T10:00:00Z", "text": "hi"}}), "hi");
-        assert_eq!(Value::Object(t), json!({"status": "confirmed", "sent_at": "2026-12-24T10:00:00Z", "message_id": "h", "matches_approved": true}));
+        assert_eq!(Value::Object(t), json!({"status": "confirmed", "sent_at": "2026-12-24T10:00:00Z", "message_id": "h", "text_matches": true}));
         // done, but the newest saved message is an older one
         let t = receipt(&account("teams"), "c", &json!({"status": "done", "message": {"id": "h", "time": "x", "text": "old"}}), "hi");
         assert_eq!(Value::Object(t), json!({"status": "confirmed"}));
         let t = receipt(&account("teams"), "c", &json!({"ok": true}), "hi");
         assert_eq!(Value::Object(t), json!({"status": "unconfirmed"}));
         let l = receipt(&account("slack"), "c", &json!({"ts": "1700000000.000100", "id": "h", "text": "a &amp; b"}), "a & b");
-        assert_eq!(Value::Object(l), json!({"status": "confirmed", "sent_at": "2023-11-14T22:13:20Z", "message_id": "h", "matches_approved": true}));
+        assert_eq!(Value::Object(l), json!({"status": "confirmed", "sent_at": "2023-11-14T22:13:20Z", "message_id": "h", "text_matches": true}));
         let conv = resource_id("gchat:1", "conversation", "space1", json!({"kind": "dm"}).as_object().unwrap().clone());
         let made = json!({"topic": {"replies": [{"id": {"message_id": "m1", "parent_id": {"topic_id": {"topic_id": "t1"}}}, "create_time": "1700000000000000", "text_body": "hi"}]}});
         let g = receipt(&account("gchat"), &conv, &made, "hi");
-        assert_eq!(
-            (g["status"].clone(), g["sent_at"].clone(), g["matches_approved"].clone()),
-            (json!("confirmed"), json!("2023-11-14T22:13:20Z"), json!(true))
-        );
+        assert_eq!((g["status"].clone(), g["sent_at"].clone(), g["text_matches"].clone()), (json!("confirmed"), json!("2023-11-14T22:13:20Z"), json!(true)));
         let r = resource("gchat:1", "chat_message", g["message_id"].as_str().unwrap()).ok().unwrap();
         assert_eq!((r.native.as_str(), r.ctx_str("conversation").as_deref(), r.ctx_str("thread").as_deref()), ("m1", Some("space1"), Some("t1")));
     }

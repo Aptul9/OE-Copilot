@@ -536,11 +536,8 @@ impl Communication {
         Ok(r)
     }
 
-    /// `check_send` and `check_edit` stop after the checks, before the provider: what the user is asked to approve can
-    /// be sent.
     pub async fn chat(&self, a: &Account, op: &str, x: &Args) -> Result<Value> {
         let acct = a.account_id.as_str();
-        let (op, check_only) = op.strip_prefix("check_").map_or((op, false), |o| (o, true));
         if ["edit", "delete", "react"].contains(&op) && !x.get("message_id").is_some_and(truthy) {
             return Err(Error::comm("INVALID_INPUT", "message_id required"));
         }
@@ -650,9 +647,6 @@ impl Communication {
         }
         if op == "send" && has_files && a.provider == "teams" {
             return unsupported(&a.provider, "file uploads");
-        }
-        if check_only {
-            return Ok(Value::Null);
         }
         match a.provider.as_str() {
             "slack" if self.slack.is_some() => {
@@ -867,38 +861,6 @@ impl Communication {
             ("gmail", Some(g), Some(h)) => Gmail::new(g, &a.native).sent_copy(&resource(&a.account_id, "email", h)?.native).await,
             _ => Ok(None),
         }
-    }
-
-    /// The account as the user knows it: a Teams slot or a Slack workspace id says nothing.
-    pub async fn account_label(&self, a: &Account) -> String {
-        if a.provider == "gchat" {
-            return format!("Google Chat, {}", a.native);
-        }
-        let (list, _) = self.accounts().await;
-        let found = list.iter().find(|v| v.get("account_id").and_then(Value::as_str) == Some(&a.account_id));
-        let field = |k: &str| found.and_then(|v| v.get(k)).filter(|v| truthy(v)).map(|v| string(Some(v)));
-        let product = if a.provider == "teams" { "Teams" } else { "Slack" };
-        let names: Vec<String> = [field("name"), field("email").filter(|e| Some(e) != field("name").as_ref())].into_iter().flatten().collect();
-        format!("{product}, {}", if names.is_empty() { a.account_id.clone() } else { names.join(", ") })
-    }
-
-    /// The conversation's name, or its id when the provider does not tell.
-    pub async fn conversation_label(&self, a: &Account, id: &str) -> String {
-        let native = resource(&a.account_id, "conversation", id).map(|r| r.native).unwrap_or_else(|_| id.to_string());
-        let name = match (a.provider.as_str(), &self.slack, &self.google) {
-            ("slack", Some(sl), _) => sl.conversation_name(&a.native, &native).await,
-            ("gchat", _, Some(g)) => {
-                let r = g.call("/api/communication/gchat/read", Some(&json!({"account": a.native, "action": "list"}))).await.unwrap_or(Value::Null);
-                r.get("conversations")
-                    .and_then(Value::as_array)
-                    .and_then(|l| l.iter().find(|v| v.get("id").and_then(Value::as_str) == Some(&native)))
-                    .and_then(|v| v.get("name"))
-                    .and_then(Value::as_str)
-                    .map(String::from)
-            }
-            _ => None,
-        };
-        name.filter(|n| !n.is_empty()).unwrap_or(native)
     }
 
     pub async fn calendar_list(&self, x: &Args) -> Result<Value> {

@@ -143,7 +143,6 @@ fn answer(port: u16, method: &str, pq: &str, body: &str, credentials: &str) -> (
         }]}})),
         ("POST", "/api/users.info") => j(json!({"ok": true, "user": {"id": "U1", "name": "me", "real_name": "Me", "profile": {"email": "me@x.it"}}})),
         ("POST", "/api/chat.postMessage") => j(json!({"ok": true, "ts": "1700000000.000100", "channel": "C1", "message": {"text": "hello"}})),
-        ("POST", "/api/conversations.info") => j(json!({"ok": true, "channel": {"id": "C1", "name": "general"}})),
         ("POST", "/api/chat.getPermalink") => j(json!({"ok": false, "error": "no_permission"})),
         ("POST", "/api/search.messages") => j(json!({"ok": true, "messages": {"matches": [], "total": 0}})),
         ("POST", "/mcp") => {
@@ -372,7 +371,7 @@ fn the_server_end_to_end() {
         assert_eq!(read["code"], json!("ACCOUNT_MISMATCH"));
         let sent = tool(port, "email_send", json!({"account_id": "outlook:a@x.it", "to": ["Bob <b@x.it>"], "subject": "s", "text": "<p>hi</p>"})).await;
         // the receipt is the copy in Sent, not the request
-        assert_eq!((sent["data"]["status"].as_str(), sent["data"]["sent_at"].as_str(), sent["data"]["matches_approved"].as_bool()), (Some("confirmed"), Some("2026-12-24T17:59:58Z"), Some(true)));
+        assert_eq!((sent["data"]["status"].as_str(), sent["data"]["sent_at"].as_str(), sent["data"]["text_matches"].as_bool()), (Some("confirmed"), Some("2026-12-24T17:59:58Z"), Some(true)));
         assert_eq!((sent["data"]["to"].clone(), sent["data"]["files"].clone()), (json!(["b@x.it"]), json!(["plan.pdf"])));
         assert!(sent["data"].get("text").is_none());
         // the mail goes as the draft that was approved
@@ -389,11 +388,10 @@ fn the_server_end_to_end() {
         let draft_args = json!({"account_id": "outlook:a@x.it", "draft_id": d["data"]["draft_id"]});
         let slack_c1 = communication_mcp::identity::handle("slack:T1", "conversation", "C1");
         let chat_args = json!({"account_id": "slack:T1", "conversation_id": slack_c1, "text": "hello"});
-        let edit_args = json!({"account_id": "slack:T1", "conversation_id": slack_c1, "message_id": "x", "text": "hello"});
         let went = |log: &Log| log.lock().unwrap().iter().filter(|e| e.1.ends_with("/send") || e.1.ends_with("/sendmail") || e.1.contains("chat.")).count();
         log.lock().unwrap().clear();
         // a client that cannot show a form: a 2025-era one, one without elicitation, one with links only
-        for (name, args) in [("email_send", &mail_args), ("email_draft_send", &draft_args), ("chat_send", &chat_args), ("chat_edit", &edit_args)] {
+        for (name, args) in [("email_send", &mail_args), ("email_draft_send", &draft_args)] {
             let old = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string();
             assert_eq!(text_of(&data(&post(port, &old, &[]).await.2)["result"])["code"], json!("APPROVAL_UNAVAILABLE"), "{name}");
             for caps in [json!({}), json!({"elicitation": {"url": {}}})] {
@@ -403,9 +401,9 @@ fn the_server_end_to_end() {
         }
         assert!(log.lock().unwrap().is_empty());
         // a yes without the server's own state only gets the form
-        let forged = ask(port, "chat_send", &chat_args, forms(), json!({"inputResponses": {"approval": yes()}})).await;
+        let forged = ask(port, "email_draft_send", &draft_args, forms(), json!({"inputResponses": {"approval": yes()}})).await;
         assert_eq!(forged["resultType"], json!("input_required"));
-        let bad = ask(port, "chat_send", &chat_args, forms(), json!({"requestState": "x.y", "inputResponses": {"approval": yes()}})).await;
+        let bad = ask(port, "email_draft_send", &draft_args, forms(), json!({"requestState": "x.y", "inputResponses": {"approval": yes()}})).await;
         assert_eq!(text_of(&bad)["code"], json!("APPROVAL_INVALID"));
         // the form shows the mailbox's draft; an accept with no decision, a no and a closed form all refuse, and the
         // draft this call saved goes
@@ -424,17 +422,36 @@ fn the_server_end_to_end() {
         assert_eq!(text_of(&answer_form(port, "email_draft_send", &draft_args, &form, json!({"action": "cancel"})).await)["code"], json!("NOT_APPROVED"));
         assert!(!log.lock().unwrap().iter().any(|e| e.0 == "DELETE"));
         // the yes is for this text and this tool only
-        let form = ask(port, "chat_send", &chat_args, forms(), json!({})).await;
-        assert_eq!(form["inputRequests"]["approval"]["params"]["message"], json!("From: Slack, Acme\nChat: #general\n\nhello"));
-        let mut other = chat_args.clone();
+        let form = ask(port, "email_send", &mail_args, forms(), json!({})).await;
+        let mut other = mail_args.clone();
         other["text"] = json!("something else");
-        assert_eq!(text_of(&answer_form(port, "chat_send", &other, &form, yes()).await)["code"], json!("APPROVAL_INVALID"));
+        assert_eq!(text_of(&answer_form(port, "email_send", &other, &form, yes()).await)["code"], json!("APPROVAL_INVALID"));
         assert_eq!(went(&log), 0);
         // and works once
-        assert_eq!(text_of(&answer_form(port, "chat_send", &chat_args, &form, yes()).await)["data"]["status"], json!("confirmed"));
-        let once = went(&log);
-        assert_eq!(text_of(&answer_form(port, "chat_send", &chat_args, &form, yes()).await)["code"], json!("APPROVAL_USED"));
-        assert_eq!(went(&log), once);
+        assert_eq!(text_of(&answer_form(port, "email_send", &mail_args, &form, yes()).await)["data"]["status"], json!("confirmed"));
+        assert_eq!(text_of(&answer_form(port, "email_send", &mail_args, &form, yes()).await)["code"], json!("APPROVAL_USED"));
+        assert_eq!(went(&log), 1);
+        // the hour: only for the session whose user chose it, and never from the session's word alone
+        let from = |id: &str, extra: Value| {
+            let mut p = json!({"name": "email_send", "arguments": mail_args, "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": forms(), "ai.opencode/sessionID": id}});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": p}).to_string();
+            async move { data(&post(port, &body, &[("MCP-Protocol-Version", "2026-07-28")]).await.2)["result"].clone() }
+        };
+        let answer = |form: &Value, decision: &str| json!({"requestState": form["requestState"], "inputResponses": {"approval": {"action": "accept", "content": {"decision": decision}}}});
+        let form = from("ses_a", json!({})).await;
+        assert!(text_of(&from("ses_a", answer(&form, "send")).await)["data"].get("no_form_until").is_none());
+        let form = from("ses_a", json!({})).await;
+        assert_eq!(form["resultType"], json!("input_required"));
+        assert!(text_of(&from("ses_a", answer(&form, "send_hour")).await)["data"]["no_form_until"].is_string());
+        assert_eq!(text_of(&from("ses_a", json!({})).await)["data"]["status"], json!("confirmed"));
+        assert_eq!(from("ses_b", json!({})).await["resultType"], json!("input_required"));
+        assert_eq!(ask(port, "email_send", &mail_args, forms(), json!({})).await["resultType"], json!("input_required"));
+        // chat messages go at once, from any client, with their receipt
+        let old = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "chat_send", "arguments": chat_args}}).to_string();
+        assert_eq!(text_of(&data(&post(port, &old, &[]).await.2)["result"])["data"]["status"], json!("confirmed"));
+        let direct = ask(port, "chat_send", &chat_args, json!({}), json!({})).await;
+        assert_eq!((direct["resultType"].clone(), text_of(&direct)["data"]["text_matches"].clone()), (json!("complete"), json!(true)));
         // a draft edited while its form waited is shown again before it goes
         log.lock().unwrap().clear();
         let form = ask(port, "email_draft_send", &draft_args, forms(), json!({})).await;
@@ -445,17 +462,14 @@ fn the_server_end_to_end() {
         assert_eq!(went(&log), 0);
         // the copy in Sent says Bob: reported, not hidden
         let differs = text_of(&answer_form(port, "email_draft_send", &draft_args, &again, yes()).await);
-        assert_eq!((differs["data"]["status"].clone(), differs["data"]["matches_approved"].clone()), (json!("confirmed"), json!(false)));
+        assert_eq!((differs["data"]["status"].clone(), differs["data"]["text_matches"].clone()), (json!("confirmed"), json!(false)));
         EDITED.store(false, Ordering::SeqCst);
         // taken by Outlook, never seen in Sent
         NOT_FILED.store(true, Ordering::SeqCst);
         assert_eq!(tool(port, "email_draft_send", draft_args.clone()).await["data"]["status"], json!("unconfirmed"));
         NOT_FILED.store(false, Ordering::SeqCst);
-        // a burst is one form with every message
         let burst = json!({"account_id": "slack:T1", "conversation_id": slack_c1, "messages": ["hello", "hello"]});
-        let form = ask(port, "chat_send", &burst, forms(), json!({})).await;
-        assert!(form["inputRequests"]["approval"]["params"]["message"].as_str().unwrap().ends_with("Message 1 of 2:\nhello\n\nMessage 2 of 2:\nhello"));
-        let sent = text_of(&answer_form(port, "chat_send", &burst, &form, yes()).await);
+        let sent = tool(port, "chat_send", burst).await;
         assert_eq!((sent["data"]["status"].clone(), sent["data"]["messages"].as_array().unwrap().len()), (json!("confirmed"), 2));
 
         // files from 3,000,000 bytes: a draft, the small file in one POST, the large one through an upload session in
@@ -549,7 +563,7 @@ fn the_server_end_to_end() {
         assert_eq!(tool(port, "chat_read", json!({"account_id": "slack:T1", "conversation_id": communication_mcp::identity::handle("slack:T1", "conversation", "C1"), "refresh": true})).await["code"], json!("UNSUPPORTED_CAPABILITY"));
         // people tagged go to the relay as its mentions; Teams only
         let r = tool(port, "chat_send", json!({"account_id": "teams:3", "conversation_id": anna, "text": "@VERDI Carla look", "mentions": ["VERDI Carla"]})).await;
-        assert_eq!((r["data"]["status"].clone(), r["data"]["matches_approved"].clone()), (json!("confirmed"), json!(true)));
+        assert_eq!((r["data"]["status"].clone(), r["data"]["text_matches"].clone()), (json!("confirmed"), json!(true)));
         let sent: Value = log.lock().unwrap().iter().rev().find(|e| e.2.contains("\"send_message\"")).map(|e| serde_json::from_str(&e.2).unwrap()).unwrap();
         assert_eq!(sent["params"]["arguments"]["mentions"], json!(["VERDI Carla"]));
         assert_eq!(
@@ -586,7 +600,7 @@ fn the_server_end_to_end() {
         let in_thread = tool(port, "chat_read", json!({"account_id": "slack:T1", "conversation_id": hit["conversation_id"], "thread_id": thread})).await;
         assert_eq!(in_thread["data"]["messages"][0]["text"], json!("parent"));
         let replied = tool(port, "chat_send", json!({"account_id": "slack:T1", "conversation_id": hit["conversation_id"], "thread_id": thread, "text": "ok"})).await;
-        assert_eq!((replied["data"]["status"].clone(), replied["data"]["matches_approved"].clone()), (json!("confirmed"), json!(false)));
+        assert_eq!((replied["data"]["status"].clone(), replied["data"]["text_matches"].clone()), (json!("confirmed"), json!(false)));
         let calls: Vec<(String, String)> = log.lock().unwrap().iter().map(|e| (e.1.clone(), e.2.clone())).collect();
         assert!(calls.contains(&("/api/conversations.history".into(), "token=xoxc-1&channel=D1&limit=20".into())), "{calls:?}");
         assert!(calls.contains(&("/api/conversations.replies".into(), "token=xoxc-1&channel=D1&ts=1700000000.000100&limit=20".into())), "{calls:?}");

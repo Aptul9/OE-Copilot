@@ -40,9 +40,8 @@ const Env = z.object({
   RELAY_BROWSER_IDLE: z.coerce.number().int().min(1).max(86_400).default(900),
   // joined to a server, the mailbox of the account through this relay too (mail-link.ts): 0 turns it off
   RELAY_MAIL: z.enum(["0", "1"]).default("1"),
-  // what reads Teams: its page in the browser of the relay, or the Rust engine without a window (engine.ts), whose
-  // sign-in the browser renews headless (sign-in.ts)
-  RELAY_ENGINE: z.enum(["browser", "rust"]).default("browser"),
+  // Node and Rust read the Teams APIs. Only the browser engine keeps a Teams tab running.
+  RELAY_ENGINE: z.enum(["browser", "rust", "node"]).default("browser"),
   RELAY_HEADLESS: z.enum(["0", "1"]).default("0"),
   // where teamsrelay-light.exe and teamsrelay-calling.exe are: next to dist/relay.cjs unless set
   RELAY_ENGINE_DIR: z.string().default(""),
@@ -75,7 +74,7 @@ export type Config = AgentSettings & {
   server: { url: string; token: string } | null;
   browserArgs: string[];
   headless: boolean;
-  engine: { rust: boolean; bin: string; callingBin: string; calls: boolean; pollSeconds: number };
+  engine: { kind: "browser" | "rust" | "node"; bin: string; callingBin: string; calls: boolean; pollSeconds: number };
   mail: boolean;
   statusFile: string;
   // the browser for MCP clients: its profile, the folder its screenshots go to, its idle time; null when off
@@ -116,10 +115,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
         : null,
     teamsUrl: e.TEAMS_URL,
     engine: {
-      rust: e.RELAY_ENGINE === "rust",
+      kind: e.RELAY_ENGINE,
       bin: path.resolve(cwd, e.RELAY_ENGINE_DIR || dist, "teamsrelay-light.exe"),
       callingBin: path.resolve(cwd, e.RELAY_ENGINE_DIR || dist, "teamsrelay-calling.exe"),
-      calls: e.RELAY_CALLS === "1",
+      calls: e.RELAY_ENGINE !== "node" && e.RELAY_CALLS === "1",
       pollSeconds: e.LIGHT_POLL,
     },
     mail: !!server && e.RELAY_MAIL === "1",
@@ -140,9 +139,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     readBy: !!server,
     // a call is answered on the computer of the relay, where its sound is: by hand in its window, and from the app of the
     // server joined, whose commands (answer, hang up, mute) the call watch then runs in that window
-    answerCalls: !!server,
+    answerCalls: !!server && e.RELAY_ENGINE !== "node",
     alerts: {
-      signIn: e.RELAY_TRAY ? `Choose Sign in from the TeamsRelay icon on ${e.HOST_LABEL}` : e.RELAY_ENGINE === "rust" || e.RELAY_HEADLESS === "1" ? `Run npm run relay:login on ${e.HOST_LABEL}` : `Sign in again in the relay window on ${e.HOST_LABEL}`,
+      signIn: e.RELAY_TRAY ? `Choose Sign in from the TeamsRelay icon on ${e.HOST_LABEL}` : e.RELAY_ENGINE !== "browser" || e.RELAY_HEADLESS === "1" ? `Run npm run relay:login on ${e.HOST_LABEL}` : `Sign in again in the relay window on ${e.HOST_LABEL}`,
       browserDown: `The browser of the relay on ${e.HOST_LABEL} does not start`,
     },
   };

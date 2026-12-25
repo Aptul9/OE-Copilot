@@ -20,6 +20,17 @@ afterEach(() => {
 });
 
 describe("light account token", () => {
+  it("keeps a new browser sign-in when an older refresh finishes afterwards", async () => {
+    const { file, token } = setup();
+    vi.stubGlobal("fetch", granted("old-access"));
+    const pending = token.accessToken(IC3);
+    const fresh = { ...stored, refreshToken: "new-session", expiresOn: 90000 };
+    LightToken.save(file, fresh);
+    await pending;
+    expect(token.stored()).toEqual(fresh);
+    vi.stubGlobal("fetch", granted("new-access"));
+    expect(await token.accessToken(IC3)).toBe("new-access");
+  });
   it("redeems the refresh token at the tenant's token endpoint as Teams web does", async () => {
     const fetch = granted("at-1");
     vi.stubGlobal("fetch", fetch);

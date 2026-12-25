@@ -117,6 +117,8 @@ export class LightToken {
       if (j.error === "invalid_grant") throw new SignedOut("refresh token refused");
       throw new Error(`token endpoint ${r.status} ${j.error ?? ""}`.trim());
     }
+    // The local relay can finish a new browser sign-in while this request is in flight.
+    if (this.stored()?.refreshToken !== stored.refreshToken) return j.access_token;
     if (j.refresh_token) LightToken.save(this.file, { ...stored, refreshToken: j.refresh_token });
     this.cache.set(scope, { token: j.access_token, expiresAt: this.now() + (j.expires_in ?? 3600) * 1000 });
     return j.access_token;

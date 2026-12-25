@@ -16,7 +16,7 @@ export type RelayStatus = {
   account: string;
   // a call rings or is in progress: not the moment to restart the relay
   busy: boolean;
-  engine: "rust" | "browser";
+  engine: "rust" | "browser" | "node";
   pid: number;
   build: string;
   at: string;
@@ -43,7 +43,7 @@ const HEALTH_FRESH_S = 60;
 export type StatusInputs = {
   now: number;
   startedAt: number;
-  engine: "rust" | "browser";
+  engine: RelayStatus["engine"];
   // the health row of relay.db, null when there is none
   health: AgentHealth | null;
   // null without a server joined

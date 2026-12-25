@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { ConfigError } from "@/shared/env";
+import { callingFolder } from "@/local/calling-files";
 import { loadConfig, readToken } from "@/local/config";
+import { engineSlot } from "@/local/engine";
 import { tempDir } from "../helpers";
 
 const CWD = path.resolve("/work/relay");
@@ -118,6 +120,35 @@ describe("engine", () => {
     expect(c.answerCalls).toBe(false);
     expect(c.mail).toBe(true);
     expect(c.alerts.signIn).toBe("Run npm run relay:login on mini-pc");
+  });
+
+  it("RELAY_FILES is empty, off or the word of the owner on the Edge of that computer", () => {
+    expect([undefined, "", "1", "0"].map((v) => loadConfig({ RELAY_FILES: v }, CWD).files)).toEqual([{ on: true, edgeSeen: false }, { on: true, edgeSeen: false }, { on: true, edgeSeen: true }, { on: false, edgeSeen: false }]);
+    expect(() => loadConfig({ RELAY_FILES: "yes" }, CWD)).toThrow(/RELAY_FILES/);
+  });
+
+  it("the Node engine has calls once their worker is next to the relay, joined to a server that did not turn them off", () => {
+    const app = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "teamsrelay-calling-")));
+    const env = { RELAY_ENGINE: "node", SERVER_URL: "https://example.com", SERVER_TOKEN: "x".repeat(32) };
+    const load = (more: Record<string, string> = {}) => loadConfig({ ...env, ...more }, CWD, path.join(app, "dist"));
+    const put = (file: string, text = "") => (fs.mkdirSync(path.dirname(path.join(app, file)), { recursive: true }), fs.writeFileSync(path.join(app, file), text));
+    // what is not there, one after the other
+    const packages = ["@roamhq/wrtc", `@roamhq/wrtc-${process.platform}-${process.arch}`, "opusscript", "ws"];
+    for (const name of packages) {
+      expect(load()).toMatchObject({ engine: { calls: false }, calling: { missing: name } });
+      put(`node_modules/${name}/index.js`);
+    }
+    const script = path.join(app, "calling", "calling-live-host.mjs");
+    expect(load()).toMatchObject({ engine: { calls: false }, calling: { missing: script } });
+    put("calling/calling-live-host.mjs");
+    const c = load();
+    expect(c.engine.calls).toBe(true);
+    expect(c.calling).toEqual({ script, bundles: callingFolder(path.join(CWD, "state")), library: app, missing: "" });
+    expect(engineSlot(c)).toMatchObject({ NATIVE_CALLS: "1", CALLING_HOST: c.calling!.script, HOST_BUNDLES: c.calling!.bundles, WRTC_DIR: app, CALL_AUDIO_URL: "wss://example.com/api/call/audio/socket", CALL_AUDIO_TOKEN: "x".repeat(32) });
+    expect(load({ RELAY_CALLS: "0" }).engine.calls).toBe(false);
+    expect(loadConfig({ RELAY_ENGINE: "node" }, CWD, path.join(app, "dist")).engine.calls).toBe(false);
+    expect(loadConfig({}, CWD, path.join(app, "dist")).calling).toBeNull();
+    fs.rmSync(app, { recursive: true });
   });
 });
 

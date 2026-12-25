@@ -27,6 +27,7 @@ export type CsaChat = {
   members?: CsaMember[];
   lastMessage?: CsaMessage | null;
   createdAt?: string;
+  membershipSummary?: { totalMemberCount?: number } | null;
 };
 export type Person = { displayName: string; givenName: string };
 export type PersonPresence = { availability: string; activity: string };

@@ -1,9 +1,12 @@
 //! Accounts on another computer (src/lib/relay.ts): the local relay there keeps data/N/messages.db of its slot up to
 //! date through /api/relay/*, runs the commands the app queues in it and sends its notifications through the web app.
 
+use crate::agent::files::drop_uploads;
+use crate::agent::web::media::download_file;
 use crate::appdb;
-use crate::slotdb::{self, ensure_slot_schema, insert_row};
-use crate::state::{Viewing, key};
+use crate::slotdb::{self, SlotReader, ensure_slot_schema, insert_row};
+use crate::state::{Viewing, key, object};
+use crate::uploads::{NO_ROOM, Part, free_space, has_room, uploads_dir};
 use crate::web::{Error, Req, Res, err, now_ms};
 use crate::zod::{self, Z, arr, null, obj, opt, s};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -144,7 +147,11 @@ pub fn sync_body() -> Z {
 }
 
 pub fn have_body() -> Z {
-    obj(vec![("media", arr(s(100), 20_000)), ("files", arr(s(100), 20_000))])
+    obj(vec![("media", arr(s(100), 20_000)), ("files", arr(s(100), 20_000)), ("bytes", opt(Z::Int))])
+}
+
+pub fn join_link_body() -> Z {
+    obj(vec![("input", s(100))])
 }
 
 pub fn push_body() -> Z {
@@ -198,21 +205,24 @@ fn viewing_ts(v: Option<&str>) -> f64 {
     Viewing::parse(v).ts
 }
 
-/// The health, the ringing call and the call in progress go by the clock of the server.
+/// The health, the ringing call, the call in progress, the end of a meeting and the note of a meeting chat go by the clock
+/// of the server.
 fn on_server_clock(k: &str, v: &str, at: &dyn Fn(f64) -> f64) -> String {
-    if ![key::HEALTH, key::CALL, key::IN_CALL].contains(&k) {
+    let note = k.starts_with(&crate::state::meeting_key(""));
+    if !note && ![key::HEALTH, key::CALL, key::IN_CALL, key::MEETING_END].contains(&k) {
         return v.to_string();
     }
     let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(v) else { return v.to_string() };
-    if k == key::HEALTH
+    if (note || k == key::HEALTH)
         && let Some(ts) = row.get("ts").and_then(Value::as_f64)
     {
         row.insert("ts".into(), crate::web::num((at(ts * 1000.0) / 1000.0).floor()));
         return crate::js::stringify(&Value::Object(row));
     }
     let flag = if k == key::CALL { "ringing" } else { "active" };
-    if k != key::HEALTH
-        && row.get(flag) == Some(&Value::Bool(true))
+    if !note
+        && k != key::HEALTH
+        && (k == key::MEETING_END || row.get(flag) == Some(&Value::Bool(true)))
         && let Some(seen) = row.get("seen").and_then(Value::as_f64)
     {
         row.insert("seen".into(), crate::web::num(at(seen)));
@@ -328,7 +338,24 @@ pub fn apply_sync(caller: &Caller, b: &Value, now: i64) -> Res<()> {
     if b.get("chats").is_some() || b.get("messages").is_some() || b.get("activity").is_some() || me_changed {
         prune_relay_media(caller, &media_files_of(&db));
     }
+    for c in b.get("commands").and_then(Value::as_array).into_iter().flatten() {
+        if c.get("status").and_then(Value::as_str).is_some_and(|s| !matches!(s, "pending" | "running")) {
+            drop_staged(caller.slot, &db, c.get("id").and_then(Value::as_i64).unwrap_or(0));
+        }
+    }
     Ok(())
+}
+
+/// The uploads of a command its relay ended, sent or not, leave the server.
+fn drop_staged(slot: i64, db: &Connection, id: i64) {
+    let read = |r: &rusqlite::Row| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+    let found = db.query_row("SELECT type, COALESCE(arg2, '') FROM commands WHERE id=? AND type IN ('sendfile', 'sendimage')", [id], read);
+    let Ok((kind, arg2)) = found else { return };
+    if kind == "sendfile" {
+        drop_uploads(&uploads_dir(slot), &arg2);
+    } else if let Some(file) = object(Some(&arg2)).as_ref().and_then(|a| a.get("file")?.as_str()).filter(|f| media_name().is_match(f)) {
+        let _ = std::fs::remove_file(uploads_dir(slot).join(file));
+    }
 }
 
 /// The commands queued after `after` and the chat the app shows when newer than `vts`: at once when there are any,
@@ -338,6 +365,7 @@ pub async fn wait_for_relay_commands(caller: &Caller, after: i64, vts: f64, wait
     let end = now_ms() + wait_ms;
     loop {
         still_relay(caller)?;
+        crate::relay_join::heard(caller);
         let commands: Vec<Value> = slotdb::rows(
             &db,
             "SELECT id, COALESCE(ts, 0) AS ts, type, COALESCE(arg1, '') AS arg1, COALESCE(arg2, '') AS arg2 FROM commands WHERE id > ? AND status='pending' ORDER BY id LIMIT 100",
@@ -420,6 +448,7 @@ fn relay_notifier(caller: &Caller) -> Res<Rc<crate::push::Notifier>> {
 pub fn forget_relay(slot: i64) {
     PUSHERS.with(|p| p.borrow_mut().remove(&slot));
     ROOMS.with(|r| r.borrow_mut().remove(&slot));
+    crate::relay_join::forget(slot);
 }
 
 /// A notification the relay passes on to the devices of the owner: the devices the push service took.
@@ -454,7 +483,8 @@ fn folder_of(slot: i64, kind: &str) -> PathBuf {
     slotdb::slot_dir(slot).join(if kind == "media" { "media" } else { "files" })
 }
 
-/// Of the files the relay has, the ones the slot lacks.
+/// Of the files the relay has, the ones the slot lacks; `room`: whether the disk takes the `bytes` of an attachment the
+/// relay asks for before it sends them.
 pub fn missing_relay_files(slot: i64, have: &Value) -> Value {
     let missing = |kind: &str, re: regex::Regex| -> Vec<Value> {
         let mut seen = HashSet::new();
@@ -469,7 +499,11 @@ pub fn missing_relay_files(slot: i64, have: &Value) -> Value {
             .map(Value::String)
             .collect()
     };
-    json!({ "media": missing("media", media_name()), "files": missing("files", file_name()) })
+    let mut out = json!({ "media": missing("media", media_name()), "files": missing("files", file_name()) });
+    if let Some(bytes) = have.get("bytes").and_then(Value::as_u64) {
+        out["room"] = json!(has_room(free_space(&slotdb::slot_dir(slot)), bytes));
+    }
+    out
 }
 
 /// mediaFilesOf: the files of the media folder the rows of a slot database name.
@@ -534,17 +568,30 @@ fn prune_relay_media(caller: &Caller, named: &HashSet<String>) {
     });
 }
 
-fn folder_bytes(dir: &Path) -> f64 {
-    let Ok(entries) = std::fs::read_dir(dir) else { return 0.0 };
-    entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.metadata().map(|m| m.len() as f64).unwrap_or(0.0)).sum()
+/// The names of the attachments the owner asked the relay for, in the commands `which` picks.
+fn asked_files(db: &Connection, which: &str) -> HashSet<String> {
+    let of = |r: Map<String, Value>| {
+        let text = |k: &str| r.get(k).and_then(Value::as_str);
+        let name = object(text("arg2")).and_then(|a| a.get("name")?.as_str().map(String::from)).unwrap_or_default();
+        download_file(text("arg1").unwrap_or(""), &name)
+    };
+    slotdb::rows(db, &format!("SELECT arg1, arg2 FROM commands WHERE type='download' {which}"), []).unwrap_or_default().into_iter().map(of).collect()
 }
 
-fn room_used(caller: &Caller) -> f64 {
+fn folder_bytes(dir: &Path, but: &HashSet<String>) -> f64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0.0 };
+    let counted = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_file()) && !but.contains(e.file_name().to_string_lossy().as_ref());
+    entries.flatten().filter(counted).map(|e| e.metadata().map(|m| m.len() as f64).unwrap_or(0.0)).sum()
+}
+
+/// What the account takes of its room: its images and the files nobody asked for.
+fn room_used(caller: &Caller, db: &Connection) -> f64 {
     ROOMS.with(|r| {
         let mut r = r.borrow_mut();
         let fresh = r.get(&caller.slot).is_none_or(|x| x.added != caller.added);
         if fresh {
-            let used = folder_bytes(&folder_of(caller.slot, "media")) + folder_bytes(&folder_of(caller.slot, "files"));
+            let asked = asked_files(db, "");
+            let used = folder_bytes(&folder_of(caller.slot, "media"), &asked) + folder_bytes(&folder_of(caller.slot, "files"), &asked);
             r.insert(caller.slot, Room { added: caller.added, used });
         }
         r.get(&caller.slot).map_or(0.0, |x| x.used)
@@ -559,7 +606,22 @@ fn room_add(slot: i64, d: f64) {
     })
 }
 
-/// A file of the relay, written whole or not at all, within the room of the account (RELAY_QUOTA_MB).
+/// What an upload on its way takes of the room of the account, given back when it is not kept, also when the request is
+/// dropped.
+struct Held {
+    slot: i64,
+    bytes: f64,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        room_add(self.slot, -self.bytes);
+    }
+}
+
+/// A file of the relay, written whole or not at all. An attachment the owner asked for and waits for has any size, as an
+/// upload of the page: the disk keeps its floor. Everything else, which a relay may send on its own, keeps to a size and
+/// to the room of the account (RELAY_QUOTA_MB).
 pub async fn save_relay_file(caller: &Caller, kind: &str, name: &str, body: Option<hyper::body::Incoming>, length: Option<f64>) -> Res<()> {
     use http_body_util::BodyExt;
     use tokio::io::AsyncWriteExt;
@@ -568,66 +630,61 @@ pub async fn save_relay_file(caller: &Caller, kind: &str, name: &str, body: Opti
         return Err(err(400, "Invalid file name"));
     }
     let Some(mut body) = body else { return Err(err(400, "Missing file")) };
-    slot_db_file(caller.slot)?;
-    let used = room_used(caller);
-    let quota = crate::config::relay_quota_bytes();
-    let too_large = || err(413, "File too large");
-    let no_room = || err(413, "No room left for the files of this account on the server");
-    if let Some(l) = length.filter(|l| l.is_finite()) {
-        if l > max {
-            return Err(too_large());
-        }
-        if used + l > quota {
-            return Err(no_room());
-        }
-    }
+    let (asked, used) = {
+        let db = SlotReader::for_slot(caller.slot)?;
+        let waited = "AND status IN ('pending', 'running')";
+        (kind == "files" && asked_files(db.conn(), waited).contains(name), room_used(caller, db.conn()))
+    };
     let dir = folder_of(caller.slot, kind);
     std::fs::create_dir_all(&dir)?;
+    let quota = crate::config::relay_quota_bytes();
+    // `used` before these bytes, `size` with them
+    let fits = |used: f64, more: f64, size: f64| {
+        if asked {
+            return if has_room(free_space(&dir), more as u64) { Ok(()) } else { Err(err(413, NO_ROOM)) };
+        }
+        if size > max {
+            return Err(err(413, "File too large"));
+        }
+        if used + more > quota { Err(err(413, "No room left for the files of this account on the server")) } else { Ok(()) }
+    };
+    if let Some(l) = length.filter(|l| l.is_finite()) {
+        fits(used, l, l)?;
+    }
     let target = dir.join(name);
-    let part = dir.join(format!("{name}.{}.part", crate::auth::crypto::hex(&crate::auth::crypto::random(4))));
+    let part = Part(dir.join(format!("{name}.{}.part", crate::auth::crypto::hex(&crate::auth::crypto::random(4)))));
+    let mut held = Held { slot: caller.slot, bytes: 0.0 };
     let mut size = 0f64;
-    let mut held = 0f64;
-    let result: Res<()> = async {
-        let mut f = tokio::fs::File::create(&part).await?;
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|e| Error::Internal(format!("upload: {e}")))?;
-            let Some(chunk) = frame.data_ref() else { continue };
-            size += chunk.len() as f64;
-            if size > max {
-                return Err(too_large());
-            }
-            let used_now = ROOMS.with(|r| r.borrow().get(&caller.slot).map_or(0.0, |x| x.used));
-            if used_now + chunk.len() as f64 > quota {
-                return Err(no_room());
-            }
-            room_add(caller.slot, chunk.len() as f64);
-            held += chunk.len() as f64;
-            f.write_all(chunk).await?;
+    let mut f = tokio::fs::File::create(&part.0).await?;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| Error::Internal(format!("upload: {e}")))?;
+        let Some(chunk) = frame.data_ref() else { continue };
+        let more = chunk.len() as f64;
+        size += more;
+        fits(ROOMS.with(|r| r.borrow().get(&caller.slot).map_or(0.0, |x| x.used)), more, size)?;
+        if !asked {
+            room_add(caller.slot, more);
+            held.bytes += more;
         }
-        f.flush().await?;
-        drop(f);
-        if size == 0.0 {
-            return Err(err(400, "Missing file"));
-        }
-        if kind == "media" {
-            let head: Vec<u8> = std::fs::read(&part)?.into_iter().take(16).collect();
-            let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("");
-            if crate::uploads::image_ext(&head) != Some(ext) {
-                return Err(err(415, "Not the image its name says"));
-            }
-        }
-        still_relay(caller)?;
-        let replaced = std::fs::metadata(&target).map(|m| m.len() as f64).unwrap_or(0.0);
-        std::fs::rename(&part, &target)?;
-        room_add(caller.slot, -replaced);
-        Ok(())
+        f.write_all(chunk).await?;
     }
-    .await;
-    if result.is_err() {
-        room_add(caller.slot, -held);
+    f.flush().await?;
+    drop(f);
+    if size == 0.0 {
+        return Err(err(400, "Missing file"));
     }
-    let _ = std::fs::remove_file(&part);
-    result
+    if kind == "media" {
+        let head: Vec<u8> = std::fs::read(&part.0)?.into_iter().take(16).collect();
+        let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("");
+        if crate::uploads::image_ext(&head) != Some(ext) {
+            return Err(err(415, "Not the image its name says"));
+        }
+    }
+    still_relay(caller)?;
+    // kept: of what it took of the room, the file it replaces is given back
+    held.bytes = if asked { 0.0 } else { std::fs::metadata(&target).map_or(0.0, |m| m.len() as f64) };
+    std::fs::rename(&part.0, &target)?;
+    Ok(())
 }
 
 /// The answer of GET /api/relay/commands.
@@ -638,4 +695,144 @@ pub fn commands_answer(added: i64, commands: Vec<Value>, viewing: Value, devices
     m.insert("viewing".into(), viewing);
     m.insert("devices".into(), json!(devices));
     Value::Object(m)
+}
+
+#[cfg(test)]
+mod tests {
+    //! The files of a relay over HTTP, as src/local/server-link.ts moves them.
+
+    use super::*;
+
+    struct World {
+        dir: PathBuf,
+        slot: i64,
+        port: u16,
+        token: String,
+        db: Connection,
+    }
+
+    impl World {
+        async fn new() -> World {
+            let dir = crate::agent::testing::temp_dir();
+            // SAFETY: the test holds TEST_ENV
+            unsafe { std::env::set_var("APP_DB", dir.join("app.db")) };
+            appdb::with(appdb::migrate).unwrap();
+            let slot = appdb::claim_slot("u1", None).unwrap();
+            let token = new_relay_token();
+            appdb::set_relay_token(slot, &relay_digest(&token)).unwrap();
+            create_relay_slot(slot).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(crate::server::serve(listener, std::future::pending()));
+            World { dir, slot, port, token, db: open_slot_db(slot).unwrap() }
+        }
+
+        async fn go(&self, method: &str, path: &str, range: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
+            let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+            let mut r = crate::http_client().request(method, format!("http://127.0.0.1:{}/api/relay/{path}", self.port)).bearer_auth(&self.token).body(body);
+            if !range.is_empty() {
+                r = r.header("range", range);
+            }
+            let r = r.send().await.unwrap();
+            (r.status().as_u16(), r.bytes().await.unwrap().to_vec())
+        }
+
+        fn queue(&self, kind: &str, arg1: &str, arg2: Value) -> i64 {
+            self.db.execute("INSERT INTO commands(ts, type, arg1, arg2) VALUES(1, ?, ?, ?)", params![kind, arg1, arg2.to_string()]).unwrap();
+            self.db.last_insert_rowid()
+        }
+
+        async fn sync(&self, id: i64, status: &str) {
+            let body = json!({ "host": "pc", "now": now_ms(), "commands": [{ "id": id, "status": status }] });
+            assert_eq!(self.go("POST", "sync", "", body.to_string().into_bytes()).await.0, 200);
+        }
+    }
+
+    fn local(f: impl std::future::Future<Output = ()>) {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, f);
+    }
+
+    #[test]
+    fn an_attachment_the_owner_waits_for_has_any_size_and_takes_no_room_and_nothing_else_does() {
+        local(async {
+            let w = World::new().await;
+            // SAFETY: the test holds TEST_ENV
+            unsafe { std::env::set_var("RELAY_QUOTA_MB", "1") };
+            let url = "https://contoso.sharepoint.com/sites/ops/Q3%20report.PDF";
+            let asked = download_file(url, "Q3 report.PDF");
+            let big = vec![7u8; 3_000_000];
+            // nobody asked for it yet
+            assert_eq!(w.go("PUT", &format!("files/{asked}"), "", big.clone()).await.0, 413);
+            let id = w.queue("download", url, json!({ "name": "Q3 report.PDF" }));
+            assert_eq!(w.go("PUT", &format!("files/{asked}"), "", big.clone()).await.0, 200);
+            assert_eq!(std::fs::read(folder_of(w.slot, "files").join(&asked)).unwrap(), big);
+            // the room is as it was, counted again from the folders too
+            for counted_again in [false, true] {
+                if counted_again {
+                    forget_relay(w.slot);
+                }
+                let name = if counted_again { "00000000000000aa.pdf" } else { "00000000000000bb.pdf" };
+                assert_eq!(w.go("PUT", &format!("files/{name}"), "", vec![1; 400_000]).await.0, 200, "{name}");
+            }
+            assert_eq!(w.go("PUT", "files/00000000000000cc.pdf", "", vec![1; 400_000]).await.0, 413, "the room holds the files nobody asked for");
+            // once the command is over it is a file like any other
+            w.sync(id, "done").await;
+            assert_eq!(w.go("PUT", &format!("files/{asked}"), "", big).await.0, 413);
+            // an image keeps its size and its room whatever was asked
+            assert_eq!(w.go("PUT", "media/00000000000000aa.png", "", vec![1; 10_000_001]).await.0, 413);
+            let left = std::fs::read_dir(folder_of(w.slot, "files")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "part")).count();
+            assert_eq!(left, 0, "a refusal leaves no part of a file");
+            // SAFETY: as above
+            unsafe { std::env::remove_var("RELAY_QUOTA_MB") };
+            std::fs::remove_dir_all(&w.dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_relay_asks_what_is_missing_and_whether_there_is_room() {
+        local(async {
+            let w = World::new().await;
+            let ask = async |bytes: Value| {
+                let mut body = json!({ "media": [], "files": ["00000000000000aa.pdf"] });
+                if !bytes.is_null() {
+                    body["bytes"] = bytes;
+                }
+                serde_json::from_slice::<Value>(&w.go("POST", "have", "", body.to_string().into_bytes()).await.1).unwrap()
+            };
+            assert_eq!(ask(Value::Null).await, json!({ "media": [], "files": ["00000000000000aa.pdf"] }));
+            assert_eq!(ask(json!(9_000_000_000_000_000i64)).await["room"], json!(false));
+            std::fs::remove_dir_all(&w.dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn the_uploads_of_a_command_go_to_its_relay_and_leave_the_server_when_it_is_over() {
+        local(async {
+            let w = World::new().await;
+            let dir = uploads_dir(w.slot);
+            std::fs::create_dir_all(&dir).unwrap();
+            let left = || {
+                let mut l: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                l.sort();
+                l
+            };
+            for f in ["0123456789abcdef.bin", "fedcba9876543210.bin", "0123456789abcdef.png", "secret.bin"] {
+                std::fs::write(dir.join(f), b"0123456789").unwrap();
+            }
+            assert_eq!(w.go("GET", "uploads/0123456789abcdef.bin", "", vec![]).await, (200, b"0123456789".to_vec()));
+            assert_eq!(w.go("GET", "uploads/0123456789abcdef.bin", "bytes=7-", vec![]).await, (206, b"789".to_vec()));
+            assert_eq!(w.go("GET", "uploads/secret.bin", "", vec![]).await.0, 404);
+
+            let sent = w.queue("sendfile", "Anna Rossi", json!({ "files": [{ "file": "0123456789abcdef.bin", "name": "a" }, { "file": "../secret.bin", "name": "b" }], "text": "" }));
+            let image = w.queue("sendimage", "Anna Rossi", json!({ "file": "0123456789abcdef.png", "text": "" }));
+            w.sync(sent, "running").await;
+            assert_eq!(left().len(), 4, "on its way");
+            w.sync(sent, "unconfirmed").await;
+            w.sync(image, "failed").await;
+            assert_eq!(left(), ["fedcba9876543210.bin", "secret.bin"]);
+            std::fs::remove_dir_all(&w.dir).unwrap();
+        });
+    }
 }

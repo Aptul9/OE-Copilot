@@ -56,6 +56,8 @@ export type AccountSummary = {
   relaySeen: number;
   // its relay sends the sound of a call answered or placed from the app to the app (a relay of before does not)
   callAudio: boolean;
+  // why the account cannot send files, "" when it can; absent (a server of an earlier release): the send says it
+  noFiles?: string;
   // a light account, no browser of its own (src/lib/light.ts); refreshing: its browser runs now to sign it in again
   light: boolean;
   // the account can join a meeting now, as the web app confirmed it for the list or the event; absent (a server of an

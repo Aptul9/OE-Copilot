@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod pages;
 pub mod push;
 pub mod relay;
+pub mod relay_join;
 pub mod routes;
 pub mod server;
 pub mod shared_accounts;

@@ -52,7 +52,18 @@ export const behindMcas = (pageUrl: string) => {
   }
 };
 
+// The largest attachment read whole: from the page, and to a server in a sync (src/local/server-link.ts)
 export const MAX_DOWNLOAD = 100e6;
+
+// What a file of any size leaves free on the disk, as on the server (webapp-rs, src/uploads.rs)
+const FREE_FLOOR = 5e9;
+export class NoRoom extends Error {}
+
+// Before `more` bytes go to the folder; a system that does not say how much is free counts as one with room
+export async function needRoom(dir: string, more: number) {
+  const s = await fs.promises.statfs(dir).catch(() => null);
+  if (s && s.bavail * s.bsize - more < FREE_FLOOR) throw new NoRoom("no room on the disk");
+}
 
 // Removes the files of a media folder no row names any more (`named`); `removed` hears the size of each. Number of
 // files removed.

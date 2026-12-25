@@ -9,9 +9,12 @@ export const IC3 = "https://ic3.teams.office.com/.default";
 export const CHATSVCAGG = "https://chatsvcagg.teams.microsoft.com/.default";
 export const SPACES = "https://api.spaces.skype.com/.default";
 export const PRESENCE = "https://presence.teams.microsoft.com/.default";
+export const GRAPH = "https://graph.microsoft.com/.default";
 
-// region: of the chat service, as the cookies of the browser said it; expiresOn: Unix seconds the refresh token ends
-export type StoredToken = { refreshToken: string; clientId: string; tenantId: string; region: string; expiresOn: number };
+// region: of the chat service, as the cookies of the browser said it; expiresOn: Unix seconds the refresh token ends;
+// mcas: whether the sign-in met Defender for Cloud Apps, "hidden" from a browser that does not show it, absent where
+// nobody looked (src/local/sign-in.ts)
+export type StoredToken = { refreshToken: string; clientId: string; tenantId: string; region: string; expiresOn: number; mcas?: boolean | "hidden" };
 
 // No refresh token, or Microsoft refused it: the account needs its browser run (or a sign-in there)
 export class SignedOut extends Error {}
@@ -56,7 +59,7 @@ export class LightToken {
     try {
       const s = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<StoredToken>;
       if (typeof s.refreshToken !== "string" || !s.refreshToken || typeof s.clientId !== "string" || typeof s.tenantId !== "string") return null;
-      return { refreshToken: s.refreshToken, clientId: s.clientId, tenantId: s.tenantId, region: s.region || "emea", expiresOn: Number(s.expiresOn) || 0 };
+      return { refreshToken: s.refreshToken, clientId: s.clientId, tenantId: s.tenantId, region: s.region || "emea", expiresOn: Number(s.expiresOn) || 0, ...((typeof s.mcas === "boolean" || s.mcas === "hidden") && { mcas: s.mcas }) };
     } catch {
       return null;
     }

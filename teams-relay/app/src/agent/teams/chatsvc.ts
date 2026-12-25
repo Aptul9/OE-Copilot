@@ -19,16 +19,13 @@ const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 const AMS_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SkypeSpaces/1410/0.0.0.0";
 const SERVER = "https://teams.microsoft.com";
 
-function parseJwtClaims(token: string): { oid?: string; upn?: string; unique_name?: string; name?: string } {
+type Claims = { tid?: string; oid?: string; upn?: string; unique_name?: string; name?: string; appid?: string; scp?: string };
+
+export function parseJwtClaims(token: string): Claims {
   try {
     const part = token.split(".")[1];
     if (!part) return {};
-    return JSON.parse(Buffer.from(part, "base64url").toString("utf8")) as {
-      oid?: string;
-      upn?: string;
-      unique_name?: string;
-      name?: string;
-    };
+    return JSON.parse(Buffer.from(part, "base64url").toString("utf8")) as Claims;
   } catch {
     return {};
   }
@@ -347,6 +344,24 @@ export async function resolveConversationId(auth: TeamsAuth, page: Page, chat: s
 
   unresolvedNames().set(low, Date.now() + UNRESOLVED_MS);
   return null;
+}
+
+// The properties of a conversation, those of its thread over its own: where Teams says that a meeting is on. Null when the
+// service does not give them.
+export async function conversationProperties(auth: TeamsAuth, convId: string): Promise<Record<string, unknown> | null> {
+  try {
+    const url = `${SERVER}/api/chatsvc/${auth.region}/v1/users/ME/conversations/${encodeURIComponent(convId)}?view=msnp24Equivalent`;
+    const resp = await chatsvc(auth, url, {
+      headers: { Accept: "application/json", "User-Agent": USER_AGENT, Origin: SERVER, Referer: `${SERVER}/v2/`, Authorization: `Bearer ${auth.token}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { properties?: object; threadProperties?: object };
+    return { ...data.properties, ...data.threadProperties };
+  } catch (e) {
+    log.warn("chatsvc", `conversationProperties failed: ${errorText(e)}`);
+    return null;
+  }
 }
 
 function escapeHtml(s: string): string {
@@ -1045,6 +1060,86 @@ export async function sendImageMessage(auth: TeamsAuth, convId: string, imageBuf
   const id = json.OriginalArrivalTime ? String(json.OriginalArrivalTime) : undefined;
   if (id) midConvCaches().set(id, convId);
   return { ok: true, id };
+}
+
+// A OneDrive file as a message names it: the GUID of the item's eTag, its name and the URL the message opens
+export type FileRef = { id: string; name: string; url: string };
+
+// How the one POST of a message with files ended. unknown: it may be out, with a fixed word (status N, timeout, network)
+export type Posted = { sent: string } | { rejected: number } | { unknown: "timeout" | "network" | `status ${number}` };
+
+const FILE_ITEMTYPE = "http://schema.skype.com/File";
+
+// https://tenant-my.sharepoint.com/personal/ann/ for a URL under that site, also a sharing link that has a path in front
+// of it; "" when the URL names none
+function siteUrl(url: string): string {
+  const u = URL.parse(url);
+  const site = u?.protocol === "https:" ? /\/(?:personal|sites)\/[^/]+\//.exec(u.pathname)?.[0] : "";
+  return site ? u!.origin + site : "";
+}
+
+// The files property Teams writes for a shared OneDrive file, in the order given
+const filesProperty = (files: readonly FileRef[]) =>
+  files.map((f) => {
+    const ext = f.name.includes(".") ? f.name.slice(f.name.lastIndexOf(".") + 1).toLowerCase() : "";
+    const site = siteUrl(f.url);
+    return {
+      "@type": FILE_ITEMTYPE,
+      version: 2,
+      id: f.id,
+      itemid: f.id,
+      baseUrl: site,
+      type: ext,
+      fileType: ext,
+      title: f.name,
+      fileName: f.name,
+      state: "active",
+      objectUrl: f.url,
+      fileInfo: { itemId: null, fileUrl: f.url, siteUrl: site, serverRelativeUrl: "", shareUrl: null, shareId: null },
+      fileChicletState: { serviceName: "p2p", state: "active" },
+      permissionScope: "users",
+    };
+  });
+
+// One message that references the files, with the caption as its only text. A single POST, never repeated: a 4xx but 408
+// is a refusal, so nothing exists; any other failure may have been posted. Only a sent message is shown at once, with the
+// names of its files.
+export async function sendFilesMessage(auth: TeamsAuth, convId: string, files: readonly FileRef[], caption: string): Promise<Posted> {
+  const html = caption.trim() ? toParagraphs(caption) : "";
+  let resp: Response;
+  try {
+    resp = await chatsvc(auth, `${SERVER}/api/chatsvc/${auth.region}/v1/users/ME/conversations/${encodeURIComponent(convId)}/messages`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+        Origin: SERVER,
+        Referer: `${SERVER}/v2/`,
+        Authorization: `Bearer ${auth.token}`,
+      },
+      body: JSON.stringify({
+        content: html,
+        messagetype: "RichText/Html",
+        contenttype: "Text",
+        clientmessageid: clientMessageId(),
+        properties: { files: JSON.stringify(filesProperty(files)) },
+      }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (e) {
+    return { unknown: e instanceof Error && e.name === "TimeoutError" ? "timeout" : "network" };
+  }
+  if (!resp.ok) return resp.status >= 400 && resp.status < 500 && resp.status !== 408 ? { rejected: resp.status } : { unknown: `status ${resp.status}` };
+  const json = (await resp.json().catch(() => ({}))) as { OriginalArrivalTime?: number };
+  const id = String(json.OriginalArrivalTime || Date.now());
+  midConvCaches().set(id, convId);
+  getOptimistic(convId).added.set(id, {
+    msg: { mid: id, author: "", text: caption, mine: true, reacts: "", extra: extraOf({ files: files.map((f) => ({ name: f.name, url: "" })), status: "Sent", html }) },
+    expiresAt: Date.now() + 8_000,
+  });
+  return { sent: id };
 }
 
 export async function markConversationRead(auth: TeamsAuth, convId: string, fallbackMid?: string): Promise<boolean> {

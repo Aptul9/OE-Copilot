@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import type { BrowserContext, Page } from "playwright-core";
@@ -39,6 +40,31 @@ export const lightTokenFile = (stateDir: string) => path.join(stateDir, "light-t
 
 // Microsoft wants a person: relay:login
 export class SignInRefused extends Error {}
+
+// Defender for Cloud Apps stands between the browser and Teams under these names (Microsoft, network requirements of
+// Defender for Cloud Apps)
+const PROXY_HOST = /(^|\.)(m?cas\.ms|admin-mcas\.ms|(admin-)?mcas-gov\.(ms|us))$/i;
+
+// Whether the session of this browser goes through it: an address it asked for from now on, or a cookie in its profile
+export function watchControl(context: BrowserContext): () => Promise<boolean> {
+  let met = false;
+  context.on("request", (r) => (met ||= PROXY_HOST.test(URL.parse(r.url())?.hostname ?? "")));
+  return async () => met || (await context.cookies().catch(() => [])).some((c) => PROXY_HOST.test(c.domain));
+}
+
+// The mark a sign-in through it leaves next to the token file, also where it gave no token. Only a relay:login that does
+// not meet it takes it away.
+const controlFile = (stateDir: string) => path.join(stateDir, "session-control");
+export function markControl(stateDir: string, met: boolean) {
+  if (met) fs.writeFileSync(controlFile(stateDir), "");
+  else fs.rmSync(controlFile(stateDir), { force: true });
+}
+
+// What is known of it for the sign-in in use: undefined with a token file of an earlier version, "hidden" from Microsoft
+// Edge, which can control the session with no proxy to meet
+export function sessionControl(stateDir: string): StoredToken["mcas"] {
+  return fs.existsSync(controlFile(stateDir)) || LightToken.load(lightTokenFile(stateDir))?.mcas;
+}
 
 type Asked = { tenantId: string; loginHint: string };
 type Renewed = { token: StoredToken; session: MicrosoftSession };
@@ -161,6 +187,8 @@ type SignInOptions = {
   refusedByTeams: () => boolean;
   // a headless browser on the profile of the relay
   launch: () => Promise<BrowserContext>;
+  // that browser may keep Defender for Cloud Apps to itself: Microsoft Edge controls the session with no proxy
+  hidesControl?: boolean;
   // the mail of the account, signed in with each run of the browser; none when the mail is off
   mail?: MailSignIn;
   fetch?: typeof fetch;
@@ -173,6 +201,7 @@ export class SignIn {
   refused = "";
   private failures = 0;
   private nextAt = 0;
+  private unsettled = false;
 
   constructor(private readonly o: SignInOptions) {}
 
@@ -186,8 +215,11 @@ export class SignIn {
     return LightToken.load(this.o.file)?.expiresOn ?? 0;
   }
 
-  // The next look signs in again, whatever the last tries said (relay:login just ran)
+  // The next look signs in again, whatever the last tries said (relay:login just ran), also when nothing is known of the
+  // control of the session
   again() {
+    const known = LightToken.load(this.o.file)?.mcas;
+    this.unsettled = known === undefined || known === true;
     this.refused = "";
     this.failures = 0;
     this.nextAt = 0;
@@ -196,7 +228,8 @@ export class SignIn {
 
   private async due(): Promise<boolean> {
     if (Date.now() < this.nextAt) return false;
-    if (this.o.refusedByTeams()) return true;
+    // once met, only a relay:login settles it
+    if ((this.unsettled && !fs.existsSync(controlFile(path.dirname(this.o.file)))) || this.o.refusedByTeams()) return true;
     if (this.until() - nowSeconds() >= RENEW_BEFORE_S) return false;
     // the engine may be writing the file: a second look
     await wait(500);
@@ -217,6 +250,7 @@ export class SignIn {
       await this.renew(signal);
       this.refused = "";
       this.failures = 0;
+      this.unsettled = false;
       this.nextAt = Date.now() + AGAIN_MS;
       log.info("sign-in", "renewed", { until: new Date(this.until() * 1000).toISOString() });
     } catch (e) {
@@ -244,7 +278,7 @@ export class SignIn {
 
   private async renew(signal: AbortSignal) {
     const stored = LightToken.load(this.o.file);
-    await this.browse(signal, async (context) => {
+    await this.browse(signal, async (context, controlled) => {
       try {
         const { token, session } = await signInFrom(
           context,
@@ -252,21 +286,24 @@ export class SignIn {
           this.o.fetch,
         );
         SessionAuth.save(sessionFile(this.o.file), session);
-        saveCredential(this.o.file, token);
+        const mcas = (await controlled()) || (this.o.hidesControl ? "hidden" : false);
+        saveCredential(this.o.file, { ...token, mcas } satisfies StoredToken);
       } finally {
         await this.renewMail(context, signal);
       }
     });
   }
 
-  // One run of the browser
-  private async browse(signal: AbortSignal, work: (context: BrowserContext) => Promise<void>) {
+  // One run of the browser. Defender for Cloud Apps met on the way leaves its mark, also when the run gave no sign-in.
+  private async browse(signal: AbortSignal, work: (context: BrowserContext, controlled: () => Promise<boolean>) => Promise<void>) {
     const context = await this.o.launch();
+    const controlled = watchControl(context);
     const close = () => void context.close().catch(() => undefined);
     signal.addEventListener("abort", close, { once: true });
     try {
-      await work(context);
+      await work(context, controlled);
     } finally {
+      if (await controlled()) markControl(path.dirname(this.o.file), true);
       signal.removeEventListener("abort", close);
       await context.close().catch(() => undefined);
     }

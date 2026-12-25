@@ -557,7 +557,7 @@ describe("the meeting join from the phone, in Chrome", () => {
     const hidden: [string, Partial<View>][] = [
       ["account 0", { acc: 0 }],
       ["broker", { accounts: [account(2, "Contoso Srl", { shared: "oe-calendar" }), A4] }],
-      ["node", { accounts: [account(2, "Contoso Srl", { relay: true, host: "office-pc" }), A4] }],
+      ["node", { accounts: [account(2, "Contoso Srl", { light: false, relay: true, host: "office-pc", callJoin: false }), A4] }],
       ["unstamped", { accounts: [account(2, "Contoso Srl", { callJoin: undefined }), A4] }],
       ["callJoin false", { accounts: [account(2, "Contoso Srl", { callJoin: false }), A4] }],
     ];

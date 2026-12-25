@@ -16,7 +16,9 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import vm from "node:vm";
 import { decodeIncomingPayload, loadTrouterBundle } from "./trouter-offline-probe.mjs";
 import { callingRoutes, incomingPeerMatches, permittedCallingRequest, registrarSucceeded, registrationWrites, reserveRegistration, trouterSettings } from "./trouter-live-probe.mjs";
-import { callingRequestAllowed, dominantNotes, melodyFrame, safePath, scrub } from "./calling-host-helpers.mjs";
+import { callingRequestAllowed, dominantNotes, melodyFrame, safePath, scrub as withoutTokens } from "./calling-host-helpers.mjs";
+import { hide, Meetings } from "./calling-meeting-call.mjs";
+import { trouterUrlOf, trouterUrlOk } from "./calling-trouter-url.mjs";
 
 const TROUTER_SHA256 = "ae686dad9c49f198dc2fe41bdd68a78ca29e38b1c070f3d708fd1ea08aeabae8";
 const CALLING_SHA256 = "7df71e7009a880cc0fe6cd83b0ae201de00698ec670030369c9e3a893aad74d9";
@@ -52,15 +54,30 @@ if (MODE === "answer") {
 
 const t0 = Date.now();
 const since = () => Date.now() - t0;
-const emit = (value) => { process.send?.(value); process.stdout.write(JSON.stringify({ t: since(), ...value }) + "\n"); };
+// the channel may close at any time: what cannot go is nobody's to hear any more
+const emit = (value) => { if (process.connected) process.send(value, () => undefined); process.stdout.write(JSON.stringify({ t: since(), ...value }) + "\n"); };
+// The end of a worker: SIGTERM, or its channel closed, at any moment from its start. Windows has no signals, and a parent
+// that died sends none.
+let stopping = false;
+let stopNow;
+const stopped = new Promise((resolve) => { stopNow = () => { stopping = true; resolve(); }; });
+if (MODE === "serve") {
+  for (const event of ["SIGTERM", "SIGINT", "disconnect"]) process.once(event, stopNow);
+  if (process.send && !process.connected) stopNow();
+}
 const stackPath = path.join(STATE, "host-stack.log");
 try { fs.renameSync(stackPath, path.join(STATE, "host-stack.previous.log")); } catch {}
 const logFile = fs.openSync(stackPath, "w", 0o600);
-const stackLog = (level, text) => fs.writeSync(logFile, `${since()} ${level} ${scrub(text).slice(0, 2000)}\n`);
+// the meetings joined, in serve
+let meetings = null;
+const scrub = (text) => hide(withoutTokens(text), meetings?.words);
+// The stack writes who is in a call and what it is: in serve only for a test of the worker (CALLING_STACK_LOG=1)
+const stackLogged = MODE !== "serve" || process.env.CALLING_STACK_LOG === "1";
+const stackLog = (level, text) => { if (stackLogged) fs.writeSync(logFile, `${since()} ${level} ${scrub(text).slice(0, 2000)}\n`); };
 const receipt = { mode: MODE, startedAt: new Date(t0).toISOString(), stages: [], requests: [], denied: [], trouterEvents: [], tokenRequests: [], peerConnections: [], calls: [], audio: {}, timeline: [], unhandled: [], failure: null };
 const stage = (name, extra = {}) => { receipt.stages.push({ name, t: since(), ...extra }); emit({ stage: name, ...extra }); };
 const mark = (name, extra = {}) => { receipt.timeline.push({ name, at: Date.now(), t: since(), ...extra }); emit({ mark: name, ...extra }); };
-process.on("uncaughtException", (e) => { receipt.failure = scrub(e?.stack ?? e).slice(0, 1800); fs.writeFileSync(path.join(STATE, "crash.json"), JSON.stringify({ error: receipt.failure }), { mode: 0o600 }); emit({ fatal: receipt.failure }); if (MODE === "serve") process.kill(process.pid, "SIGTERM"); });
+process.on("uncaughtException", (e) => { receipt.failure = scrub(e?.stack ?? e).slice(0, 1800); fs.writeFileSync(path.join(STATE, "crash.json"), JSON.stringify({ error: receipt.failure }), { mode: 0o600 }); emit({ fatal: receipt.failure }); if (MODE === "serve") stopNow(); });
 process.on("unhandledRejection", (e) => { if (receipt.unhandled.length < 40) receipt.unhandled.push(scrub(e?.stack ?? e?.message ?? JSON.stringify(e)).slice(0, 600)); });
 
 // --- network policy: calling stack HTTP goes only to Teams/Skype service hosts over https (callingRequestAllowed)
@@ -77,6 +94,7 @@ async function guardedFetch(input, init = {}) {
   const started = Date.now();
   const entry = { t: since(), method, host: u.hostname, path: safePath(u.pathname) };
   receipt.requests.push(entry);
+  const answered = meetings?.sending(init);
   try {
     // browser-only fetch options: credentials and keepalive mean nothing to Node's fetch
     const rest = { ...init };
@@ -85,8 +103,10 @@ async function guardedFetch(input, init = {}) {
     const response = await fetch(url, { ...rest, method, redirect: "manual", signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000) });
     entry.status = response.status;
     entry.ms = Date.now() - started;
+    await answered?.(response);
     return response;
   } catch (e) {
+    await answered?.(null);
     entry.error = String(e?.message ?? e).slice(0, 200);
     throw e;
   }
@@ -139,7 +159,8 @@ function startTone() {
   }, 5);
   function feedOne() {
     if (hubBridge) frame.set(hubBridge.microphone());
-    else melodyFrame(micSample, frame);
+    else if (!meetings?.on) melodyFrame(micSample, frame);
+    if (meetings?.on && (meetings.silent || !hubBridge)) frame.fill(0);
     micSample += 480; micFrames++;
     micSource.onData({ samples: frame, sampleRate: 48000, bitsPerSample: 16, channelCount: 1, numberOfFrames: 480 });
     for (const [out, track] of micOutputs) out.onData({ samples: track.enabled ? frame : SILENCE, sampleRate: 48000, bitsPerSample: 16, channelCount: 1, numberOfFrames: 480 });
@@ -185,6 +206,8 @@ function onSinkData(frame) {
   hubBridge?.speaker(frame);
   heard.frames++;
   heard.sampleRate = frame.sampleRate; heard.channels = frame.channelCount;
+  // the notes are for the tests of a call, not for one of hours
+  if (MODE === "serve") return;
   const second = Math.floor(since() / 1000);
   if (!heard.current || heard.current.second !== second) { closeWindow(); heard.current = { second, values: [] }; }
   for (let i = 0; i < frame.numberOfFrames; i++) {
@@ -456,16 +479,16 @@ async function main() {
     const surl = await Promise.race([
       Promise.all([service.getTrouterUrlAsync(), registered]).then(([u]) => u),
       new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error("Trouter registration did not complete within 25 s")), 25000); }),
+      stopped.then(() => { throw new Error("stopped before it registered"); }),
     ]);
     clearTimeout(deadline);
-    assert(/^https:\/\/[a-z0-9.-]+\.trouter\.teams\.microsoft\.com(:\d+)?\//i.test(surl), "unexpected Trouter URL");
+    assert(trouterUrlOk(surl), "unexpected Trouter URL");
     stage("trouter-registered", { surlHost: new URL(surl).hostname });
 
     // --- calling stack
     const logger = makeLogger();
-    const trouterUrl = () => surl;
-    for (const k of ["changed", "on", "once", "onAsync", "onceAsync", "changedAsync"]) { const f = () => disposable(); f.off = () => {}; trouterUrl[k] = f; }
-    const trouterUrlGetter = { trouterUrl, getTrouterUrlAsync: async () => surl };
+    const trouterUrlGetter = trouterUrlOf(service, surl, trouterRuntime.api.TrouterState.Connected);
+    const { trouterUrl } = trouterUrlGetter;
     const wrapHandler = (h) => ({
       handleMessage(message) {
         const row = { t: since(), eventId: message.eventId, path: safePath(String(message.url ?? message.path ?? "")) };
@@ -473,9 +496,10 @@ async function main() {
           let payload = null;
           try { payload = decodeIncomingPayload(message.body); } catch (e) { row.decodeError = e.message; }
           row.peerMatched = !!payload && incomingPeerMatches(payload, PEER);
-          if (!["answer", "serve"].includes(MODE) || (MODE !== "serve" && !row.peerMatched) || (gatedCallSeen && payload?.debugContent?.callId !== ownedIncomingId)) { row.gated = true; receipt.trouterEvents.push(row); return { isHandled: false, resultCode: 0 }; }
+          if (!["answer", "serve"].includes(MODE) || (MODE !== "serve" && !row.peerMatched) || meetings?.on || (gatedCallSeen && payload?.debugContent?.callId !== ownedIncomingId)) { row.gated = true; receipt.trouterEvents.push(row); return { isHandled: false, resultCode: 0 }; }
           // More than one SDK handler inspects event 107. Reserve only when one accepts it.
         }
+        meetings?.heard(message);
         const d = h.handleMessage(message);
         row.handled = !!d?.isHandled; row.resultCode = d?.resultCode;
         if (message.eventId === 107 && d?.isHandled) { gatedCallSeen = true; try { ownedIncomingId = decodeIncomingPayload(message.body).debugContent?.callId; } catch {} }
@@ -550,14 +574,24 @@ async function main() {
     if (MODE === "serve") {
       let current = null, previous = -1, sinceCall = 0, caller = "", wasConnected = false;
       const recycleAt = Date.now() + 45 * 60_000;
+      const endAudio = () => { stopTone(); if (hubBridge) emit({ callAudio: callAudioSummary() }); hubBridge?.close(); hubSocket?.close(); hubBridge = null; };
+      meetings = new Meetings({
+        registry, own: `8:orgid:${BANDPEY_OID}`, service: discovery.regionGtms.calling_conversationServiceUrl,
+        // to the parent only: the people of a meeting are in it
+        emit: (value) => { if (process.connected) process.send(value, () => undefined); },
+        say: (line) => process.stderr.write(line + "\n"),
+        open: () => { startTone(); return connectAudioHub(); }, close: endAudio,
+      });
       const watch = setInterval(() => {
+        if (meetings.on) { meetings.tick(); return; }
         const c = current && current.state !== 7 ? current : (current ? null : (registry.calls ?? []).find(c => c.state !== 7));
-        if (!c && !current && Date.now() >= recycleAt) process.kill(process.pid, "SIGTERM");
+        if (!c && !current && Date.now() >= recycleAt) stopNow();
         if (c && c !== current) { current = c; sinceCall = Date.now(); caller = c.callerMri || "Incoming call"; previous = -1; wasConnected = false; }
         if (current) {
           wasConnected ||= current.state === 3;
           emit({ call: { caller, since: sinceCall, seen: Date.now(), ringing: current.state === 1, active: [2, 3].includes(current.state), ended: current.state === 7, answered: wasConnected, muted: !!current.isMuted } });
-          if (current.state === 7 || (!c && previous !== -1)) { stopTone(); if (hubBridge) emit({ callAudio: callAudioSummary() }); hubBridge?.close(); hubSocket?.close(); hubBridge = null; current = null; gatedCallSeen = false; ownedIncomingId = null; }
+          // an ended call left in the registry would be given again to the next one in its chat
+          if (current.state === 7 || (!c && previous !== -1)) { endAudio(); registry.deleteCall(current); current = null; gatedCallSeen = false; ownedIncomingId = null; }
           else previous = current.state;
         }
       }, 500);
@@ -567,6 +601,7 @@ async function main() {
         if (commandBusy) { emit({ command: message.id, ok: false, error: "operation in progress" }); return; }
         commandBusy = true;
         try {
+          if (await meetings.command(message, !!current)) { emit({ command: message.id, ok: true }); return; }
           if (message.op === "call") {
             if (current) throw new Error("call already active");
             assert(/^8:orgid:[a-f0-9-]{36}$/i.test(message.peer), "invalid peer");
@@ -581,7 +616,8 @@ async function main() {
               if (outgoing === current && outgoing.state !== 7) void outgoing.stop(false).catch(() => undefined);
             });
             // start() resolves only once connected. Acknowledge placement when Teams reports connecting.
-            const started = outgoing.start({ withVideo: false });
+            // ringOthers: without it Teams desktop rings, but its Accept does nothing (suppressDialout)
+            const started = outgoing.start({ withVideo: false, ringOthers: true });
             started.catch(e => {
               stackLog("error", `outgoing start: ${scrub(e?.message ?? String(e))}`);
               if (outgoing === current && outgoing.state !== 7) void outgoing.stop(false).catch(() => undefined);
@@ -606,15 +642,16 @@ async function main() {
           else throw new Error("unknown command");
           emit({ command: message.id, ok: true });
         } catch(e) {
-          if (["call", "answer"].includes(message.op)) {
+          // a command refused for the call that is on leaves it alone
+          if (["call", "answer"].includes(message.op) && !meetings.on && !["call already active", "stale call"].includes(e?.message)) {
             try { if (current && ![6,7].includes(current.state)) await current.stop(false); } catch {}
             stopTone(); hubBridge?.close(); hubSocket?.close();
           }
           emit({ command: message.id, ok: false, error: String(e?.message ?? e) });
         } finally { commandBusy = false; }
       });
-      stage("worker-ready");
-      await new Promise(resolve => { process.once("SIGTERM", resolve); process.once("SIGINT", resolve); process.once("disconnect", resolve); });
+      stage("worker-ready", { caps: ["join"] });
+      await stopped;
       clearInterval(watch);
       answeredCall = current;
       return;
@@ -717,9 +754,12 @@ async function main() {
       callRow.states.push(`${since()}:${call.state}`);
     }
   } catch (e) {
-    receipt.failure = scrub(e?.stack ?? e?.message ?? String(e)).slice(0, 1500);
-    emit({ failure: scrub(e?.message ?? String(e)).slice(0, 300) });
+    if (!stopping) {
+      receipt.failure = scrub(e?.stack ?? e?.message ?? String(e)).slice(0, 1500);
+      emit({ failure: scrub(e?.message ?? String(e)).slice(0, 300) });
+    }
   } finally {
+    await meetings?.stop();
     stopTone();
     if (hubBridge) { receipt.audioHub = { ...hubBridge.stats }; hubBridge.close(); hubSocket?.close(); }
     if (answeredCall && ![6, 7].includes(answeredCall.state)) {

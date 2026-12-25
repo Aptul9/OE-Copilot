@@ -99,6 +99,7 @@ export function reasonText(result: unknown, entry: keyof typeof EXPIRED = "chat"
 
 // Waits until the agent confirms the change on Teams (done) or gives up (failed), polling `tries` times `every` ms apart.
 // The tries count again from the start when the progress moves, and while the command waits for its turn
+// (a relay counts it in hundredths: one of a hundred of a large file takes minutes)
 export async function followCmd(id: number, acc: number, tries = 45, every = 700, onProgress?: (percent: number) => void): Promise<CommandResult> {
   let progress: number | undefined;
   for (let i = 0; i < tries; i++) {
@@ -109,7 +110,7 @@ export async function followCmd(id: number, acc: number, tries = 45, every = 700
       if (r.waiting) i = -1;
       if (r.progress !== undefined && r.progress !== progress) {
         progress = r.progress;
-        onProgress?.(progress);
+        onProgress?.(Math.floor(progress));
         i = -1;
       }
     } catch {
@@ -173,6 +174,9 @@ export function sizeLabel(bytes: number): string {
   return MB < 1000 ? `${MB} MB` : `${Math.round(bytes / 1e8) / 10} GB`;
 }
 
+// Tries for a command that moves a file: 105 s without a sign of life
+export const FILE_CMD_TRIES = 150;
+
 // The reasons of a file that did not go, as src/agent/files/mod.rs gives them (Reason::sentence), and the details of the
 // server a person may read, the ones /api/cmd carries as `detail`; any other detail stays unsaid
 const FILE_REASONS: Record<string, string> = {
@@ -192,6 +196,8 @@ const FILE_REASONS: Record<string, string> = {
 };
 const FILE_DETAILS: Record<string, string> = {
   "account unknown": "The account is not identified yet: wait a minute, then try again.",
+  "no room": "The computer of the relay has no room for it: it keeps 5 GB of its disk free.",
+  "not from the server": "The relay did not get it from the server: try again.",
 };
 const NOT_CONFIRMED = "Not confirmed: check the chat before sending again.";
 
@@ -232,7 +238,8 @@ function upload(file: File, acc: number, onShare: (share: number) => void): Prom
 }
 
 // A file with its caption to a chat: its bytes first, then the command, which the agent runs by putting the file in
-// OneDrive, sharing it with the chat and posting it. onProgress: 0 to 50 the bytes to this server, 50 to 100 to OneDrive.
+// OneDrive, sharing it with the chat and posting it. onProgress: 0 to 50 the bytes to this server, 50 to 100 to OneDrive,
+// on an account of another computer half of it to that computer first.
 // A post that got no answer, or no verdict in time, may still have queued or sent it: not confirmed
 export async function sendFile(chat: string, file: File, text: string, acc: number, onProgress?: (percent: number) => void): Promise<CommandResult> {
   let shown = 0;
@@ -248,7 +255,7 @@ export async function sendFile(chat: string, file: File, text: string, acc: numb
   tell(50);
   try {
     const { id } = await post<{ id: number }>("/api/sendfile", { name: chat, text, file: staged, filename: file.name }, acc);
-    const r = await followCmd(id, acc, 150, 700, (percent) => tell(50 + percent / 2));
+    const r = await followCmd(id, acc, FILE_CMD_TRIES, 700, (percent) => tell(50 + percent / 2));
     return r.status === "failed" && r.result === null ? { ...r, detail: NOT_CONFIRMED } : r;
   } catch (e) {
     // a refusal of the server came before anything was queued; a proxy or server failure after the post may have queued it

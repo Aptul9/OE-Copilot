@@ -122,6 +122,7 @@ pub fn account_summary(s: &Slot) -> Res<Value> {
         "relay": s.relay != 0,
         "host": d.as_ref().map(|d| d.link.host.clone()).unwrap_or_default(),
         "relaySeen": d.as_ref().map(|d| d.link.seen.clone()).unwrap_or(json!(0)),
+        "noFiles": crate::commands::files_refusal(s).map_or("", |why| crate::commands::files_sentence(s, why)),
         "callAudio": (s.relay != 0 || s.light != 0) && d.as_ref().is_some_and(|d| d.call_audio),
         "light": s.light != 0,
         "calls": s.calls != 0,
@@ -158,22 +159,30 @@ pub struct JoinTarget {
     pub slot: i64,
     pub owner: String,
     pub epoch: i64,
+    /// an account on another computer: its relay joins, no host here
+    pub relay: bool,
 }
 
-/// A light account whose row lets a worker join: not refreshing, not stopped, not checked, no shared account, no relay.
-/// The host holds the same rule at put, observation and dispatch.
+/// A light account whose row lets a worker join, or an account on another computer: not refreshing, not stopped, not
+/// checked, no shared account. The host holds the same rule at put, observation and dispatch.
 pub fn join_eligible(s: &Slot) -> bool {
-    s.light > 0 && s.refreshing == 0 && s.stopped == 0 && s.check_every == 0 && s.checking == 0 && s.shared_account.is_empty() && s.relay == 0 && !s.owner_id.is_empty()
+    (s.light > 0) != (s.relay != 0) && s.refreshing == 0 && s.stopped == 0 && s.check_every == 0 && s.checking == 0 && s.shared_account.is_empty() && !s.owner_id.is_empty()
 }
 
-/// The account of this row when Join can be asked of its host: an eligible row and a `call_join` of exactly "1" in its
-/// database. A row that cannot be read is not a "1".
+/// The account of this row when Join can be asked of its host or relay: an eligible row and a `call_join` of exactly "1" in
+/// its database. A row that cannot be read is not a "1".
 pub fn join_target(s: &Slot) -> Option<JoinTarget> {
     if !join_eligible(s) {
         return None;
     }
     let on = with_slot_or(s.slot, |r| Ok(r.raw(key::CALL_JOIN).as_deref() == Some("1")), false).unwrap_or(false);
-    on.then(|| JoinTarget { slot: s.slot, owner: s.owner_id.clone(), epoch: s.added })
+    on.then(|| JoinTarget { slot: s.slot, owner: s.owner_id.clone(), epoch: s.added, relay: s.relay != 0 })
+}
+
+/// Whether the account can join now: its light host says so, or its relay waits for commands (it says in `call_join` whether
+/// Teams is ready there).
+pub async fn join_confirmed(t: &JoinTarget) -> bool {
+    if t.relay { crate::relay_join::listening(t.slot, t.epoch) } else { crate::control::join_probe(t.slot, &t.owner, t.epoch).await }
 }
 
 /// Probes the host of every account that can ask, all at once under one `deadline`, and returns the accounts it confirmed.
@@ -181,7 +190,7 @@ pub fn join_target(s: &Slot) -> Option<JoinTarget> {
 pub async fn join_sample(slots: &[Slot], deadline: tokio::time::Instant) -> Vec<JoinTarget> {
     let asked: Vec<JoinTarget> = slots.iter().filter_map(join_target).collect();
     let answers = futures_util::future::join_all(
-        asked.iter().map(|t| async move { tokio::time::timeout_at(deadline, crate::control::join_probe(t.slot, &t.owner, t.epoch)).await.unwrap_or(false) }),
+        asked.iter().map(|t| async move { tokio::time::timeout_at(deadline, join_confirmed(t)).await.unwrap_or(false) }),
     )
     .await;
     asked.into_iter().zip(answers).filter_map(|(t, ok)| ok.then_some(t)).collect()

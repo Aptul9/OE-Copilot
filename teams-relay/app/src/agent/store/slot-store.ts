@@ -197,7 +197,7 @@ export class SlotStore {
 
   // A call placed or answered from the app that is on its way: the call shows in progress seconds later
   callAsked(): boolean {
-    return !!this.db.prepare("SELECT 1 FROM commands WHERE type IN ('call', 'answer') AND status IN ('pending', 'running') AND ts > ? LIMIT 1").get(nowSeconds() - 60);
+    return !!this.db.prepare("SELECT 1 FROM commands WHERE type IN ('call', 'answer', 'join', 'joinlink') AND status IN ('pending', 'running') AND ts > ? LIMIT 1").get(nowSeconds() - 60);
   }
 
   hasPendingCommands(): boolean {
@@ -220,14 +220,15 @@ export class SlotStore {
   }
 
   // Commands still waiting after `maxAge` seconds end as failed: a message queued while Teams was signed out or the
-  // agent was down must not go out minutes later, when nobody expects it any more. The commands this call ended.
-  expirePendingCommands(maxAge: number, now = nowSeconds()): PendingCommand[] {
+  // agent was down must not go out minutes later, when nobody expects it any more. Those that wait for a file on its way
+  // (held) stay. The commands this call ended.
+  expirePendingCommands(maxAge: number, now = nowSeconds(), held: ReadonlySet<number> = new Set()): PendingCommand[] {
     return this.db.transaction(() => {
       const late = this.db
         .prepare("SELECT id, type, COALESCE(arg1, '') AS arg1, COALESCE(arg2, '') AS arg2, COALESCE(ts, 0) AS ts FROM commands WHERE status='pending' AND ts < ? ORDER BY id")
         .all(now - maxAge) as PendingCommand[];
       const end = this.db.prepare("UPDATE commands SET status='failed' WHERE id=? AND status='pending'");
-      return late.filter((c) => end.run(c.id).changes === 1);
+      return late.filter((c) => !held.has(c.id) && end.run(c.id).changes === 1);
     })();
   }
 

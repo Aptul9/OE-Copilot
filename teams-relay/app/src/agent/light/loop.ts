@@ -14,6 +14,7 @@ import { lightFeed } from "./activity";
 import type { CsaChat, Notification } from "./api";
 import { lightHandlers, markRead, runLightCommands, saveChat } from "./commands";
 import type { Light } from "./context";
+import { moving } from "./files";
 import { lightList, listedChats, othersOf, presenceWord, unnamedChats, unnamedPeople } from "./list";
 import { CHATSVCAGG, IC3, PRESENCE, LightToken, SignedOut, SPACES } from "./token";
 import { NeedsSignIn, SessionAuth, sessionFile } from "./session-auth";
@@ -278,6 +279,7 @@ export async function syncNativeCalls(l: Light, want: boolean, make: (l: Light) 
     l.calls.stop();
     l.calls = undefined;
   }
+  l.calls?.refreshJoin();
 }
 
 export async function runLight(l: Light, signal?: AbortSignal): Promise<void> {
@@ -301,7 +303,7 @@ export async function runLight(l: Light, signal?: AbortSignal): Promise<void> {
   let presenceAt = 0;
   let callsAt = Date.now() + 5_000;
   // Call controls have their own lane: a chat-list read or message command must not hold an answer or hang-up.
-  if (nativeAllowed) l.store.interruptedCommands();
+  if (nativeAllowed && !moving(l.files)) l.store.interruptedCommands();
   let commandsBusy = false;
   const commandTimer = nativeAllowed ? setInterval(() => {
     if (commandsBusy) return;
@@ -312,7 +314,8 @@ export async function runLight(l: Light, signal?: AbortSignal): Promise<void> {
   while (!signal?.aborted) {
     const now = Date.now();
     try {
-      if (nativeAllowed && now >= callsAt) {
+      // an account not known yet is asked for by the read of the list
+      if (nativeAllowed && now >= callsAt && (l.calls || l.me.oid)) {
         callsAt = now + 5_000;
         await syncNativeCalls(l, callsWanted());
       }

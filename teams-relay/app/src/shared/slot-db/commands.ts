@@ -31,17 +31,25 @@ export const COMMAND_TYPES = [
   "call",
   // edit with people tagged (EditMentionArgs), queued by the local relay for an edit that carries mentions
   "editmentions",
-  // files for a chat from a light account, through OneDrive (FileArgs): run by the light agent only, the other agents end
-  // it as failed
+  // files for a chat, through OneDrive (FileArgs): run by the light agent and by a relay on the Node engine, the other
+  // agents end it as failed
   "sendfile",
+  // a meeting to join: that of the chat arg1 as it was observed (JoinArgs obs), that of a link the server holds (input);
+  // and the observation of the meeting chat arg1 (src/agent/light/meeting.ts). Of a light account or a relay without a
+  // Teams page only: the agent of a page ends them as failed
+  "join",
+  "joinlink",
+  "meeting",
 ] as const;
 export type CommandType = (typeof COMMAND_TYPES)[number];
 
 export const CALL_COMMANDS: readonly CommandType[] = ["answer", "hangup", "mute"];
+// What waits for no other command, message or file: the calls and the joins
+export const CALL_LANE: readonly CommandType[] = ["call", ...CALL_COMMANDS, "join", "joinlink"];
 
 // The commands a light account (no browser of its own, src/agent/light) cannot run: they need the Teams page (a file
 // downloaded with the session of the page) or its calls
-export const LIGHT_UNSUPPORTED: readonly CommandType[] = ["download", "call", ...CALL_COMMANDS];
+export const LIGHT_UNSUPPORTED: readonly CommandType[] = ["download", ...CALL_LANE];
 
 // pending: queued; done: Teams shows the change; failed: not applied on Teams. Later additions, written by the agent
 // only: running, on Teams now; unconfirmed, the agent stopped while it ran and does not run it again, as it may
@@ -102,6 +110,10 @@ export type AnswerArgs = z.infer<typeof AnswerArgs>;
 // an answer or a call of an account on another computer whose sound goes to the app (src/local/call-bridge.ts)
 export const WithAudio = z.object({ audio: z.boolean().catch(false) });
 
+// join: the observation of the chat (obs); joinlink: the id of the link the server holds (input)
+export const JoinArgs = z.object({ obs: text, input: text });
+export type JoinArgs = z.infer<typeof JoinArgs>;
+
 // mute: the state asked for, muted (true) or not; the shortcut of Teams toggles, so a state, never a toggle. Anything
 // else is null, which the agent refuses: a broken command never unmutes.
 export const MuteArgs = z.object({ on: z.boolean().nullable().catch(null) });
@@ -141,6 +153,8 @@ export type CallResult = z.infer<typeof CallResult>;
 // was lost, the account changed, or it cannot join meetings
 export const JOIN_REASONS = ["busy", "not-live", "no-target", "stale-chat", "bad-link", "expired", "rebound", "unsupported"] as const;
 export type JoinReason = (typeof JOIN_REASONS)[number];
+export const JoinResult = z.object({ reason: z.enum(JOIN_REASONS) });
+export type JoinResult = z.infer<typeof JoinResult>;
 // The last open of a chat as the app follows it, in the messages event of the event stream (src/lib/slotdb.ts)
 export type OpenStatus = { id: number; status: "pending" | "done" | "failed"; reason?: OpenReason };
 

@@ -107,7 +107,7 @@ describe("light agent", () => {
   it("stops the calling worker as soon as the light host aborts the slot, before the read in progress ends", async () => {
     const { l, api } = setup(() => []);
     const stop = new AbortController();
-    const calls = { stop: vi.fn(), schedule: vi.fn(), start: vi.fn() };
+    const calls = { stop: vi.fn(), schedule: vi.fn(), start: vi.fn(), refreshJoin: vi.fn() };
     l.config.nativeCalls = true;
     l.calls = calls as unknown as Light["calls"];
     let release = () => {};
@@ -559,12 +559,13 @@ describe("native call command wiring", () => {
   it("uses the resolved one-to-one peer and preserves answer identity", async () => {
     const { l, store } = setup(() => []);
     const command = vi.fn(async () => true);
-    l.calls = { command } as unknown as NonNullable<Light['calls']>;
+    const ask = vi.fn(async () => null);
+    l.calls = { command, ask } as unknown as NonNullable<Light['calls']>;
     l.list.ids.set('Other', 'thread'); l.list.members.set('thread', [mri('other')]);
     const handlers = lightHandlers({list: async()=>true, activity:async()=>true});
     const base = { id: 1, ts: Math.floor(Date.now()/1000), arg1:'Other', arg2:'', type:'call' };
     expect(await handlers.call!(l, base)).toBe('done');
-    expect(command).toHaveBeenCalledWith('call', {thread:'thread',peer:mri('other'),name:'Other'});
+    expect(ask).toHaveBeenCalledWith('call', {thread:'thread',peer:mri('other'),name:'Other'});
     expect(await handlers.answer!(l,{...base,type:'answer',arg2:'{"since":123}'})).toBe('done');
     expect(command).toHaveBeenCalledWith('answer',{since:123});
     store.close();
@@ -589,7 +590,7 @@ describe("independent native call command lane", () => {
 describe("per-account native calls", () => {
   it("starts the calling worker when calls are on and stops it when switched off", async () => {
     const { l, store } = setup(() => []);
-    const worker = { start: vi.fn(async () => undefined), stop: vi.fn(), schedule: vi.fn() };
+    const worker = { start: vi.fn(async () => undefined), stop: vi.fn(), schedule: vi.fn(), refreshJoin: vi.fn() };
     const make = vi.fn(() => worker as unknown as NonNullable<Light["calls"]>);
     await syncNativeCalls(l, true, make);
     expect(make).toHaveBeenCalledTimes(1);
@@ -609,7 +610,7 @@ describe("per-account native calls", () => {
     const broker = new LightToken("missing", Date.now, { url: "http://agent", key: "k", account: "me@example.com", region: "emea" });
     vi.spyOn(broker, "accessToken").mockImplementation(async () => tokenOf(app));
     Object.assign(l, { token: broker });
-    const make = vi.fn(() => ({ start: vi.fn(async () => undefined), stop: vi.fn(), schedule: vi.fn() }) as unknown as NonNullable<Light["calls"]>);
+    const make = vi.fn(() => ({ start: vi.fn(async () => undefined), stop: vi.fn(), schedule: vi.fn(), refreshJoin: vi.fn() }) as unknown as NonNullable<Light["calls"]>);
     // a token of Outlook Mobile (cached before the agent asked as Teams): no worker, no request every 10 s
     await syncNativeCalls(l, true, make);
     await syncNativeCalls(l, true, make);

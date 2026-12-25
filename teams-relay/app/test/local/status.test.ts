@@ -23,6 +23,8 @@ describe("state of the relay", () => {
   it("is connecting after a start, whatever the run before left", () => {
     expect(at({ startedAt: NOW - 1000 })).toEqual({ state: "connecting", detail: "Teams is loading" });
     expect(at({ health: null, startedAt: NOW - 1000 }).state).toBe("connecting");
+    // its own first row, of the second it started in
+    expect(at({ startedAt: NOW - 100, now: NOW + 500, health: health({}, 1) }).state).toBe("connected");
     expect(at({ health: health({ teams: "login" }) })).toEqual({ state: "connecting", detail: "Signing in to Teams" });
   });
 

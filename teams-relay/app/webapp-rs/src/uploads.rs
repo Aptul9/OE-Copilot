@@ -159,9 +159,27 @@ where
 
 /// A file the agent wrote, with its headers, read as it is sent; 404 when it is not there.
 pub fn file_response(file: &Path, headers: &[(&str, String)]) -> Res<Resp> {
+    file_response_from(file, None, headers)
+}
+
+/// The same, from the byte a `Range: bytes=N-` names on: the rest of a file whose connection was cut. No other range is
+/// taken: the whole file answers it.
+pub fn file_response_from(file: &Path, range: Option<&str>, headers: &[(&str, String)]) -> Res<Resp> {
     let open = std::fs::File::open(file).and_then(|f| Ok((f.metadata()?, f)));
-    let Some((meta, f)) = open.ok().filter(|(m, _)| m.is_file()) else { return Err(err(404, "Not found")) };
-    let mut b = hyper::Response::builder().status(200).header("content-length", meta.len().to_string()).header("x-content-type-options", "nosniff");
+    let Some((meta, mut f)) = open.ok().filter(|(m, _)| m.is_file()) else { return Err(err(404, "Not found")) };
+    let from = range.and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse::<u64>().ok());
+    if from.is_some_and(|n| n >= meta.len()) {
+        return Err(err(416, "Nothing left of this file"));
+    }
+    let at = from.unwrap_or(0);
+    std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(at))?;
+    let mut b = hyper::Response::builder()
+        .status(if from.is_some() { 206 } else { 200 })
+        .header("content-length", (meta.len() - at).to_string())
+        .header("x-content-type-options", "nosniff");
+    if from.is_some() {
+        b = b.header("content-range", format!("bytes {at}-{}/{}", meta.len() - 1, meta.len()));
+    }
     for (k, v) in headers {
         b = b.header(*k, v.as_str());
     }
@@ -245,6 +263,14 @@ mod tests {
         assert_eq!(response.headers()["content-length"], "6");
         assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(), b"abcdef");
         assert!(matches!(file_response(&uploads_dir(3), &[]), Err(Error::Http(404, _, _))), "a folder is no file");
+        let part = |range: &'static str| file_response_from(&uploads_dir(3).join(&name), Some(range), &[]);
+        let rest = part("bytes=4-").unwrap();
+        assert_eq!((rest.status().as_u16(), rest.headers()["content-range"].to_str().unwrap()), (206, "bytes 4-5/6"));
+        assert_eq!(rest.into_body().collect().await.unwrap().to_bytes().as_ref(), b"ef");
+        assert!(matches!(part("bytes=6-"), Err(Error::Http(416, _, _))));
+        for whole in ["bytes=1-2", "bytes=-2", "lines=1-"] {
+            assert_eq!(part(whole).unwrap().status().as_u16(), 200, "{whole}");
+        }
 
         // SAFETY: as above
         unsafe {

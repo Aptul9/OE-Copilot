@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
+import { NETWORK } from "@/agent/light/native-calls";
 import { errorText, log } from "@/agent/log";
 import type { Notify } from "@/agent/push/notifier";
 import { CALL_AUDIO_PATH, PushBody } from "@/shared/relay-sync";
@@ -128,11 +129,9 @@ export class Engine {
 
 // The slot of the engine, on the files of the relay. Its calls only with a server joined, where their sound goes: with
 // the token of the relay, which opens the sound of its own account there and of no other (webapp-rs, routes/calls.rs).
-// the network settings of the relay the worker of the calls needs too: it gets the environment of the slot only
-const NETWORK = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE"];
-
+// The network settings of the relay are for the worker of the calls too: it gets the environment of the slot only.
 export function engineSlot(config: Config, env: Record<string, string | undefined> = {}): Record<string, string> {
-  const { server, engine } = config;
+  const { server, engine, calling } = config;
   return {
     ACCOUNT: String(SLOT),
     LOCAL_RELAY: "1",
@@ -146,7 +145,7 @@ export function engineSlot(config: Config, env: Record<string, string | undefine
     ...(server &&
       engine.calls && {
         NATIVE_CALLS: "1",
-        CALLING_HOST: engine.callingBin,
+        ...(calling ? { CALLING_HOST: calling.script, HOST_BUNDLES: calling.bundles, WRTC_DIR: calling.library } : { CALLING_HOST: engine.callingBin }),
         CALL_AUDIO_URL: server.url.replace(/^http/, "ws") + CALL_AUDIO_PATH,
         CALL_AUDIO_TOKEN: server.token,
       }),

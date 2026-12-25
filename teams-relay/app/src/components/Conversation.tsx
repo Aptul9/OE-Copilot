@@ -52,9 +52,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import {
   capped,
   errorText,
+  FILE_CMD_TRIES,
   fileProblem,
   fileReasonText,
   followCmd,
+  IMAGE_ACCEPT,
   imageProblem,
   isImageFile,
   mediaUrl,
@@ -141,6 +143,7 @@ export function Conversation({
   onBack,
   onCall,
   callHost,
+  noFiles,
   headerJoin,
 }: {
   acc: number;
@@ -164,6 +167,8 @@ export function Conversation({
   onCall?: () => void;
   // the computer whose Teams window carries the sound of a call from this account, when it is not this app
   callHost?: string;
+  // why this account sends images only; empty when it sends any file
+  noFiles?: string;
   // the button that joins the meeting of this chat, with its confirmation, given only while the app can join it
   headerJoin?: React.ReactNode;
 }) {
@@ -395,7 +400,7 @@ export function Conversation({
   async function getFile(url: string, name: string) {
     if (downloads[url] && !downloads[url].failed) return;
     setDownloads((s) => ({ ...s, [url]: {} }));
-    const r = await runCmd("/api/download", { url, name }, acc, undefined, undefined, (percent) => setDownloads((s) => ({ ...s, [url]: { percent } })));
+    const r = await runCmd("/api/download", { url, name }, acc, FILE_CMD_TRIES, undefined, (percent) => setDownloads((s) => ({ ...s, [url]: { percent } })));
     if (r.status !== "done" || !r.result?.f) {
       setDownloads((s) => ({ ...s, [url]: { failed: r.result?.error || r.detail || "Cannot be downloaded here: open it in Teams" } }));
       return;
@@ -432,7 +437,7 @@ export function Conversation({
       pickImage(f);
       return;
     }
-    const problem = fileProblem(f);
+    const problem = noFiles || fileProblem(f);
     if (problem) {
       toast.error(problem);
       return;
@@ -1126,16 +1131,17 @@ export function Conversation({
                   className="size-9 shrink-0 rounded-xl text-muted-foreground"
                   onClick={() => fileRef.current?.click()}
                   disabled={locked || !!reply || !!editMid}
-                  aria-label="Attach a file"
+                  aria-label={noFiles ? "Attach an image" : "Attach a file"}
                 >
                   <PaperclipIcon />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Attach a file, or paste or drop one</TooltipContent>
+              <TooltipContent>{noFiles ? "Attach an image" : "Attach a file"}, or paste or drop one</TooltipContent>
             </Tooltip>
             <input
               ref={fileRef}
               type="file"
+              accept={noFiles ? IMAGE_ACCEPT : undefined}
               hidden
               onChange={(e) => {
                 pickFile(e.target.files?.[0]);

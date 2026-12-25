@@ -77,7 +77,7 @@ beforeEach(async () => {
 });
 
 const saved: Message[] = [{ mid: "1790670000000", author: "Anna Rossi", text: "saved at the last visit", mine: 0, reacts: "" }];
-const setView = (rows: Message[] | null, status: OpenStatus | null, extra: { chat?: string; acc?: number } = {}) =>
+const setView = (rows: Message[] | null, status: OpenStatus | null, extra: { chat?: string; acc?: number; noFiles?: string } = {}) =>
   page.evaluate((v) => (window as unknown as { setView: (x: unknown) => void }).setView(v), { rows, open: status, ...extra });
 const shows = (text: string) => page.evaluate((t) => document.body.innerText.includes(t), text);
 const until = (text: string, shown = true) => expect.poll(() => shows(text), { timeout: 5000 }).toBe(shown);
@@ -114,6 +114,20 @@ const dropped = (files: { name: string; type: string; size: number }[]) =>
   }, files);
 
 describe("a file in the compose box", () => {
+  it("is refused with the reason of the account that sends images only, whose button offers just those", async () => {
+    const why = "The relay of this account cannot send files now.";
+    await setView(saved, open, { noFiles: why });
+    expect(await page.getByRole("button", { name: "Attach a file" }).count()).toBe(0);
+    expect(await page.getByRole("button", { name: "Attach an image" }).count()).toBe(1);
+    expect(await page.locator('input[type="file"]').getAttribute("accept")).toContain("image/png");
+    await dropped([{ name: "a.pdf", type: "application/pdf", size: 10 }]);
+    await toasted(why);
+    expect(await chip().count()).toBe(0);
+    await fromClipboard([{ name: "a.png", type: "image/png", size: 10 }]);
+    await expect.poll(() => page.getByAltText("Image to send").count()).toBe(1);
+    expect(sent("/api/sendfile/file")).toEqual([]);
+  });
+
   it("is attached with any type from the button, waits as a chip with its name and size, and goes with the caption", async () => {
     expect(await page.locator('input[type="file"]').getAttribute("accept")).toBeNull();
     expect(await sendButton().isDisabled()).toBe(true);

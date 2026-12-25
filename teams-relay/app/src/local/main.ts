@@ -2,6 +2,7 @@
 // RELAY_ENGINE=node or rust: Teams API polling with a temporary browser for sign-in and renewal.
 //   node dist/relay.cjs          runs the relay: browser, agent, push, API (environment: src/local/config.ts, relay.env)
 //   node dist/relay.cjs login    opens the browser on its profile for the sign-in, closes it once Teams shows the chats
+//   node dist/relay.cjs --check-calls  whether this computer can carry calls: one line of JSON (check-calls.ts)
 //   node dist/relay.cjs --check  loads the runtime dependencies, the page scripts and the app files, then exits
 import fs from "node:fs";
 import path from "node:path";
@@ -10,6 +11,7 @@ import { chromium, type BrowserContext } from "playwright-core";
 import { ConfigError } from "@/shared/env";
 import { loadConfig as loadAgentConfig } from "@/agent/config";
 import { createLight } from "@/agent/light/slot";
+import { moving } from "@/agent/light/files";
 import { runLight } from "@/agent/light/loop";
 import { isTeamsUrl, pickTeamsPage } from "@/agent/logic/hosts";
 import { NewMessageDetector } from "@/agent/logic/new-messages";
@@ -38,16 +40,19 @@ import { BrowserKeeper, launchBrowser, openTeams } from "./browser";
 import { BrowserHost, loadPlaywrightMcp } from "./browser-host";
 import { BrowserLink } from "./browser-link";
 import { CallBridge } from "./call-bridge";
+import { callingFilesThere, getCallingFiles } from "./calling-files";
 import * as bridgeScripts from "./call-bridge-page";
-import { loadConfig, readToken, type Config } from "./config";
+import { checkCalls } from "./check-calls";
+import { callingWorker, loadConfig, readToken, type Config } from "./config";
 import { RelayDevices } from "./devices";
 import { Engine, engineEnv, engineSlot } from "./engine";
 import { MailLink } from "./mail-link";
 import { MailSignIn, mailTokenFile } from "./mail-sign-in";
 import { acquireLock, acquireLoginLock, LOGIN_TIMEOUT_MS, LockError, loginAsked } from "./lock";
+import { dropLeftovers, FilesOfRelay } from "./relay-files";
 import { appFiles, startServer } from "./server";
 import { ServerLink, ServerNotifier } from "./server-link";
-import { headlessBrowser, lightTokenFile, SignIn } from "./sign-in";
+import { headlessBrowser, lightTokenFile, markControl, SignIn, watchControl } from "./sign-in";
 import { inCallNow, mailOf, StatusFile, stateOf } from "./status";
 import { onStop } from "./stop";
 
@@ -79,6 +84,8 @@ function check() {
   const files = appFiles(WEB_DIR, PUBLIC_DIR);
   const missing = files.filter((f) => !fs.existsSync(f));
   if (missing.length) throw new Error(`app files missing: ${missing.join(", ")}`);
+  const calling = callingWorker(__dirname, "");
+  if (calling.missing) throw new Error(`worker of the calls: ${calling.missing} missing`);
   // the browser for MCP clients: @playwright/mcp and the Playwright it brings, loaded only when RELAY_BROWSER=1
   const mcp = loadPlaywrightMcp();
   log.info("relay", "check ok", {
@@ -142,8 +149,13 @@ async function run(config: Config) {
   if (!vapid) log.warn("push", `no VAPID private key: push notifications off${process.env.RELAY_TRAY ? "" : ", run npm run relay:setup"}`, { file: config.vapid.privateKeyFile });
   // joined to a server, the sound of a call answered or placed from its app goes to that app (call-bridge.ts)
   const bridge = config.server && kind === "browser" ? new CallBridge(config.server) : null;
-  // the Rust engine says so itself, once the worker of its calls is ready
+  // the Node and the Rust engine say so themselves, once the worker of the calls is ready
   if (config.server) store.setState(STATE.callAudio, bridge ? "1" : "0");
+  // files go with the Node engine only, once it says so (relay-files.ts)
+  if (config.server) store.setState(STATE.sendFiles, kind === "node" && !config.files.on ? "off" : "");
+  dropLeftovers(config);
+  // only a worker of the Node engine that joins meetings says that it does (src/agent/light/native-calls.ts)
+  store.setState(STATE.callJoin, "0");
   // joined to a server, the account shows in its web app, which sends the notifications to the devices of its owner
   const link = config.server
     ? new ServerLink({
@@ -177,7 +189,7 @@ async function run(config: Config) {
   const mail = config.mail ? new MailSignIn({ file: mailTokenFile(config.stateDir) }) : undefined;
   const mailLink = mail && config.server ? new MailLink({ ...config.server, mail }) : null;
   const signIn = kind !== "browser"
-    ? new SignIn({ file: lightTokenFile(config.stateDir), account, mail, refusedByTeams: () => health()?.teams === "login", launch: headlessBrowser(config) })
+    ? new SignIn({ file: lightTokenFile(config.stateDir), account, mail, refusedByTeams: () => health()?.teams === "login", launch: headlessBrowser(config), hidesControl: config.channel === "msedge" })
     : null;
   const detector = new NewMessageDetector();
   const runBrowser = async (signal: AbortSignal) => {
@@ -190,12 +202,27 @@ async function run(config: Config) {
     ]);
     await closing;
   };
-  const runNode = (signal: AbortSignal) => {
+  // one for the life of the relay: a file on its way goes on through a relay:login
+  const files = link && kind === "node" && config.files.on ? new FilesOfRelay({ stateDir: config.stateDir, edgeSeen: config.files.edgeSeen, link, signal: stopped.signal, say: (v) => store.setState(STATE.sendFiles, v) }) : null;
+  void files?.run();
+  if (config.calling) {
+    const off = process.env.RELAY_CALLS === "0" ? "RELAY_CALLS=0" : !config.server ? "no server joined" : `not there: ${config.calling.missing}`;
+    log.info("calling", config.engine.calls ? "calls on" : `calls off, ${off}`);
+  }
+  const callingFiles = config.engine.calls && config.calling ? config.calling.bundles : "";
+  if (callingFiles) void getCallingFiles(callingFiles, stopped.signal);
+  const runNode = async (signal: AbortSignal) => {
     const agent = loadAgentConfig(engineSlot(config, process.env));
     agent.alerts = config.alerts;
     agent.answerCalls = false;
-    store.interruptedCommands();
-    return runLight(createLight(agent, store, notifier), signal);
+    if (!moving(files)) store.interruptedCommands();
+    const l = createLight(agent, store, notifier);
+    if (link) l.meetingLink = (input) => link.meetingLink(input);
+    files?.use(l);
+    if (callingFiles) l.callsWanted = () => callingFilesThere(callingFiles);
+    await runLight(l, signal);
+    // its call left and its registration removed, before a next one makes its own
+    await l.calls?.gone;
   };
   const loop = signIn
     ? withLogin(config, lock, stopped.signal, async (signal) => {
@@ -225,7 +252,8 @@ async function run(config: Config) {
   };
   look();
   const looking = setInterval(look, 500);
-  const linked = link?.run(stopped.signal);
+  const unlinked = new AbortController();
+  const linked = link?.run(unlinked.signal);
   // RELAY_BROWSER=1: a browser of its own for the MCP clients of the server, driven over a socket the relay opens
   const browserLink =
     config.browser && config.server
@@ -233,13 +261,18 @@ async function run(config: Config) {
       : null;
   browserLink?.start();
   close = async () => {
+    const calling = inCallNow(store);
     stopped.abort();
+    // the app hears that the call is over with the relay
+    if (calling) await link?.syncCalls(2_000).catch(() => undefined);
+    unlinked.abort();
     clearInterval(looking);
     status.remove();
     bridge?.stop();
     await browserLink?.stop();
     await mailLink?.stop();
     await loop;
+    await files?.settled();
     await linked;
     await server.close();
     devices.close();
@@ -255,6 +288,7 @@ async function login(config: Config): Promise<number> {
   process.on("exit", release);
   let context: BrowserContext | null = await launchBrowser({ profileDir: config.profileDir, channel: config.channel, extraArgs: config.browserArgs });
   context.on("close", () => (context = null));
+  const controlled = watchControl(context);
   if (!pickTeamsPage(context.pages())) await openTeams(context, config.teamsUrl);
   console.log("Sign in to Teams in the browser window that just opened, MFA included.");
   console.log('Answer "Yes" to "Stay signed in?": the session then survives restarts of the relay.');
@@ -269,12 +303,14 @@ async function login(config: Config): Promise<number> {
         console.log(`Signed in: ${me.name}${me.email ? ` <${me.email}>` : ""}${me.tenant ? `, ${me.tenant}` : ""}`);
         // Teams writes its tokens right after it loads: let it finish before the browser closes
         await sleep(5000);
+        markControl(config.stateDir, await controlled());
         await context?.close();
         return 0;
       }
     }
     await sleep(2000);
   }
+  if (await controlled()) markControl(config.stateDir, true);
   if (!context) {
     console.error("The window was closed before Teams showed the chats: sign-in not confirmed.");
     return 1;
@@ -286,6 +322,11 @@ async function login(config: Config): Promise<number> {
 
 async function main() {
   if (process.argv.includes("--check")) return check();
+  // the sound library crashes a process that ends by itself
+  if (process.argv.includes("--check-calls")) {
+    const found = await checkCalls(callingWorker(__dirname, ""));
+    return process.stdout.write(`${JSON.stringify(found)}\n`, () => process.exit(found.ok ? 0 : 1));
+  }
   // relay.env next to package.json (pm2 and npm run start the relay from there); the process environment wins. Not
   // .env: Next.js would load that one into the web app.
   if (fs.existsSync("relay.env")) process.loadEnvFile("relay.env");

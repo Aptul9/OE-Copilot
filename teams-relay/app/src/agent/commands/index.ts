@@ -31,7 +31,7 @@ export type Handler = (a: Agent, cmd: PendingCommand) => Promise<Outcome>;
 export const COMMAND_MAX_AGE = 120;
 
 // The call watch runs answer, hangup and mute (src/agent/jobs/calls.ts): here they end as failed, with nothing done
-const byCallWatch: Handler = async () => "failed";
+const failed: Handler = async () => "failed";
 
 // Files go out of the light agent only: here the uploads the command names are deleted and it ends as failed
 const sendFile: Handler = async (a, { arg2 }) => {
@@ -61,12 +61,16 @@ const HANDLERS: Record<CommandType, Handler> = {
   members,
   sendmentions: sendMentions,
   check,
-  answer: byCallWatch,
-  hangup: byCallWatch,
-  mute: byCallWatch,
+  answer: failed,
+  hangup: failed,
+  mute: failed,
   call,
   editmentions: editMentions,
   sendfile: sendFile,
+  // meetings are joined without the Teams page only (src/agent/light/meeting.ts)
+  join: failed,
+  joinlink: failed,
+  meeting: failed,
 };
 
 // resync and recheck end as done whatever happened on Teams, like in the Python agent; an unknown type ends as done

@@ -60,8 +60,8 @@ export type StatusInputs = {
 
 export function stateOf(i: StatusInputs): { state: RelayState; detail: string } {
   const now = i.now / 1000;
-  // a row of the run before this one says nothing
-  const h = i.health && i.health.ts * 1000 >= i.startedAt && now - i.health.ts < HEALTH_FRESH_S ? i.health : null;
+  // a row of the run before this one says nothing; its time has whole seconds, those of the start included
+  const h = i.health && i.health.ts >= Math.floor(i.startedAt / 1000) && now - i.health.ts < HEALTH_FRESH_S ? i.health : null;
   const starting = i.now - i.startedAt < STARTING_S * 1000;
   if (i.engineDown) return { state: "failed", detail: "The Teams engine does not start" };
   if (h?.browser === "down") return { state: "failed", detail: "The browser of the relay does not start" };

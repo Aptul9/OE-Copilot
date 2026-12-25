@@ -32,6 +32,10 @@ const Env = z.object({
   // web app it plays to, else built from the domain
   NATIVE_CALLS: z.string().optional(),
   CALLING_HOST: z.string().default("/app/calling-live-host.mjs"),
+  // the two pinned files of Teams the worker runs, and the folder whose node_modules has its library: the relay of an
+  // account on another computer has them in its own
+  HOST_BUNDLES: z.string().default("/app/calling"),
+  WRTC_DIR: z.string().default("/app"),
   CALL_AUDIO_URL: z.string().optional(),
   DOMAIN: z.string().optional(),
 });
@@ -54,6 +58,8 @@ export type Config = AgentSettings & PushSettings & {
   env: Record<string, string>;
   nativeCalls: boolean;
   callingHost: string;
+  callingBundles: string;
+  callingLibrary: string;
   callAudioUrl: string;
 };
 
@@ -77,6 +83,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     env: Object.fromEntries(Object.entries(env).filter((p): p is [string, string] => p[1] !== undefined)),
     nativeCalls: e.NATIVE_CALLS === "1",
     callingHost: e.CALLING_HOST,
+    callingBundles: e.HOST_BUNDLES,
+    callingLibrary: e.WRTC_DIR,
     callAudioUrl: e.CALL_AUDIO_URL ?? `wss://${e.DOMAIN}/api/call/audio/socket?a=${e.ACCOUNT}`,
     ...pushSettings(e),
     desktop:

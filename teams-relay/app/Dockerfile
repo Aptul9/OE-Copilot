@@ -21,7 +21,7 @@ RUN mkdir -p /agent/node_modules/better-sqlite3/prebuilds \
 # Native calling worker and its exact reviewed vendor artifacts. No package install scripts.
 RUN cp -r node_modules/@roamhq /agent/node_modules/ \
  && cp -r node_modules/opusscript node_modules/ws node_modules/domexception node_modules/webidl-conversions /agent/node_modules/ \
- && cp scripts/calling-live-host.mjs scripts/calling-host-helpers.mjs scripts/calling-audio-bridge.mjs scripts/trouter-live-probe.mjs scripts/trouter-offline-probe.mjs /agent/ \
+ && cp scripts/calling-live-host.mjs scripts/calling-host-helpers.mjs scripts/calling-audio-bridge.mjs scripts/calling-meeting.mjs scripts/calling-meeting-call.mjs scripts/calling-trouter-url.mjs scripts/trouter-live-probe.mjs scripts/trouter-offline-probe.mjs /agent/ \
  && printf '{"private":true}' > /agent/package.json \
  && node scripts/fetch-calling.mjs
 

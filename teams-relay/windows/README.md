@@ -4,7 +4,7 @@ Tray app for a Windows PC that carries the local relay (`../app`), runs it, show
 
 | Folder | Content |
 |---|---|
-| `%LOCALAPPDATA%\Programs\TeamsRelay Windows` | program: the app, `takeover.ps1`, and `relay\` with `node.exe`, `dist\relay.cjs`, its packages, `dist\teamsrelay-light.exe` and `dist\teamsrelay-calling.exe`. An update replaces all of it |
+| `%LOCALAPPDATA%\Programs\TeamsRelay Windows` | program: the app, `takeover.ps1`, and `relay\` with `node.exe`, `dist\relay.cjs`, its packages, `calling\` with the scripts of the worker of the calls, `dist\teamsrelay-light.exe` and `dist\teamsrelay-calling.exe`. An update replaces all of it |
 | data folder | `relay.env` and `state\`: the working folder of the relay. No update touches it |
 | `%LOCALAPPDATA%\TeamsRelayWindows` | `settings.json`, `Logs\relay.log`, downloads, and the data folder `relay\` made at the first start when no other was chosen |
 

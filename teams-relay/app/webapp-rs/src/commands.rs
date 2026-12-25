@@ -3,7 +3,7 @@
 
 use crate::agent::files::Reason;
 use crate::appdb;
-use crate::slotdb::with_slot;
+use crate::slotdb::{with_slot, with_slot_or};
 use crate::state::key;
 use crate::web::{Res, err};
 use serde_json::{Map, Value, json};
@@ -15,7 +15,8 @@ pub fn needs_worker(kind: &str) -> bool {
     matches!(kind, "call" | "answer" | "hangup" | "mute" | "join" | "joinlink")
 }
 
-/// A join has no page to run in: the browser run of a light account (refreshing) is no exemption for it.
+/// A join needs the worker of a light account or the relay of one on another computer: the browser run of a light account
+/// (refreshing) is no exemption for it.
 fn is_join(kind: &str) -> bool {
     matches!(kind, "join" | "joinlink")
 }
@@ -40,23 +41,66 @@ pub fn idle_reason(slot: i64) -> Res<Option<String>> {
 }
 
 /// Why the account cannot send files, None when it can: files go out of the light agent of an account with a sign-in of
-/// its own.
+/// its own, or out of a relay that says it can now.
 pub fn files_refusal(slot: &appdb::Slot) -> Option<Reason> {
     if !slot.shared_account.is_empty() {
         Some(Reason::SharedAccount)
-    } else if slot.light == 0 || slot.relay != 0 {
+    } else if slot.relay != 0 {
+        relay_files(slot.slot)
+    } else if slot.light == 0 {
         Some(Reason::NoLight)
     } else {
         None
     }
 }
 
+/// What the relay of the account says of its files: "1" when it can send them, else why not (SendFiles in
+/// src/local/relay-files.ts). One of before, or with another engine than Node, says nothing.
+fn relay_says(slot: i64) -> String {
+    with_slot_or(slot, |r| Ok(r.raw(key::SEND_FILES)), None).ok().flatten().unwrap_or_default()
+}
+
+fn relay_files(slot: i64) -> Option<Reason> {
+    let said = relay_says(slot);
+    if said == "1" { None } else { Some(Reason::parse(&said).unwrap_or(Reason::NoLight)) }
+}
+
+const RELAY_NO_FILES: &str =
+    "The relay of this account cannot send files now: on its computer it needs the current version, with RELAY_ENGINE=node and Teams signed in.";
+const RELAY_UNSETTLED: &str = "The relay of this account does not know yet whether the tenant controls the session with Defender for Cloud Apps, so it sends no files: its next sign-in says so, within 12 hours or right after relay:login.";
+const RELAY_EDGE: &str = "Files are off on the relay of this account: it signs in with Microsoft Edge, which can protect the session for your company without the relay seeing it. To check, open Teams with this account in Edge on that computer and click the lock icon in the address bar. A suitcase symbol there means the session is protected: leave files off. No suitcase: set RELAY_FILES=1 in relay.env and restart the relay.";
+const RELAY_OFF: &str = "Files are switched off on the computer of this relay (RELAY_FILES=0).";
+
+/// What a refusal of files_refusal tells the sender, one line.
+pub fn files_sentence(slot: &appdb::Slot, why: Reason) -> &'static str {
+    if slot.relay == 0 || why != Reason::NoLight {
+        why.sentence()
+    } else {
+        match relay_says(slot.slot).as_str() {
+            "unsettled" => RELAY_UNSETTLED,
+            "edge" => RELAY_EDGE,
+            "off" => RELAY_OFF,
+            _ => RELAY_NO_FILES,
+        }
+    }
+}
+
+/// The refusal of a file send, before the ones any command has.
+pub fn takes_files(slot: Option<&appdb::Slot>) -> Res<()> {
+    let why = match slot {
+        None => Reason::NoLight.sentence(),
+        Some(s) => match files_refusal(s) {
+            Some(why) => files_sentence(s, why),
+            None => return Ok(()),
+        },
+    };
+    Err(err(409, why))
+}
+
 fn takes_commands(slot: i64, kind: &str) -> Res<()> {
     let s = appdb::slot_row(slot)?;
-    if kind == "sendfile"
-        && let Some(why) = s.as_ref().map_or(Some(Reason::NoLight), files_refusal)
-    {
-        return Err(err(409, why.sentence()));
+    if kind == "sendfile" {
+        takes_files(s.as_ref())?;
     }
     if let Some(why) = idle_reason(slot)? {
         return Err(err(409, why));
@@ -68,7 +112,7 @@ fn takes_commands(slot: i64, kind: &str) -> Res<()> {
         if light && kind == "download" && !s.shared_account.is_empty() {
             return Err(err(409, "A shared account cannot download files."));
         }
-        if needs_worker(kind) && (is_join(kind) || light) && (s.light == 0 || !with_slot(slot, |r| Ok(r.state(key::CALL_AUDIO, json!(0)) == json!(1)))?) {
+        if needs_worker(kind) && (is_join(kind) || light) && ((s.light == 0 && s.relay == 0) || !with_slot(slot, |r| Ok(r.state(key::CALL_AUDIO, json!(0)) == json!(1)))?) {
             return Err(err(409, if is_join(kind) { "This account cannot join meetings." } else { "This Teams account runs without a browser: calls need Always on in Settings" }));
         }
     }
@@ -342,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn sendfile_is_taken_by_a_light_slot_only_and_refused_with_the_sentence_of_its_reason() {
+    fn sendfile_is_taken_by_a_light_slot_or_a_relay_that_says_so_and_refused_with_the_sentence_of_its_reason() {
         let _env = crate::TEST_ENV.lock().unwrap_or_else(|p| p.into_inner());
         let saved = std::env::var_os("APP_DB");
         let dir = crate::agent::testing::temp_dir();
@@ -358,7 +402,19 @@ mod tests {
         appdb::set_light(light, true).expect("light");
         let refusal = |slot: i64| takes_commands(slot, "sendfile").expect_err("refused").to_string();
         assert_eq!(refusal(browser), format!("409 {}", Reason::NoLight.sentence()));
-        assert_eq!(refusal(relay), format!("409 {}", Reason::NoLight.sentence()));
+        // a relay of before, or with another engine, says nothing of its files; one that can not says why
+        crate::relay::create_relay_slot(relay).expect("database");
+        let says = |v: &str| with_slot(relay, |r| Ok(r.conn().execute("INSERT OR REPLACE INTO state(k, v) VALUES(?, ?)", [key::SEND_FILES, v])?)).expect("state");
+        assert_eq!(refusal(relay), format!("409 {RELAY_NO_FILES}"));
+        for (v, sentence) in [("", RELAY_NO_FILES), ("mystery", RELAY_NO_FILES), ("unsettled", RELAY_UNSETTLED), ("edge", RELAY_EDGE), ("off", RELAY_OFF), ("mcas", Reason::Mcas.sentence()), ("no-grant", Reason::NoGrant.sentence())] {
+            says(v);
+            assert_eq!(refusal(relay), format!("409 {sentence}"), "{v}");
+        }
+        says("1");
+        let s = appdb::slot_row(relay).expect("row").expect("slot");
+        assert_eq!(files_refusal(&s), None);
+        // it can, and is not connected
+        assert!(refusal(relay).contains("not connected"));
         assert_eq!(refusal(shared), format!("409 {}", Reason::SharedAccount.sentence()));
         assert!(takes_commands(light, "sendfile").is_ok());
         assert_eq!(refusal(999), format!("409 {}", Reason::NoLight.sentence()));

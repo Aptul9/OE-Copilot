@@ -1,9 +1,11 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { ConfigError, NtfyUrl, parseEnv, VapidSubject } from "@/shared/env";
 import type { AgentSettings } from "@/agent/context";
+import { callingFolder } from "./calling-files";
 
 // Environment of the local relay, from relay.env next to package.json or from the process (pm2). Checked once at
 // start: a wrong value stops the relay with the reason, instead of a failure later on the Teams page.
@@ -47,8 +49,11 @@ const Env = z.object({
   RELAY_ENGINE_DIR: z.string().default(""),
   // set by the tray app (teams-relay/windows), which starts the relay and has the sign-in in its menu
   RELAY_TRAY: z.string().default(""),
-  // Rust engine: 0 leaves the calls to the other devices of the account
+  // Node and Rust engines: 0 leaves the calls to the other devices of the account
   RELAY_CALLS: z.enum(["0", "1"]).default("1"),
+  // Node engine, files of the account through the server joined: "" as the sign-in shows that nothing controls the session,
+  // which Microsoft Edge never shows; 1: the owner looked at that Edge and found no protection; 0: off
+  RELAY_FILES: z.enum(["", "0", "1"]).default(""),
   // Rust engine: seconds between two reads of the chat list
   LIGHT_POLL: z.coerce.number().int().min(15).max(3600).default(15),
 });
@@ -75,11 +80,38 @@ export type Config = AgentSettings & {
   browserArgs: string[];
   headless: boolean;
   engine: { kind: "browser" | "rust" | "node"; bin: string; callingBin: string; calls: boolean; pollSeconds: number };
+  // the worker of the calls of the Node engine, null for the other engines
+  calling: CallingWorker | null;
+  files: { on: boolean; edgeSeen: boolean };
   mail: boolean;
   statusFile: string;
   // the browser for MCP clients: its profile, the folder its screenshots go to, its idle time; null when off
   browser: { profileDir: string; outputDir: string; idleMs: number } | null;
 };
+
+// The worker of the calls next to the relay, in the folders of the repository and of an installed relay alike: its script
+// (calling/ beside dist/, copied there by scripts/bundles.mjs), the folder of the two files of Teams it runs, which the
+// relay fetches (calling-files.ts), the folder whose node_modules has its packages. missing: what is not there of the
+// script and the packages, "" when it can start
+export type CallingWorker = { script: string; bundles: string; library: string; missing: string };
+
+export function callingWorker(dist: string, bundles: string): CallingWorker {
+  const app = path.dirname(dist);
+  const script = path.join(app, "calling", "calling-live-host.mjs");
+  const { resolve } = createRequire(path.join(dist, "relay.cjs"));
+  const folderOf = (name: string) => {
+    try {
+      const found = resolve(name);
+      return found.slice(0, found.lastIndexOf(`${path.sep}node_modules${path.sep}`));
+    } catch {
+      return "";
+    }
+  };
+  // the library brings its binary in a package of its own for each system
+  const packages = ["@roamhq/wrtc", `@roamhq/wrtc-${process.platform}-${process.arch}`, "opusscript", "ws"];
+  const missing = packages.find((p) => !folderOf(p)) ?? (fs.existsSync(script) ? "" : script);
+  return { script, bundles, library: folderOf(packages[0]), missing };
+}
 
 // `cwd` holds relay.env and state/, `dist` the bundle: the same app/ or two folders apart (an installed relay)
 export function loadConfig(env: Record<string, string | undefined> = process.env, cwd = process.cwd(), dist = path.join(cwd, "dist"), platform = process.platform): Config {
@@ -98,6 +130,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const rawStateDir = env.STATE_DIR && env.STATE_DIR.length > 0 ? env.STATE_DIR : undefined;
   const stateDir = path.resolve(cwd, rawStateDir ?? (e.INSTANCE > 0 ? `state-${e.INSTANCE}` : e.STATE_DIR));
   const vapidDir = path.join(stateDir, "vapid");
+  const calling = e.RELAY_ENGINE === "node" ? callingWorker(dist, callingFolder(stateDir)) : null;
   return {
     stateDir,
     profileDir: path.join(stateDir, "profile"),
@@ -118,9 +151,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       kind: e.RELAY_ENGINE,
       bin: path.resolve(cwd, e.RELAY_ENGINE_DIR || dist, "teamsrelay-light.exe"),
       callingBin: path.resolve(cwd, e.RELAY_ENGINE_DIR || dist, "teamsrelay-calling.exe"),
-      calls: e.RELAY_ENGINE !== "node" && e.RELAY_CALLS === "1",
+      calls: e.RELAY_CALLS === "1" && (!calling || (!!server && !calling.missing)),
       pollSeconds: e.LIGHT_POLL,
     },
+    calling,
+    files: { on: e.RELAY_FILES !== "0", edgeSeen: e.RELAY_FILES === "1" },
     mail: !!server && e.RELAY_MAIL === "1",
     statusFile: path.join(stateDir, "status.json"),
     api: {

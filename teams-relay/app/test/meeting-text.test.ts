@@ -114,12 +114,12 @@ const accountBreaks: [string, Partial<typeof linkBase>][] = [
   ["no summary of the account", { account: undefined }],
   ["callJoin false, whatever the call sound", { account: { ...account, callJoin: false, callAudio: true } }],
   ["callJoin missing, whatever the call sound", { account: { ...account, callJoin: undefined, callAudio: true } }],
-  ["a browser account", { account: { ...account, light: false } }],
+  ["a browser account of the server", { account: { ...account, light: false } }],
   ["a stopped account", { account: { ...account, stopped: true } }],
   ["an account checked every N hours", { account: { ...account, checkEvery: 3600 } }],
   ["a check running", { account: { ...account, checking: true } }],
   ["its browser refreshing", { account: { ...account, refreshing: true } }],
-  ["an account on another computer", { account: { ...account, relay: true } }],
+  ["an account on another computer whose relay does not join", { account: { ...account, light: false, relay: true, callJoin: false } }],
   ["a shared Microsoft account", { account: { ...account, shared: "oe" } }],
   ["the stream unavailable", { streamUp: false }],
   ["a call in progress on the account", { calls: [call(2)] }],
@@ -157,6 +157,8 @@ describe("Join on a pasted link", () => {
   it("follows the same account rules and needs no chat and no note", () => {
     expect(linkJoinable(linkBase)).toBe(true);
     expect(linkJoinable({ ...linkBase, calls: [call(3)] })).toBe(true);
+    // an account on another computer, once its relay says it joins
+    expect(linkJoinable({ ...linkBase, account: { ...account, light: false, relay: true } })).toBe(true);
     for (const [why, o] of accountBreaks) expect(linkJoinable({ ...linkBase, ...o }), why).toBe(false);
   });
 });

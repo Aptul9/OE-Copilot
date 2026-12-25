@@ -446,6 +446,30 @@ fn the_server_end_to_end() {
         assert!(text_of(&from("ses_a", answer(&form, "send_hour")).await)["data"]["no_form_until"].is_string());
         assert_eq!(text_of(&from("ses_a", json!({})).await)["data"]["status"], json!("confirmed"));
         assert_eq!(from("ses_b", json!({})).await["resultType"], json!("input_required"));
+        // a time the user types on a second page; the mail waits for a valid one
+        let typed = |form: &Value, time: &str| json!({"requestState": form["requestState"], "inputResponses": {"approval": {"action": "accept", "content": {"time": time}}}});
+        log.lock().unwrap().clear();
+        let form = from("ses_c", json!({})).await;
+        // a time does not answer the page that shows the mail
+        assert_eq!(text_of(&from("ses_c", typed(&form, "8h")).await)["code"], json!("NOT_APPROVED"));
+        let form = from("ses_c", json!({})).await;
+        let ask_time = from("ses_c", answer(&form, "send_time")).await;
+        let props = &ask_time["inputRequests"]["approval"]["params"]["requestedSchema"]["properties"];
+        assert!(props["time"].is_object() && props.get("decision").is_none(), "{ask_time}");
+        let wrong = from("ses_c", typed(&ask_time, "8 hours")).await;
+        assert!(wrong["inputRequests"]["approval"]["params"]["message"].as_str().unwrap().starts_with("\"8 hours\" is not a valid time. Nothing was sent yet."));
+        // nor does a choice answer the page that asks the time
+        assert_eq!(text_of(&from("ses_c", answer(&wrong, "send")).await)["code"], json!("NOT_APPROVED"));
+        assert_eq!(went(&log), 0);
+        assert_eq!(from("ses_c", json!({})).await["resultType"], json!("input_required"));
+        let ok = text_of(&from("ses_c", typed(&wrong, "8h")).await);
+        assert_eq!((ok["data"]["status"].clone(), went(&log)), (json!("confirmed"), 1), "{ok}");
+        let until: jiff::Timestamp = ok["data"]["no_form_until"].as_str().unwrap().parse().unwrap();
+        let left = until.as_second() - jiff::Timestamp::now().as_second();
+        assert!((28700..=28800).contains(&left), "{left}");
+        assert_eq!(text_of(&from("ses_c", typed(&wrong, "8h")).await)["code"], json!("APPROVAL_USED"));
+        assert_eq!(text_of(&from("ses_c", json!({})).await)["data"]["status"], json!("confirmed"));
+        assert_eq!(from("ses_b", json!({})).await["resultType"], json!("input_required"));
         assert_eq!(ask(port, "email_send", &mail_args, forms(), json!({})).await["resultType"], json!("input_required"));
         // chat messages go at once, from any client, with their receipt
         let old = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "chat_send", "arguments": chat_args}}).to_string();

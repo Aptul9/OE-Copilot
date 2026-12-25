@@ -4,7 +4,8 @@
 //! user and repeats the call with the answer. The mail is first saved as a draft, the form shows that draft as the mailbox
 //! holds it, and the yes sends that same draft: what was read is what goes. A client that cannot show a form sends
 //! nothing. `requestState` carries, signed, what the yes is for: the tool, its arguments, the draft and its content. It
-//! works once. In the form the user can also let the same OpenCode session send for an hour without asking. Chat messages
+//! works once. In the form the user can also let the same OpenCode session send without asking, for an hour or for a time typed on a
+//! second page. Chat messages
 //! go without a form.
 //!
 //! The receipt is the server's own check of the sent message, so the caller has no reason to read it back.
@@ -23,8 +24,9 @@ use std::time::Duration;
 const TTL_S: i64 = 12 * 3600;
 /// The form's name in inputRequests and inputResponses.
 const FORM: &str = "approval";
-/// How long "do not ask again" lasts.
+/// How long "do not ask again" lasts, and the longest time the user can type.
 const FREE_S: i64 = 3600;
+const FREE_MAX_S: i64 = 7 * 86400;
 /// Waits before each look in Sent: Outlook files a sent message there a moment after it takes it.
 const LOOKS_MS: [u64; 6] = [300, 700, 1500, 2500, 4000, 6000];
 const DONE: &str = "Sent and checked by the server. Do not read it back.";
@@ -47,11 +49,11 @@ impl Approvals {
         used.insert(nonce.to_string(), expires).is_none()
     }
 
-    fn free(&self, session: &str) {
+    fn free(&self, session: &str, seconds: i64) {
         let now = now_s();
         let mut free = self.free.lock().expect("approvals");
         free.retain(|_, e| *e > now);
-        free.insert(session.to_string(), now + FREE_S);
+        free.insert(session.to_string(), now + seconds);
     }
 
     /// Until when this session sends without asking, None when it asks.
@@ -121,6 +123,16 @@ pub fn gated(name: &str, x: &Args) -> bool {
     }
 }
 
+/// `30m`, `8h`, `1d`: a whole number and one unit, up to 7 days. None for anything else.
+fn duration(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (n, unit) = [("m", 60), ("h", 3600), ("d", 86400)].into_iter().find_map(|(u, s)| Some((text.strip_suffix(u)?, s)))?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse::<i64>().ok()?.checked_mul(unit).filter(|s| (1..=FREE_MAX_S).contains(s))
+}
+
 /// The client declared form elicitation in this request (an empty object means forms only).
 fn can_ask(params: &Value) -> bool {
     let caps = params.pointer("/_meta").and_then(|m| m.get("io.modelcontextprotocol/clientCapabilities"));
@@ -152,6 +164,8 @@ struct State {
     /// the draft was saved by this call, so a no deletes it
     made: bool,
     shown: String,
+    /// the page that asks for how long, after the one that shows the mail
+    time: bool,
     nonce: String,
     expires: i64,
 }
@@ -170,6 +184,7 @@ fn open_state(raw: &str, name: &str, args: &str) -> Result<State> {
         draft: r.ctx("draft").and_then(Value::as_str).map(String::from),
         made: truthy_opt(r.ctx("made")),
         shown: r.ctx_str("shown").unwrap_or_default(),
+        time: truthy_opt(r.ctx("time")),
         nonce: r.ctx_str("nonce").unwrap_or_default(),
         expires,
     })
@@ -194,8 +209,10 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
     if let (Some(st), Some(answer)) = (&state, answer) {
         // an accept is not enough: a client may accept a form nobody filled in
         let accepted = answer.get("action").and_then(Value::as_str) == Some("accept");
-        let decision = answer.pointer("/content/decision").and_then(Value::as_str).filter(|_| accepted);
-        if !matches!(decision, Some("send" | "send_hour")) {
+        let field = |k: &str| answer.get("content").and_then(|c| c.get(k)).and_then(Value::as_str).filter(|_| accepted);
+        // each page answers its own question only
+        let (decision, time) = if st.time { (None, field("time")) } else { (field("decision"), None) };
+        if !matches!(decision, Some("send" | "send_hour")) && !(decision == Some("send_time") && session.is_some()) && time.is_none() {
             if let (true, Some(d)) = (st.made, &st.draft) {
                 let _ = c.email(&a, "draft_delete", &draft_args(&a, d)).await;
             }
@@ -205,8 +222,17 @@ async fn step(c: &Communication, name: &str, x: &Args, params: &Value, modern: b
         let draft = c.draft_shown(&a, &handle).await?;
         if draft.digest() == st.shown {
             take(c, st)?;
-            if let (Some("send_hour"), Some(id)) = (decision, session) {
-                c.approvals.free(id);
+            let seconds = match (decision, time) {
+                (Some("send_hour"), _) => Some(FREE_S),
+                (Some("send_time"), _) => return Ok(Step::Ask(time_form(name, &args, &draft, None, (&handle, st.made)))),
+                (_, Some(t)) => match duration(t) {
+                    None => return Ok(Step::Ask(time_form(name, &args, &draft, Some(t), (&handle, st.made)))),
+                    seconds => seconds,
+                },
+                _ => None,
+            };
+            if let (Some(seconds), Some(id)) = (seconds, session) {
+                c.approvals.free(id, seconds);
             }
             return Ok(Step::Done(wrap(&a, mail(c, &a, &handle, &draft, session).await?)));
         }
@@ -257,8 +283,34 @@ fn wrap(a: &Account, data: Value) -> Value {
 }
 
 /// One field only: OpenChamber gives each field its own page and does not go past an empty one, optional or not.
-/// The hour is offered only to a client that says which session it is.
-fn form(name: &str, args: &str, message: &str, hour: bool, (handle, made, shown): (&str, bool, String)) -> Value {
+/// Sending without asking is offered only to a client that says which session it is.
+fn form(name: &str, args: &str, message: &str, free: bool, draft: (&str, bool, String)) -> Value {
+    let mut choices = vec![json!({"const": "send", "title": "Send this email"})];
+    if free {
+        choices.push(json!({"const": "send_hour", "title": "Send, and do not ask again in this chat for 1 hour"}));
+        choices.push(json!({"const": "send_time", "title": "Send, and do not ask again for a time I choose (next page)"}));
+    }
+    choices.push(json!({"const": "refuse", "title": "Do not send"}));
+    let field = json!({"type": "string", "title": "Goes out only if you choose to send it", "description": literal_markdown(message), "oneOf": choices});
+    page(name, args, message, ("decision", field), draft)
+}
+
+/// The page after "a time I choose". The mail has not gone yet: it goes with a valid time.
+fn time_form(name: &str, args: &str, d: &Draft, wrong: Option<&str>, (handle, made): (&str, bool)) -> Value {
+    let mut out = vec![];
+    if let Some(w) = wrong {
+        out.push(format!("\"{}\" is not a valid time. Nothing was sent yet.\n", w.trim().chars().take(40).collect::<String>()));
+    }
+    out.push("Type a number and a unit, nothing else: 30m, 8h, 1d. At most 7d.".into());
+    out.push("The email goes when you submit. Cancel sends nothing.".into());
+    out.push(format!("\nTo: {}\nSubject: {}", joined(&d.to), d.subject));
+    let message = out.join("\n");
+    let field =
+        json!({"type": "string", "title": "For how long should this chat send without asking?", "description": literal_markdown(&message), "minLength": 1});
+    page(name, args, &message, ("time", field), (handle, made, d.digest()))
+}
+
+fn page(name: &str, args: &str, message: &str, (key, field): (&str, Value), (handle, made, shown): (&str, bool, String)) -> Value {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).expect("random nonce");
     let mut ctx = Obj::new();
@@ -268,11 +320,7 @@ fn form(name: &str, args: &str, message: &str, hour: bool, (handle, made, shown)
     ctx.insert("draft".into(), json!(handle));
     ctx.insert("made".into(), json!(made));
     ctx.insert("shown".into(), json!(shown));
-    let mut choices = vec![json!({"const": "send", "title": "Send this email"})];
-    if hour {
-        choices.push(json!({"const": "send_hour", "title": "Send, and do not ask again in this chat for 1 hour"}));
-    }
-    choices.push(json!({"const": "refuse", "title": "Do not send"}));
+    ctx.insert("time".into(), json!(key == "time"));
     json!({
         "resultType": "input_required",
         "inputRequests": {FORM: {"method": "elicitation/create", "params": {
@@ -280,10 +328,8 @@ fn form(name: &str, args: &str, message: &str, hour: bool, (handle, made, shown)
             "message": message,
             "requestedSchema": {
                 "type": "object",
-                "properties": {
-                    "decision": {"type": "string", "title": "Goes out only if you choose to send it", "description": literal_markdown(message), "oneOf": choices},
-                },
-                "required": ["decision"],
+                "properties": {key: field},
+                "required": [key],
             },
         }}},
         "requestState": resource_id("", FORM, name, ctx),
@@ -513,7 +559,7 @@ mod tests {
         let a = Approvals::default();
         let now = now_s();
         assert_eq!(a.free_until(Some("s1"), now), None);
-        a.free("s1");
+        a.free("s1", FREE_S);
         assert!(a.free_until(Some("s1"), now).is_some());
         assert_eq!(a.free_until(Some("s2"), now), None);
         assert_eq!(a.free_until(None, now), None);
@@ -522,7 +568,17 @@ mod tests {
         let choices = |hour| {
             form("email_send", "a", "m", hour, ("d", true, "x".into()))["inputRequests"]["approval"]["params"]["requestedSchema"]["properties"]["decision"]["oneOf"].as_array().unwrap().len()
         };
-        assert_eq!((choices(true), choices(false)), (3, 2));
+        assert_eq!((choices(true), choices(false)), (4, 2));
+    }
+
+    #[test]
+    fn times_the_user_types() {
+        for (t, s) in [("30m", 1800), ("4h", 14400), ("8h", 28800), (" 1d ", 86400), ("7d", 604800), ("168h", 604800)] {
+            assert_eq!(duration(t), Some(s), "{t}");
+        }
+        for t in ["", "h", "8", "8 h", "8H", "8hours", "8h please", "-1h", "+1h", "1.5h", "0h", "8d", "169h", "1w", "1d4h", "99999999999999999999d", "è"] {
+            assert_eq!(duration(t), None, "{t}");
+        }
     }
 
     #[test]

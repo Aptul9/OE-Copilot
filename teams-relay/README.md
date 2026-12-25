@@ -60,6 +60,20 @@ npm run relay:login             # sign in once
 npm run relay                   # start
 ```
 
+### Rust engine (Windows)
+
+`RELAY_ENGINE=rust` in `relay.env`: the engine of `app/webapp-rs` reads Teams and runs the commands and the calls, with no Teams window. The browser of the relay only renews the Microsoft sign-in, headless, half a day before it ends. Default `browser`; both work on the same `STATE_DIR`, one at a time.
+
+```powershell
+cd app/webapp-rs                # CMake on PATH, CMAKE_POLICY_VERSION_MINIMUM=3.5
+cargo build --release --locked --bin teamsrelay-light --bin teamsrelay-calling
+```
+
+- Copy both `.exe` from `target/release` to `app/dist`, or name their folder in `RELAY_ENGINE_DIR`.
+- `npm run relay:login` works while the relay runs: it stops its engine, waits for the sign-in and goes on with it.
+- `RELAY_CALLS=0` leaves the calls to the other devices of the account. `LIGHT_POLL`: seconds between two reads of the chat list.
+- `STATE_DIR/status.json` says what the relay is doing, with either engine: `state` is `connected`, `connecting`, `signin`, `offline` or `failed`. It is written again at least every 30 s and removed when the relay stops.
+
 ## Fleet (optional, multi-host)
 
 ```bash

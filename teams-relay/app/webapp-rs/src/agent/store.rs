@@ -200,6 +200,13 @@ impl Store {
         tx.commit()
     }
 
+    /// Your message `mid` was seen by the other person of the chat.
+    pub fn mark_seen(&self, chat: &str, mid: &str) {
+        let sql =
+            "UPDATE chat_messages SET extra=json_set(CASE WHEN COALESCE(extra, '')='' THEN '{}' ELSE extra END, '$.status', 'Seen') WHERE chat=? AND mid=?";
+        let _ = self.c.execute(sql, [chat, mid]);
+    }
+
     /// Messages of a chat as saved, the rich fields spread.
     pub fn messages(&self, chat: &str) -> Vec<MessageRow> {
         let Ok(mut st) = self.c.prepare("SELECT mid, author, text, mine, reacts, extra FROM chat_messages WHERE chat=? ORDER BY idx") else { return vec![] };
@@ -272,7 +279,12 @@ impl Store {
 
     #[cfg(test)]
     pub fn enqueue(&self, kind: &str, arg1: &str, arg2: &str) -> i64 {
-        self.c.execute("INSERT INTO commands(ts, type, arg1, arg2, key) VALUES(?,?,?,?,NULL)", params![now_s(), kind, arg1, arg2]).expect("queued");
+        self.enqueue_at(kind, arg1, arg2, now_s())
+    }
+
+    #[cfg(test)]
+    pub fn enqueue_at(&self, kind: &str, arg1: &str, arg2: &str, ts: i64) -> i64 {
+        self.c.execute("INSERT INTO commands(ts, type, arg1, arg2, key) VALUES(?,?,?,?,NULL)", params![ts, kind, arg1, arg2]).expect("queued");
         self.c.last_insert_rowid()
     }
 

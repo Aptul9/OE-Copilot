@@ -432,6 +432,135 @@ fn sends_through_chatsvc_to_the_conversation_of_the_chat_and_tags_people_with_th
     });
 }
 
+#[test]
+fn a_relay_edits_its_own_messages_with_people_tagged_and_tags_nobody_it_does_not_find() {
+    run(async {
+        let w = World::new(&[("LOCAL_RELAY", "1")]);
+        *w.chats.borrow_mut() = vec![one_to_one("19:anna@unq.gbl.spaces", "anna", "hello", 1, true)];
+        read_list(&w.l).await;
+        w.on(chatsvc(json!([])));
+        // the author of a message, asked before it is edited
+        w.on(|s| {
+            let from = if s.url.ends_with("/messages/100") { ME } else { "anna" };
+            (s.method == "GET" && !s.url.contains("/messages?") && s.url.contains("/messages/"))
+                .then(|| response(200, &[], &json!({ "from": format!("https://teams.microsoft.com/v1/users/ME/contacts/{}", mri(from)) }).to_string()))
+        });
+        let status = |id| w.l.store.command_status(id);
+        let puts = || w.net.requests().into_iter().filter(|s| s.method == "PUT" && s.url.contains("/messages/")).collect::<Vec<_>>();
+        let args = |mid: &str, who: &str| json!({ "mid": mid, "parts": [{ "text": "hi " }, { "mention": who }] }).to_string();
+
+        let id = w.l.store.enqueue("editmentions", "Person anna", &args("100", "Person anna"));
+        w.commands().await;
+        assert_eq!(status(id).as_deref(), Some("done"));
+        assert!(puts()[0].url.ends_with("/messages/100"));
+        assert_eq!(puts()[0].json()["content"], r#"<p>hi <span itemtype="http://schema.skype.com/Mention" itemscope="" itemid="0">Person anna</span></p>"#);
+        assert!(puts()[0].json()["properties"]["mentions"].as_str().expect("mentions").contains(&mri("anna")));
+
+        // somebody else's message, a person who is not in the chat: nothing goes
+        let other = w.l.store.enqueue("editmentions", "Person anna", &args("200", "Person anna"));
+        let nobody = w.l.store.enqueue("editmentions", "Person anna", &args("100", "Nobody Here"));
+        let send = w.l.store.enqueue("sendmentions", "Person anna", &json!({ "parts": [{ "mention": "Nobody Here" }] }).to_string());
+        w.commands().await;
+        assert_eq!([status(other), status(nobody), status(send)].map(|s| s.unwrap_or_default()), ["failed", "failed", "failed"]);
+        assert_eq!(puts().len(), 1);
+        assert!(!w.net.requests().iter().any(|s| s.method == "POST" && s.url.contains("/api/chatsvc/")));
+
+        // the id of what was sent, as the browser agent keeps it
+        let sent = w.l.store.enqueue("send", "Person anna", "ok");
+        w.commands().await;
+        assert_eq!(w.l.store.get_state(&crate::state::cmd_result_key(sent)), r#"{"mid":"1793700000000"}"#);
+        settle().await;
+    });
+}
+
+#[test]
+fn a_relay_says_why_a_call_or_a_download_failed_and_places_no_old_call() {
+    run(async {
+        let w = World::new(&[("LOCAL_RELAY", "1")]);
+        let result = |id| w.l.store.get_state(&crate::state::cmd_result_key(id));
+        let late = w.l.store.enqueue_at("call", "Person anna", "", now_s() - 30);
+        let unknown = w.l.store.enqueue("call", "Person anna", "");
+        let elsewhere = w.l.store.enqueue("download", "https://contoso.example/x", r#"{"name":"x"}"#);
+        w.commands().await;
+        assert_eq!(result(late), r#"{"reason":"late"}"#);
+        assert_eq!(result(unknown), r#"{"reason":"no-call"}"#);
+        assert_eq!(result(elsewhere), r#"{"reason":"not-sharepoint"}"#);
+        assert_eq!([late, unknown, elsewhere].map(|id| w.l.store.command_status(id).unwrap_or_default()), ["failed", "failed", "failed"]);
+
+        // an account of the server keeps no reason, and downloads nothing
+        let w = World::new(&[]);
+        let id = w.l.store.enqueue("download", "https://contoso.sharepoint.com/x", r#"{"name":"x"}"#);
+        w.commands().await;
+        assert_eq!((w.l.store.command_status(id).as_deref(), w.l.store.get_state(&crate::state::cmd_result_key(id)).as_str()), (Some("failed"), ""));
+    });
+}
+
+#[test]
+fn a_relay_saves_the_first_chats_before_anyone_opens_them_and_marks_none_read() {
+    run(async {
+        let w = World::new(&[("LOCAL_RELAY", "1")]);
+        *w.chats.borrow_mut() = ["anna", "bruno", "carla"].iter().map(|p| one_to_one(&format!("19:{p}@unq.gbl.spaces"), p, "hello", 1, false)).collect();
+        read_list(&w.l).await;
+        w.on(chatsvc(json!([{ "id": "1", "messagetype": "Text", "imdisplayname": "Anna", "from": "x", "content": "hello" }])));
+        let mut tried = HashSet::new();
+        prefetch_chats(&w.l, &mut tried).await;
+        assert_eq!(tried.len(), 2);
+        for _ in 0..3 {
+            prefetch_chats(&w.l, &mut tried).await;
+        }
+        assert_eq!(w.l.store.messages("Person carla").len(), 1);
+        assert_eq!(w.requests("/messages?view").iter().filter(|s| !s.url.contains("48%3A")).count(), 3);
+        assert!(w.requests("consumptionhorizon").is_empty());
+    });
+}
+
+#[test]
+fn a_relay_shows_who_read_your_last_messages_of_the_chat_on_screen() {
+    run(async {
+        let w = World::new(&[("LOCAL_RELAY", "1")]);
+        let group = json!({ "id": "19:g@thread.v2", "title": "Team", "members": [{ "mri": mri(ME) }, { "mri": mri("anna") }, { "mri": mri("marco") }], "lastMessage": { "id": "1", "content": "x", "originalArrivalTime": iso(1) } });
+        *w.chats.borrow_mut() = vec![one_to_one("19:anna@unq.gbl.spaces", "anna", "hello", 1, true), group];
+        read_list(&w.l).await;
+        let from_me = |id: &str| json!({ "id": id, "messagetype": "Text", "imdisplayname": "Me", "from": mri(ME), "content": "hello" });
+        w.on(chatsvc(json!([from_me("100"), from_me("200"), from_me("300")])));
+        w.on(|s| {
+            let mark = |who: &str, at: &str| json!({ "id": mri(who), "consumptionhorizon": format!("{at};{at};1") });
+            s.url
+                .ends_with("/consumptionhorizons")
+                .then(|| response(200, &[], &json!({ "consumptionhorizons": [mark(ME, "300"), mark("anna", "250"), mark("marco", "100")] }).to_string()))
+        });
+        let shown = |chat: &str| {
+            w.l.store.set_state(key::ACTIVE_CHAT, chat);
+            crate::agent::run::mark_viewing(&w.l.store, chat, 0);
+        };
+        // nothing on screen: nothing asked
+        read_receipts(&w.l).await.expect("receipts");
+        assert!(w.requests("/consumptionhorizons").is_empty());
+
+        shown("Person anna");
+        save_chat(&w.l, "Person anna").await.expect("saved");
+        read_receipts(&w.l).await.expect("receipts");
+        let status = || w.l.store.messages("Person anna").iter().map(|m| m["status"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+        assert_eq!(status(), ["Sent", "Seen", "Sent"]);
+        save_chat(&w.l, "Person anna").await.expect("saved");
+        assert_eq!(status(), ["Sent", "Seen", "Sent"], "the next read keeps it");
+
+        shown("Team");
+        save_chat(&w.l, "Team").await.expect("saved");
+        read_receipts(&w.l).await.expect("receipts");
+        save_chat(&w.l, "Team").await.expect("saved");
+        let read_by: Vec<Value> = w.l.store.messages("Team").iter().map(|m| m["readby"].clone()).collect();
+        assert_eq!(
+            read_by,
+            [
+                json!({ "label": "Read by 2 of 2", "names": ["Person anna", "Person marco"] }),
+                json!({ "label": "Read by 1 of 2", "names": ["Person anna"] }),
+                json!({ "label": "Read by 0 of 2", "names": [] }),
+            ]
+        );
+    });
+}
+
 fn call(id: i64, minutes_ago: i64, caller: &str, read: bool) -> Value {
     json!({ "activity": { "activityId": id, "activityType": "call", "activitySubtype": "missedCall", "activityTimestamp": iso(minutes_ago), "sourceUserImDisplayName": caller }, "read": read })
 }
@@ -479,6 +608,18 @@ async fn worker(w: &World) -> Rc<Handle> {
     w.on(|s| s.url.contains("/authsvc/").then(|| response(200, &[], r#"{"tokens":{"skypeToken":"test"},"regionGtms":{}}"#)));
     sync_native_calls(&w.l, true).await.expect("calls");
     w.workers.borrow().last().expect("worker").2.clone()
+}
+
+#[test]
+fn the_calling_worker_of_a_relay_takes_its_sound_to_the_server_with_the_token_of_the_relay() {
+    run(async {
+        let url = "wss://relay.example/api/call/audio/socket";
+        let w = World::new(&[("LOCAL_RELAY", "1"), ("NATIVE_CALLS", "1"), ("CALL_AUDIO_URL", url), ("CALL_AUDIO_TOKEN", "relay-token")]);
+        worker(&w).await;
+        let env = w.workers.borrow()[0].1.clone();
+        assert_eq!((env["CALL_AUDIO_URL"].as_str(), env.contains_key("CALL_AUDIO_TOKEN")), (url, false));
+        assert_eq!(std::fs::read_to_string(&env["CALL_AUDIO_TOKEN_FILE"]).expect("token"), "relay-token");
+    });
 }
 
 #[test]
@@ -752,6 +893,43 @@ fn asks_for_the_browser_for_a_missing_session_or_an_mcas_form_keeping_the_token(
         renew_sign_in(&w.l, &mut Renewed::default()).await.expect("renewed");
         assert!(w.requests("/authorize").is_empty());
         assert_eq!(w.l.sign_in().browser, Some(true));
+    });
+}
+
+#[test]
+fn a_relay_leaves_the_sign_in_to_its_parent_and_takes_a_new_token_as_it_comes() {
+    run(async {
+        let w = World::new(&[("LOCAL_RELAY", "1"), ("ALERT_SIGN_IN", "Run npm run relay:login on test-pc")]);
+        let file = w.l.config.light_token_file.clone();
+        let token = |refresh: &str, expires_on: i64| {
+            StoredToken { refresh_token: refresh.into(), client_id: "client".into(), tenant_id: "tenant".into(), region: "emea".into(), expires_on }.save(&file)
+        };
+        // one hour left and a session saved: an account of the server would ask Microsoft with its cookies
+        let first = now_s() + 3600;
+        token("old", first).expect("token");
+        std::fs::write(w.dir.join("session.json"), r#"{"userAgent":"ua","loginHint":"me@example.com","cookies":[]}"#).expect("session");
+        let mut renewed = Renewed::default();
+        renew_sign_in(&w.l, &mut renewed).await.expect("taken");
+        let s = w.l.sign_in();
+        assert_eq!((s.expires_on as i64, s.refused, s.browser, s.session), (first, false, None, None));
+        w.l.token.access_token(IC3).await.expect("access token");
+
+        // refused meanwhile: the health says so, the slot goes on
+        refused(&w.l, &Fail::SignedOut("refresh token refused".into()));
+        w.l.due_list.set(i64::MAX);
+        renew_sign_in(&w.l, &mut renewed).await.expect("nothing new");
+        assert!(w.l.sign_in().refused && w.l.due_list.get() == i64::MAX);
+        w.l.store.set_state(key::LOGIN_WATCH, &json!({ "since": now_s() - SIGN_IN_AFTER, "alerted": false }).to_string());
+        write_health(&w.l).await;
+        assert_eq!(w.notify.of("alert"), [("Teams signed out".into(), "Run npm run relay:login on test-pc: no messages until then.".into(), String::new())]);
+
+        // the parent wrote a new sign-in: the list is read at once, with an access token of the new one
+        token("new", first + 86_400).expect("token");
+        renew_sign_in(&w.l, &mut renewed).await.expect("taken");
+        assert_eq!((w.l.sign_in().expires_on as i64, w.l.sign_in().refused, w.l.due_list.get()), (first + 86_400, false, 0));
+        assert!(read_list(&w.l).await && !w.l.signed_out.get());
+        assert!(w.requests("/oauth2/v2.0/token").iter().any(|s| s.text().contains("refresh_token=new")));
+        assert_eq!(login_requests(&w), 0);
     });
 }
 

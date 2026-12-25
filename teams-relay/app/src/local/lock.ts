@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { log } from "@/agent/log";
 
 // One process at a time on the browser profile, the relay or the sign-in: Chrome would hand a second launch over to
@@ -68,6 +69,32 @@ function stale(h: Holder | null, touched: number, now = Date.now()): string {
   if (now - touched > STALE_MS) return "not kept up to date";
   if (h.mode === "login" && now - since > LOGIN_TIMEOUT_MS + 5 * 60_000) return "sign-in over";
   return "";
+}
+
+// The lock of the sign-in. The relay on the Rust engine has no window to sign in and holds the profile all the same:
+// `ask` leaves it a note, it stops its engine and lets go (loginAsked), and it takes the lock back after the sign-in.
+export async function acquireLoginLock(file: string, ask: boolean, waitMs = 60_000): Promise<() => void> {
+  if (!ask) return acquireLock(file, "login");
+  const note = `${file}.login`;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(note, String(process.pid));
+  try {
+    for (const end = Date.now() + waitMs; ; await wait(200)) {
+      try {
+        return acquireLock(file, "login");
+      } catch (e) {
+        if (!(e instanceof LockError) || e.heldBy !== "relay" || Date.now() >= end) throw e;
+      }
+    }
+  } finally {
+    fs.rmSync(note, { force: true });
+  }
+}
+
+// Whether a sign-in waits for the lock; a note its process left behind counts for nothing
+export function loginAsked(file: string): boolean {
+  const pid = Number(read(`${file}.login`) ?? 0);
+  return pid > 0 && alive(pid);
 }
 
 // Returns the release function. `beatMs`: how often the time of the lock moves on while it is held.

@@ -4,7 +4,7 @@
 use super::api::{Api, Person, TeamsAuth};
 use super::calls::{NativeCalls, Spawn};
 use super::chatsvc::ChatSvc;
-use super::commands::{Lane, Reads, mark_read, run_light_commands, save_chat};
+use super::commands::{Lane, Reads, mark_read, people_of, prefetch_chats, run_light_commands, save_chat};
 use super::config::Config;
 use super::detector::Detector;
 use super::host::Abort;
@@ -32,6 +32,10 @@ const SIGN_IN_AFTER: i64 = 30 * 60;
 const RENEW_BEFORE_MS: i64 = 10 * 60_000;
 const HEALTH_EVERY_MS: i64 = 10_000;
 const VIEWING_EVERY_MS: i64 = 5_000;
+const PREFETCH_EVERY_MS: i64 = 3_000;
+const RECEIPTS_EVERY_MS: i64 = 15_000;
+/// Your last messages of a chat whose readers are looked for.
+const RECEIPTS_RECENT: usize = 5;
 const PRESENCE_EVERY_MS: i64 = 4 * 60_000;
 /// Chats whose messages are read for a name, in one read of the list.
 const AUTHOR_READS: usize = 3;
@@ -237,6 +241,10 @@ pub struct Renewed {
     pub retry_at: i64,
 }
 
+fn until_text(expires_on: i64) -> String {
+    jiff::Timestamp::from_second(expires_on).map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default()
+}
+
 /// Captured sessions renew over HTTP; the others keep their access tokens until the refresh token ends.
 pub async fn renew_sign_in(l: &Light, renewed: &mut Renewed) -> R<()> {
     let previous = l.sign_in();
@@ -244,6 +252,19 @@ pub async fn renew_sign_in(l: &Light, renewed: &mut Renewed) -> R<()> {
     if l.token.broker_backed() {
         if previous.broker != Some(true) {
             l.set_sign_in(&LightSignIn { at: now_s() as f64, expires_on: 0.0, refused: false, broker: Some(true), ..Default::default() });
+        } else if previous.refused && !l.signed_out.get() {
+            l.set_sign_in(&LightSignIn { refused: false, ..previous });
+        }
+        return Ok(());
+    }
+    // a relay on its owner's computer: its parent signs in ahead of the end and writes the file, taken here as it is
+    if l.config.relay {
+        let Some(expires_on) = l.token.stored().map(|s| s.expires_on) else { return Ok(()) };
+        if previous.expires_on != expires_on as f64 {
+            l.token.renew_all();
+            l.due_list.set(0);
+            l.set_sign_in(&LightSignIn { at: now_s() as f64, expires_on: expires_on as f64, ..Default::default() });
+            info("light", "sign-in of the relay taken", &[("until", until_text(expires_on).into())]);
         } else if previous.refused && !l.signed_out.get() {
             l.set_sign_in(&LightSignIn { refused: false, ..previous });
         }
@@ -279,8 +300,7 @@ pub async fn renew_sign_in(l: &Light, renewed: &mut Renewed) -> R<()> {
             let mcas = (previous.mcas == Some(true)).then_some(true);
             l.set_sign_in(&LightSignIn { at, expires_on: fresh.expires_on as f64, refused: false, session: Some(true), browser: None, mcas, broker: None });
             if previous.expires_on != fresh.expires_on as f64 {
-                let until = jiff::Timestamp::from_second(fresh.expires_on).map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default();
-                info("light", "Microsoft session renewed without browser", &[("until", until.into())]);
+                info("light", "Microsoft session renewed without browser", &[("until", until_text(fresh.expires_on).into())]);
             }
             Ok(())
         };
@@ -653,7 +673,9 @@ async fn write_health(l: &Light) {
     match push {
         Some("problem") => {
             warn("SESSION", "light account signed out: alert pushed", &[]);
-            l.notifier.alert("Teams signed out", "Microsoft requires sign-in: open this account's remote desktop and sign in again.").await;
+            let relay = format!("{}: no messages until then.", l.config.alert_sign_in);
+            let body = if l.config.relay { &relay } else { "Microsoft requires sign-in: open this account's remote desktop and sign in again." };
+            l.notifier.alert("Teams signed out", body).await;
         }
         Some(_) => {
             l.notifier.alert("Teams back", "Signed in again: messages are relayed.").await;
@@ -673,6 +695,33 @@ async fn read_viewing(l: &Rc<Light>) {
     {
         refused(l, &e);
     }
+}
+
+/// Who read your last messages of the chat the app shows, for a relay (its browser agent reads it from the page): the
+/// last one the other person of a 1:1 chat read is "Seen", in a group each says "Read by 2 of 5" and who.
+async fn read_receipts(l: &Rc<Light>) -> R<()> {
+    let chat = l.store.get_state(key::ACTIVE_CHAT);
+    let Some(id) = l.list.borrow().ids.get(&chat).cloned().filter(|id| !id.starts_with("48:") && in_app(&l.store, &chat)) else { return Ok(()) };
+    let mine = l.store.own_recent_message_ids(&chat, RECEIPTS_RECENT);
+    let Some(people) = people_of(l, &chat).await?.filter(|_| !mine.is_empty()) else { return Ok(()) };
+    let marks: HashMap<String, i64> = l.chatsvc.read_marks(&l.http, &l.auth().await?, &id).await?.into_iter().collect();
+    let read = |mri: &str, mid: &str| mid.parse().is_ok_and(|sent: i64| marks.get(mri).is_some_and(|at| *at >= sent));
+    if id.ends_with("@unq.gbl.spaces") {
+        let last = mine.iter().filter(|mid| people.iter().any(|(_, mri)| read(mri, mid))).max_by_key(|mid| mid.parse::<i64>().unwrap_or(0));
+        if let Some(mid) = last {
+            l.store.mark_seen(&chat, mid);
+        }
+        return Ok(());
+    }
+    let known = l.store.read_by_of(&chat);
+    for mid in mine {
+        let names: Vec<String> = people.iter().filter(|(_, mri)| read(mri, &mid)).map(|(name, _)| name.clone()).collect();
+        let label = format!("Read by {} of {}", names.len(), people.len());
+        if known.get(&mid).is_none_or(|(before, _)| *before != label) {
+            l.store.save_read_by(&mid, &chat, &label, &names);
+        }
+    }
+    Ok(())
 }
 
 fn app_of(token: &str) -> String {
@@ -771,6 +820,16 @@ async fn round(l: &Rc<Light>, t: &mut Timers, renewed: &mut Renewed, reads: &Rea
         t.viewing = now + VIEWING_EVERY_MS;
         read_viewing(l).await;
     }
+    if l.config.relay && now >= t.receipts {
+        t.receipts = now + RECEIPTS_EVERY_MS;
+        if let Err(e) = read_receipts(l).await {
+            warn("readby", &text_of(&e), &[]);
+        }
+    }
+    if l.config.relay && now >= t.prefetch && !l.store.has_pending_commands() {
+        t.prefetch = now + PREFETCH_EVERY_MS;
+        prefetch_chats(l, &mut t.prefetched).await;
+    }
     if now >= t.health {
         t.health = now + HEALTH_EVERY_MS;
         write_health(l).await;
@@ -785,6 +844,9 @@ struct Timers {
     renewal: i64,
     presence: i64,
     calls: i64,
+    receipts: i64,
+    prefetch: i64,
+    prefetched: HashSet<String>,
 }
 
 /// The slot until `abort` (none: for good).
@@ -807,7 +869,7 @@ pub async fn run_light(l: Rc<Light>, abort: Abort) {
     }
     let reads = Rc::new(reads(&l));
     let mut renewed = Renewed::default();
-    let mut t = Timers { health: 0, viewing: 0, renewal: 0, presence: 0, calls: now_ms() + 5_000 };
+    let mut t = Timers { health: 0, viewing: 0, renewal: 0, presence: 0, calls: now_ms() + 5_000, receipts: 0, prefetch: 0, prefetched: HashSet::new() };
     // call controls have their own lane: a chat-list read or message command must not hold an answer or hang-up
     if native {
         l.store.interrupted_commands();

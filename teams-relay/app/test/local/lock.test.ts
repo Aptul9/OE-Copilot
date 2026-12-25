@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { acquireLock, LockError } from "@/local/lock";
+import { acquireLock, acquireLoginLock, LockError, loginAsked } from "@/local/lock";
 import { tempDir } from "../helpers";
 
 const lockIn = () => path.join(tempDir(), "state", "relay.lock");
@@ -30,6 +30,37 @@ function refusal(file: string, mode: "relay" | "login" = "relay"): LockError | n
     return e as LockError;
   }
 }
+
+describe("sign-in while the relay on the Rust engine runs", () => {
+  it("asks that relay for the profile and takes the lock once it let go", async () => {
+    const file = lockIn();
+    leftBy(file, { mode: "relay" });
+    expect(loginAsked(file)).toBe(false);
+    const login = acquireLoginLock(file, true);
+    await vi.waitFor(() => expect(loginAsked(file)).toBe(true));
+    // the relay: engine stopped, lock released
+    fs.rmSync(file);
+    const release = await login;
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ mode: "login" });
+    expect(loginAsked(file)).toBe(false);
+    release();
+  });
+
+  it("gives up when the relay does not let go, and never asks the one on its browser", async () => {
+    const file = lockIn();
+    leftBy(file, { mode: "relay" });
+    await expect(acquireLoginLock(file, true, 300)).rejects.toThrow(/relay is running/);
+    expect(loginAsked(file)).toBe(false);
+    await expect(acquireLoginLock(file, false)).rejects.toThrow(/relay is running/);
+  });
+
+  it("does not wait for a sign-in that is gone", () => {
+    const file = lockIn();
+    leftBy(file, {});
+    fs.writeFileSync(`${file}.login`, String(deadPid()));
+    expect(loginAsked(file)).toBe(false);
+  });
+});
 
 describe("profile lock", () => {
   it("names its holder and goes away on release", () => {

@@ -12,6 +12,8 @@ use std::rc::Rc;
 
 /// Seconds a command may wait for the agent: older ones end as failed without touching Teams.
 pub const COMMAND_MAX_AGE: i64 = 120;
+/// Seconds after its tap a relay no longer places a call (src/agent/commands/call.ts): its computer may have slept.
+const CALL_MAX_AGE: i64 = 25;
 
 /// The commands a light account cannot run: they need the Teams page.
 const LIGHT_UNSUPPORTED: [&str; 5] = ["download", "call", "answer", "hangup", "mute"];
@@ -134,6 +136,20 @@ pub async fn mark_read(l: &Rc<Light>, chat: &str) {
     }
 }
 
+/// The messages of the first chats of the list that have none saved, two at a time, as the browser agent of a relay
+/// does (prefetchChats): its API answers with them before anyone opened the chat. `tried`: the chats asked already.
+pub async fn prefetch_chats(l: &Rc<Light>, tried: &mut std::collections::HashSet<String>) {
+    let new = |c: &super::store::ChatEntry| !tried.contains(&c.name) && l.store.messages(&c.name).is_empty();
+    let chats: Vec<String> = l.store.chats().into_iter().take(20).filter(new).take(2).map(|c| c.name).collect();
+    for chat in chats {
+        // a chat not in the list read yet is asked again
+        if l.list.borrow().ids.contains_key(&chat) {
+            let _ = save_chat(l, &chat).await;
+            tried.insert(chat);
+        }
+    }
+}
+
 /// After an action on a message: the chat stays the one in use, its messages saved again, the list read soon.
 async fn after(l: &Rc<Light>, chat: &str, ok: bool, since: i64) -> &'static str {
     mark_viewing(&l.store, chat, since);
@@ -148,6 +164,17 @@ fn open_failed(l: &Light, id: i64, reason: &str) -> &'static str {
     "failed"
 }
 
+/// A command of a relay that failed, with why; the slots of the server keep no reason.
+fn failed_for(l: &Light, id: i64, reason: &str) -> &'static str {
+    if l.config.relay { open_failed(l, id, reason) } else { "failed" }
+}
+
+/// The people a message tags are all in the chat. A relay sends nothing otherwise, as its browser agent does; a slot of
+/// the server sends the name as text.
+fn taggable(l: &Light, parts: &[Part], people: &[(String, String)]) -> bool {
+    !l.config.relay || parts.iter().all(|p| !matches!(p, Part::Mention(n) if !people.iter().any(|x| x.0 == *n)))
+}
+
 /// The conversation of the chat and the token for chatsvc, or None.
 async fn target(l: &Rc<Light>, chat: &str) -> R<Option<(String, super::api::TeamsAuth)>> {
     let Some(id) = l.list.borrow().ids.get(chat).cloned() else { return Ok(None) };
@@ -155,7 +182,7 @@ async fn target(l: &Rc<Light>, chat: &str) -> R<Option<(String, super::api::Team
 }
 
 /// The other people of the chat, named: name and mri.
-async fn people_of(l: &Rc<Light>, chat: &str) -> R<Option<Vec<(String, String)>>> {
+pub async fn people_of(l: &Rc<Light>, chat: &str) -> R<Option<Vec<(String, String)>>> {
     let Some(id) = l.list.borrow().ids.get(chat).cloned() else { return Ok(None) };
     let mris = l.list.borrow().members.get(&id).cloned().unwrap_or_default();
     let missing: Vec<String> = mris.iter().filter(|m| !l.people.borrow().contains_key(*m)).cloned().collect();
@@ -180,6 +207,7 @@ async fn handle(l: &Rc<Light>, reads: &Reads, cmd: &PendingCommand) -> R<Option<
     let calls = l.calls.borrow().clone();
     let a = args(&cmd.arg2);
     Ok(Some(match cmd.kind.as_str() {
+        "call" if l.config.relay && ts != 0 && now_s() - ts >= CALL_MAX_AGE => failed_for(l, cmd.id, "late"),
         "call" => {
             let thread = l.list.borrow().ids.get(chat).cloned();
             let mine = format!("8:orgid:{}", l.me.borrow().0);
@@ -192,7 +220,7 @@ async fn handle(l: &Rc<Light>, reads: &Reads, cmd: &PendingCommand) -> R<Option<
                     args.insert("thread".into(), json!(t));
                     args.insert("peer".into(), json!(p[0]));
                     args.insert("name".into(), json!(chat));
-                    done(c.command("call", args).await)
+                    if c.command("call", args).await { "done" } else { failed_for(l, cmd.id, "no-call") }
                 }
                 _ => {
                     let n = peers.map_or(0, |p| p.len());
@@ -201,7 +229,17 @@ async fn handle(l: &Rc<Light>, reads: &Reads, cmd: &PendingCommand) -> R<Option<
                         "outgoing peer unavailable",
                         &[("worker", calls.is_some().into()), ("thread", thread.is_some().into()), ("peers", n.into())],
                     );
-                    "failed"
+                    failed_for(
+                        l,
+                        cmd.id,
+                        if calls.is_none() {
+                            "no-call"
+                        } else if thread.is_none() {
+                            "not-listed"
+                        } else {
+                            "not-one"
+                        },
+                    )
                 }
             }
         }
@@ -243,11 +281,14 @@ async fn handle(l: &Rc<Light>, reads: &Reads, cmd: &PendingCommand) -> R<Option<
         "send" => {
             let t = target(l, chat).await?;
             let body = js_trim(&cmd.arg2).to_string();
-            let ok = match (&t, body.is_empty()) {
-                (Some((id, auth)), false) => l.chatsvc.send_text(&l.http, auth, id, &body).await?.is_some(),
-                _ => false,
+            let sent = match (&t, body.is_empty()) {
+                (Some((id, auth)), false) => l.chatsvc.send_text(&l.http, auth, id, &body).await?,
+                _ => None,
             };
-            after(l, chat, ok, ts).await
+            if let Some(mid) = sent.as_ref().filter(|_| l.config.relay) {
+                l.store.set_state(&cmd_result_key(cmd.id), &crate::js::stringify(&json!({ "mid": mid })));
+            }
+            after(l, chat, sent.is_some(), ts).await
         }
         "reply" | "edit" => {
             let (mid, body) = (text(&a, "mid"), js_trim(&text(&a, "text")).to_string());
@@ -328,7 +369,7 @@ async fn handle(l: &Rc<Light>, reads: &Reads, cmd: &PendingCommand) -> R<Option<
             let t = target(l, chat).await?;
             let people = people_of(l, chat).await?;
             let ok = match (&t, &people) {
-                (Some((id, auth)), Some(people)) => {
+                (Some((id, auth)), Some(people)) if taggable(l, &parts, people) => {
                     let mri_of = |name: &str| people.iter().find(|p| p.0 == name).map(|p| p.1.clone());
                     l.chatsvc.send_mentions(&l.http, auth, id, &parts, &mri_of).await?.is_some()
                 }
@@ -336,9 +377,35 @@ async fn handle(l: &Rc<Light>, reads: &Reads, cmd: &PendingCommand) -> R<Option<
             };
             after(l, chat, ok, ts).await
         }
+        // {mid, parts}, own messages only: queued by the API of a relay for an edit that tags people
+        "editmentions" => {
+            let (mid, parts) = (text(&a, "mid"), parts(&a));
+            let t = target(l, chat).await?;
+            let people = people_of(l, chat).await?;
+            let ok = match (&t, &people) {
+                (Some((id, auth)), Some(people)) if !mid.is_empty() && taggable(l, &parts, people) && l.chatsvc.is_own(&l.http, auth, id, &mid).await => {
+                    let mri_of = |name: &str| people.iter().find(|p| p.0 == name).map(|p| p.1.clone());
+                    l.chatsvc.edit_mentions(&l.http, auth, id, &mid, &parts, &mri_of).await?
+                }
+                _ => false,
+            };
+            after(l, chat, ok, ts).await
+        }
+        // arg1 the SharePoint address, arg2 {name}: the name of the file for the app goes in cmd_result
+        "download" if l.config.relay => match l.media.download(&l.config.files_dir, &l.token, chat, &text(&a, "name")).await {
+            Ok(f) => {
+                l.store.set_state(&cmd_result_key(cmd.id), &crate::js::stringify(&json!({ "f": f })));
+                "done"
+            }
+            Err(why) => failed_for(l, cmd.id, why),
+        },
         "activity" => done((reads.activity)().await),
         "resync" => {
             (reads.list)().await;
+            let active = l.store.get_state(key::ACTIVE_CHAT);
+            if l.config.relay && !active.is_empty() {
+                let _ = save_chat(l, &active).await;
+            }
             "done"
         }
         // the outcome goes as a push: it also shows that notifications reach the phone

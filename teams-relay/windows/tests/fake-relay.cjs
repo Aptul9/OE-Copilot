@@ -1,6 +1,6 @@
 // Stands in for app/dist/relay.cjs in tools/smoke.ps1: same lock file, status.json and stop as the relay, no Teams. What it
 // reports comes from control.json in the data folder, read four times a second:
-//   state, detail, account, busy   what goes in status.json        silent   writes no status.json
+//   state, detail, account, busy, mail   what goes in status.json        silent   writes no status.json
 //   exit                     exits with this code            deaf     ignores the request to stop
 //   login                    exit code of "relay.cjs login"
 const fs = require("node:fs");
@@ -65,7 +65,7 @@ if (process.argv[2] === "login") {
     fs.utimesSync(lock, new Date(), new Date());
     if (c.silent) return;
     const file = path.join(state, "status.json");
-    const status = { v: 1, state: c.state ?? "connecting", detail: c.detail ?? "", account: c.account ?? "", engine: process.env.RELAY_ENGINE ?? "rust", busy: c.busy === true, pid: process.pid, build: "fake", at: new Date().toISOString(), lastSync: null, tokenUntil: null };
+    const status = { v: 1, state: c.state ?? "connecting", detail: c.detail ?? "", account: c.account ?? "", engine: process.env.RELAY_ENGINE ?? "rust", busy: c.busy === true, pid: process.pid, build: "fake", at: new Date().toISOString(), lastSync: null, tokenUntil: null, ...(c.mail && { mail: c.mail }) };
     fs.writeFileSync(`${file}.tmp`, JSON.stringify(status));
     try {
       fs.renameSync(`${file}.tmp`, file);

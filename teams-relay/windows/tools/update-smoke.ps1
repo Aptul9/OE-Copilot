@@ -56,7 +56,9 @@ try{
     $hangs=New-Package 'hangs' 3 $RelayDir 'System.Threading.Thread.Sleep(-1); return 0;'
     $relay=New-Package 'relay' 4 "$work\relay-broken"
     $good=New-Package 'good' 5 $RelayDir
-    $p=Start-Process "$work\package-first\TeamsRelay-Windows-x64-Setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/MERGETASKS="!startup"',"/DATADIR=`"$data`"","/DATAFOLDER=`"$folder`"" -Wait -PassThru
+    $p=Start-Process "$work\package-first\TeamsRelay-Windows-x64-Setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/MERGETASKS="!startup"',"/DATADIR=`"$data`"","/DATAFOLDER=`"$folder`"" -PassThru
+    $null=$p.Handle
+    if(-not $p.WaitForExit(180000)){throw 'Setup still running.'}
     if($p.ExitCode -ne 0){throw "Setup exit $($p.ExitCode)."}
     if((Version) -ne $first){throw "Installed $(Version)."}
     $results.installed=$first;$results.published="$ends (ends), $hangs (hangs), $relay (broken relay), $good (good)"

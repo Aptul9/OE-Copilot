@@ -84,18 +84,24 @@ $iconSettings='HKCU:\Control Panel\NotifyIconSettings'
 function Icon-Entries{Get-ChildItem $iconSettings -ErrorAction SilentlyContinue|Where-Object{(Get-ItemProperty $_.PSPath).ExecutablePath -like "*$(Split-Path $work -Leaf)*"}}
 
 try{
-    # 1. nothing configured: the app makes its own data folder, with push keys and a token that is not logged
+    # 1. nothing set up: no relay and no data folder until the setup (tools/test-setup.ps1), which opens by itself only once
     $app=Start-App
-    Wait-Test 'own data folder' {(Read-Log) -match 'tray: data_folder_set_up'}|Out-Null
-    Expect-Title 'Connecting'
-    $made="$data\relay"
-    $token=(Get-Content "$made\state\token" -Raw).Trim()
-    if(-not (Test-Path "$made\relay.env") -or -not (Test-Path "$made\state\vapid\private_key.pem") -or $token.Length -lt 24){throw 'Data folder incomplete.'}
-    if((Read-Log).Contains($token)){throw 'The API token is in the log.'}
-    $results.ownDataFolder='relay.env, push keys and token made, token not logged'
+    $window=Wait-Test 'setup window' {[Smoke.Native]::Windows($app.Id,'WindowsForms10')|Where-Object{[Smoke.Native]::IsWindowVisible($_)}|Select-Object -First 1}
+    [void][Smoke.Native]::PostMessage($window,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
+    Wait-Test 'setup window closed' {-not [Smoke.Native]::IsWindowVisible($window)}|Out-Null
     Use-Menu 'Exit'|Out-Null
     if(-not $app.WaitForExit(10000)){throw 'App did not exit.'}
-    @{DataFolder="$folder gone"}|ConvertTo-Json|Set-Content "$data\settings.json"
+    $app=Start-App
+    Expect-Title 'Not set up yet'
+    Start-Sleep 3
+    if([Smoke.Native]::Windows($app.Id,'WindowsForms10')|Where-Object{[Smoke.Native]::IsWindowVisible($_)}){throw 'The setup opened by itself again.'}
+    $menu=Use-Menu
+    if($menu[1].name -ne 'Choose Set up... from this menu' -or -not ($menu|Where-Object name -eq 'Set up...').enabled -or ($menu|Where-Object name -eq 'Sign in...').enabled){throw "Menu before the setup: $($menu.name -join ' | ')"}
+    if((Test-Path "$data\relay") -or (Read-Log) -match 'relay_started'){throw 'Started before the setup.'}
+    $results.notSetUp="setup opened once by itself, then: $($menu[1].name)"
+    Use-Menu 'Exit'|Out-Null
+    if(-not $app.WaitForExit(10000)){throw 'App did not exit.'}
+    @{DataFolder="$folder gone";SetupShown=$true}|ConvertTo-Json|Set-Content "$data\settings.json"
     $app=Start-App
     Expect-Title 'Relay cannot start'
     $menu=Use-Menu
@@ -103,7 +109,7 @@ try{
     $results.noDataFolder=$menu[1].name -replace ': .*'
     Use-Menu 'Exit'|Out-Null
     if(-not $app.WaitForExit(10000)){throw 'App did not exit.'}
-    @{DataFolder=$folder}|ConvertTo-Json|Set-Content "$data\settings.json"
+    @{DataFolder=$folder;SetupShown=$true}|ConvertTo-Json|Set-Content "$data\settings.json"
     # 2. every state the relay can report
     Set-Relay @{state='connecting'}
     $app=Start-App
@@ -134,6 +140,18 @@ try{
     $results.menu=@($menu|ForEach-Object{$_.name+$(if(-not $_.enabled){' (off)'})})
     # no data folder, sign-in, failed: one each
     if($results.balloons -ne 3){throw "$($results.balloons) balloons."}
+
+    # the mail: a line of its own, and one balloon when it alone wants a sign-in
+    Set-Relay @{state='connected';account='name@example.com';mail='ok'}
+    Expect-Title 'Connected: name*'
+    Start-Sleep 1
+    $menu=Use-Menu
+    if($menu[1].name -ne 'Mail: connected' -or $menu[1].enabled){throw "Mail line: $($menu.name -join ' | ')"}
+    Set-Relay @{state='connected';account='name@example.com';mail='signin'}
+    Wait-Test 'mail sign-in told' {(Read-Log) -match 'tray: notice Mail: sign in needed'}|Out-Null
+    $menu=Use-Menu
+    if($menu[0].name -ne 'Connected: name@example.com' -or $menu[1].name -ne 'Mail: sign in needed'){throw "Mail line: $($menu.name -join ' | ')"}
+    $results.mail='Mail: connected, Mail: sign in needed'
 
     # a call: no update from the menu, which says why
     Set-Relay @{state='connected';busy=$true}

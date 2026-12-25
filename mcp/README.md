@@ -10,6 +10,7 @@ Rust (`src/`), since 2026-11-14. It replaces the TypeScript server, kept in `ts/
 MCP client --HTTPS, Bearer MCP_HTTP_TOKEN--> TeamsRelay Caddy --> communication-mcp:8190/mcp
   communication-mcp --> agent:8180 (OE Copilot: token broker, Gmail and Google Chat API) --> Outlook REST, Google
   communication-mcp --> webapp:8090/mcp (TeamsRelay, its MCP_TOKEN) --> Teams
+  communication-mcp --> webapp:8090/api/mail (the same) --> relay on a PC --> Outlook REST, with the sign-in of that PC
   communication-mcp --> https://<workspace>.slack.com/api (session from /slackcli/workspaces.json) --> Slack
 ```
 
@@ -27,6 +28,7 @@ Skills: the guides in `src/skills/<name>/SKILL.md` (`accounts`, `mail-sweep`, `s
 | `GET`, `DELETE /mcp` | 405 `Method not allowed.`: no sessions |
 | `GET /healthz` | `{"ok":true}`, no auth, no backend call |
 | `/everflow/*` | Read-only routes for Everflow, `Authorization: Bearer <EVERFLOW_TOKEN>`; see "Everflow" |
+| `POST /relay/calendar` | One calendar read of a mailbox on a relay, for the OE Copilot agent: `Authorization: Bearer <OUTLOOK_MCP_BROKER_KEY>`, body and answer as its `/api/communication/read`, paths under `me/calendars` and `me/calendarview`. From the container network only: 404 with `X-Forwarded-For` |
 | `GET /files/<ticket>` | One attachment through a download link (see "Download links"): no bearer, same `Host` and `Origin` rules as `/mcp`. 404 unknown link, 410 expired, 400 `{code, message}` for a tool error, 502 provider failure |
 
 | Variable | Default | Meaning |
@@ -81,7 +83,18 @@ Everflow reads every source it takes from this host through five routes, with on
 | `GET /everflow/teams/attachment?slot=<n>&chat=<name>&mid=<id>&index=<n>` | `slot` and `mid` digits, `chat` as saved (1 to 400 characters), `index` 1 to 1000: the images of the message first, then its files, as `get_attachment`. Anything else: 400 before any call | TeamsRelay `GET /api/everflow/attachment` with its `MCP_TOKEN`. 200: the bytes, with `content-type` and `content-disposition` (`inline; filename*=UTF-8''<name>`). 404 (no such account, message or index), 409 (cannot be given now: account without a browser, download still queued, image not saved yet) and 413 (over 20 MB): the relay's `{"error"}`. Any other status or no answer = 502 `{"error"}`; above 20 MiB = 507 |
 | `GET /everflow/calls?from=<iso>&to=<iso>` | Both ISO date-times, 1 to 64 characters; missing: 400 before any call. The calendar checks the range (at most 31 days) | The calendar gateway's `GET /api/chiamate-preparate?da=&a=` with `OUTLOOK_MCP_BROKER_KEY`: the calls flagged with "Prepara call", `{"completo", "chiamate": [...]}`, body unchanged on 200; any other status or no answer = 502 `{"error"}` |
 
+A mailbox on a relay (below) is in the agent's list and answered in its place, in the same shape, so Everflow needs its address in `accounts` and nothing else. Its reads run together, 25 seconds at most, apart from the agent's. PC off: status `errore` in the list, 503 on a read; sign-in ended: 409. Everflow then marks that mailbox failed, reads the others and goes back to where it was once the PC answers.
+
 An answer above 64 MiB stops the call with 507 `{"error":"answer too large"}` (Everflow: `<source>.result-limit`), never a cut body. A backend that is off (no Teams, no Slack, no agent, no calendar address) answers 404 on its route.
+
+### Mailboxes on a relay
+
+`src/relayed.rs`. A mailbox whose Microsoft sign-in works only on a PC with a Teams relay (`teams-relay/README.md`, "Mail through the relay") is an `outlook:<address>` account like the others: `Outlook::request` is the one place that chooses between the token broker and the relay, so every mail tool, the form, receipts, scheduled mail, attachments, download links and calendar reads work on it. No setting: the address and token of TeamsRelay are those of the Teams tools.
+
+- A mailbox the OE Copilot agent lists, with a working sign-in or not, is never taken from a relay. While the agent has never answered since the start, no relayed mailbox is served.
+- `status` in `communication_accounts`: `ok`, `offline`, `signin`, `failed`, with `message`. The list is kept 5 seconds.
+- `MAILBOX_OFFLINE` (PC off, not connected, or TeamsRelay down) and `MAILBOX_SIGN_IN`: Outlook was not asked. A connection lost with a request open is `PROVIDER_ERROR`, outcome unknown.
+- A scheduled mail due while the PC is off goes if it is back within the hour, as after any outage.
 
 ## Unified contract
 
@@ -133,4 +146,6 @@ Slack: the calls slackcli 0.19.1 made, from the same workspace store (browser se
 
 ## Checks
 
-`scripts/check.sh mcp` runs `cargo test --locked` (unit tests, and `tests/server.rs`: the whole server over HTTP against fake broker, Outlook, agent, TeamsRelay and Slack) and the TypeScript suite in `ts/`; `--docker` builds the image. Cargo in a Linux Rust image or WSL: the Windows GNU toolchain has no C compiler for ring.
+`scripts/check.sh mcp` runs `cargo test --locked` (unit tests, and `tests/server.rs`: the whole server over HTTP against fake broker, Outlook, agent, TeamsRelay and Slack; `tests/relayed.rs`: the mailboxes on a relay) and the TypeScript suite in `ts/`; `--docker` builds the image. Cargo in a Linux Rust image or WSL: the Windows GNU toolchain has no C compiler for ring.
+
+`scripts/relay-mail-e2e/run.mjs` runs the mail of a relay end to end on a Windows PC with WSL: the real relay, web app, MCP and calendar agent, a fake Microsoft, Everflow's own mail source as reader.

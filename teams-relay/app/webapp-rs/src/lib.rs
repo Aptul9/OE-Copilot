@@ -16,6 +16,7 @@ pub mod everid_form;
 pub mod hubs;
 pub mod js;
 pub mod light;
+pub mod mailhub;
 pub mod mcp;
 pub mod pages;
 pub mod push;

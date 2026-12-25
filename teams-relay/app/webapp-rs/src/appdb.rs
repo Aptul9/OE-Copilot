@@ -141,6 +141,8 @@ pub fn migrate(c: &Connection) -> rusqlite::Result<()> {
         ("shared_account", "TEXT NOT NULL DEFAULT ''"),
         ("shared_region", "TEXT NOT NULL DEFAULT ''"),
         ("refresh_failures", "INTEGER NOT NULL DEFAULT 0"),
+        // the mailbox the relay of the account serves (mailhub.rs), "" until it names one
+        ("mailbox", "TEXT NOT NULL DEFAULT ''"),
     ] {
         if !columns.iter().any(|x| x == column) {
             c.execute_batch(&format!("ALTER TABLE teams_accounts ADD COLUMN {column} {decl}"))?;
@@ -387,8 +389,38 @@ pub fn browser_actions_of(slot: i64, limit: i64) -> Res<Vec<Value>> {
     })
 }
 
+/// A new token also lets the relay name its mailbox again.
 pub fn set_relay_token(slot: i64, digest: &str) -> Res<()> {
-    run("UPDATE teams_accounts SET relay_token=? WHERE slot=?", params![digest, slot]).map(drop)
+    run("UPDATE teams_accounts SET relay_token=?, mailbox='' WHERE slot=?", params![digest, slot]).map(drop)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Claim {
+    Mine,
+    /// the account serves another mailbox
+    Another,
+    /// another account serves this one
+    Taken,
+}
+
+/// The mailbox `address` (lowercase) for the relay of `slot`: the first one it names stays.
+pub fn claim_mailbox(slot: i64, address: &str) -> Res<Claim> {
+    with(|c| {
+        if c.query_row("SELECT 1 FROM teams_accounts WHERE mailbox=? AND slot<>?", params![address, slot], |_| Ok(())).optional()?.is_some() {
+            return Ok(Claim::Taken);
+        }
+        let mine = c.execute("UPDATE teams_accounts SET mailbox=?1 WHERE slot=?2 AND relay_token<>'' AND mailbox IN ('', ?1)", params![address, slot])?;
+        Ok(if mine == 1 { Claim::Mine } else { Claim::Another })
+    })
+}
+
+/// Slot and mailbox of the accounts of `user` whose relay serves one, without the stopped ones.
+pub fn relay_mailboxes(user: &str) -> Res<Vec<(i64, String)>> {
+    with(|c| {
+        c.prepare("SELECT slot, mailbox FROM teams_accounts WHERE owner_id=? AND stopped=0 AND relay_token<>'' AND mailbox<>'' ORDER BY slot")?
+            .query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    })
 }
 
 /// The account whose relay holds the token of this digest: slot, added, owner.

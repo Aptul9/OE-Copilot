@@ -25,6 +25,8 @@ services:
       # la chiave stretta di TeamsRelay (agente-rs/agente/src/server.rs, chiave_teams): l'elenco degli account condivisi e i token della chat,
       # niente altro; vuota, TeamsRelay non entra
       - TEAMS_BROKER_KEY=${TEAMS_BROKER_KEY:-}
+      # il servizio di comunicazione (mcp/compose.yml), per le caselle di tipo "rele" di fonti.json (agente-rs/agente/src/rele.rs)
+      - RELE_URL=${RELE_URL:-http://communication-mcp:8190}
     volumes:
       - ./agent/fonti.json:/app/fonti.json:ro
       - ./stato:/stato

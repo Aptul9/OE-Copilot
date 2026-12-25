@@ -7,6 +7,7 @@ use communication_mcp::gateway::Gateway;
 use communication_mcp::http::{App, MIN_TOKEN, hosts_from_env, serve};
 use communication_mcp::outlook::Outlook;
 use communication_mcp::pacing::Pacing;
+use communication_mcp::relayed::Relayed;
 use communication_mcp::schedule::{self, Schedule};
 use communication_mcp::slack::Slack;
 use communication_mcp::teams::Teams;
@@ -76,6 +77,8 @@ async fn run() {
             None
         }
     };
+    let mut outlook = Outlook::new(tokens);
+    outlook.relayed = teams.as_ref().map(|t| Relayed::new(t, Gateway::from_broker(&broker, &key).unwrap_or_else(|e| fail(&e.to_string()))));
     let slack = env("SLACK_WORKSPACES").map(|p| Slack::new(&p));
     let calls = match Calls::new(env("OUTLOOK_MCP_CALENDAR_URL").as_deref(), &key) {
         Ok(c) => Some(c),
@@ -93,7 +96,7 @@ async fn run() {
         None => Schedule::default(),
     };
     let comm =
-        Communication { outlook: Outlook::new(tokens), google: Some(google), teams, slack, pacing: Pacing::default(), approvals: Default::default(), schedule };
+        Communication { outlook, google: Some(google), teams, slack, pacing: Pacing::default(), approvals: Default::default(), schedule };
     let app = Arc::new(App { comm, token, hosts, everflow, calls });
     let bind = env("BIND_HOST").unwrap_or_else(|| "127.0.0.1".into());
     let port = port();

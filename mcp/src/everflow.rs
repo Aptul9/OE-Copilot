@@ -5,16 +5,20 @@
 //!   GET  /everflow/teams?since=<ms>&max_rows=<n>               -> the TeamsRelay answer of /api/everflow/saved
 //!   GET  /everflow/teams/attachment?slot&chat&mid&index        -> the bytes of /api/everflow/attachment
 //!   GET  /everflow/calls?from=<iso>&to=<iso>                   -> the calendar answer of /api/chiamate-preparate
+//! The mailboxes a Teams relay serves (relayed.rs) are answered here in the agent's place, in its shape.
 //! Statuses and bodies of the agent and Slack pass through per request; anything else answers like /mcp: 421 for a
 //! Host outside MCP_HTTP_HOSTS, 403 with Origin, 401 without the token, 404 when EVERFLOW_TOKEN or the backend is off.
 
+use crate::gateway::Gateway;
 use crate::http::{App, Body, MAX_BODY, bearer_matches, empty, header, json};
+use crate::relayed::Mailbox;
 use crate::slack::Lookup;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::{Request, Response};
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// The agent endpoints Everflow reads: the accounts without a body, the reads with one.
@@ -127,19 +131,111 @@ async fn agent(app: &App, v: Map<String, Value>) -> Response<Body> {
         }
         calls.push((path.to_string(), body));
     }
+    // the mailboxes a relay serves: next to the agent's in the list, and read all at once, apart from it, so one whose
+    // computer is slow costs the others nothing
+    let relayed = app.comm.outlook.relayed.as_ref();
+    let mailboxes = match relayed {
+        Some(r) => r.mailboxes().await.unwrap_or_default(),
+        None => vec![],
+    };
+    let theirs = |path: &str, body: &Option<Value>| {
+        let account = body.as_ref().filter(|_| path == AGENT_POST[0])?.get("account")?.as_str()?;
+        mailboxes.iter().find(|m| m.address.eq_ignore_ascii_case(account))
+    };
+    let reads = calls.iter().enumerate().filter_map(|(i, (path, body))| {
+        let (r, m, b) = (relayed?, theirs(path, body)?, body.as_ref()?);
+        Some(async move { (i, r.read(m, b).await) })
+    });
+    let skip = |path: &str, body: &Option<Value>| theirs(path, body).is_some();
+    let (read, agent) = tokio::join!(futures_util::future::join_all(reads), agent_calls(gateway, &calls, &skip));
+    let mut read: HashMap<usize, (u16, String)> = read.into_iter().collect();
+    let agent = match agent {
+        Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let mut total: usize = agent.iter().flatten().map(|(_, t)| t.len()).sum();
+    let mut out = vec![];
+    for (i, a) in agent.into_iter().enumerate() {
+        out.push(match a {
+            Some((200, text)) if calls[i].0 == AGENT_GET && !mailboxes.is_empty() => (200, with_relayed(text, &mailboxes)),
+            Some(a) => a,
+            None => {
+                let (status, text) = read.remove(&i).unwrap_or((502, String::new()));
+                total += text.len();
+                if total > MAX_ANSWER {
+                    total -= text.len();
+                    (502, json!({ "errore": "risposta troppo grande" }).to_string())
+                } else {
+                    (status, text)
+                }
+            }
+        });
+    }
+    answer(out)
+}
+
+/// The agent's list with the mailboxes of the relays after its own, in its shape: "errore" for one not readable now.
+fn with_relayed(text: String, mailboxes: &[Mailbox]) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return text };
+    let Some(list) = v.get_mut("accounts").and_then(Value::as_array_mut) else { return text };
+    list.extend(mailboxes.iter().map(|m| json!({"upn": m.address, "status": if m.status == "ok" { "ok" } else { "errore" }, "message": m.message})));
+    crate::js::stringify(&v)
+}
+
+/// The requests of the agent in order, None at the place of one that is not its own.
+async fn agent_calls(gateway: &Gateway, calls: &[(String, Option<Value>)], skip: &dyn Fn(&str, &Option<Value>) -> bool) -> Result<Vec<Option<(u16, String)>>, Box<Response<Body>>> {
     let mut out = vec![];
     let mut total = 0usize;
-    for (path, body) in &calls {
+    for (path, body) in calls {
+        if skip(path, body) {
+            out.push(None);
+            continue;
+        }
         let (status, text) = match gateway.raw(path, body.as_ref(), MAX_ANSWER - total).await {
             Ok(r) => r,
-            Err(crate::Error::Comm { code: "TOO_LARGE", .. }) => return too_large(),
+            Err(crate::Error::Comm { code: "TOO_LARGE", .. }) => return Err(Box::new(too_large())),
             Err(crate::Error::Comm { code: "INTERRUPTED", .. }) => (502, json!({ "errore": "OE Copilot agent answer interrupted" }).to_string()),
             Err(_) => (502, json!({ "errore": "OE Copilot agent unreachable" }).to_string()),
         };
         total += text.len();
-        out.push((status, text));
+        out.push(Some((status, text)));
     }
-    answer(out)
+    Ok(out)
+}
+
+/// POST /relay/calendar, for the OE Copilot agent with its own key: one calendar read of a mailbox a relay serves, in the
+/// shape of its /api/communication/read. Not for the public name: TeamsRelay's Caddy names its client.
+pub async fn calendar(app: &App, req: Request<Incoming>) -> Response<Body> {
+    let Some(r) = app.comm.outlook.relayed.as_ref() else { return empty(404, &[]) };
+    if ["origin", "x-forwarded-for", "x-forwarded-host", "forwarded"].iter().any(|h| req.headers().contains_key(*h)) {
+        return empty(404, &[]);
+    }
+    if !bearer_matches(header(&req, "authorization"), r.agent_key()) {
+        return empty(401, &[("WWW-Authenticate", "Bearer realm=\"relay\"")]);
+    }
+    if req.method() != hyper::Method::POST {
+        return empty(405, &[("Allow", "POST")]);
+    }
+    let v = match read(req).await {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let refuse = |status: u16, why: &str| json(status, &json!({ "errore": why }), &[]);
+    let path = v.get("path").and_then(Value::as_str).unwrap_or("").to_lowercase();
+    if !["me/calendars", "me/calendarview"].iter().any(|p| path.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))) {
+        return refuse(400, "path non è una lettura di calendario ammessa");
+    }
+    let m = match r.find(v.get("account").and_then(Value::as_str).unwrap_or("")).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return refuse(404, "casella non trovata"),
+        Err(_) => return refuse(502, "TeamsRelay non raggiungibile"),
+    };
+    let (status, text) = r.read(&m, &Value::Object(v)).await;
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(http_body_util::Full::new(bytes::Bytes::from(text)).boxed_unsync())
+        .expect("response")
 }
 
 async fn slack(app: &App, v: Map<String, Value>) -> Response<Body> {

@@ -18,12 +18,12 @@ function New-FakeRelay([string]$Output,[string]$Script=''){
 }
 
 # A data folder as a relay in use has it. The lines for the real relay keep it on this machine and without a window: Teams
-# at an address that refuses, headless Chrome and the engine behind a proxy that is not there, the site of
+# at an address that refuses, headless Edge and the engine behind a proxy that is not there, the site of
 # tests/fake-site.mjs.
 function New-DataFolder([string]$Folder,[int]$SitePort,[string]$Token,[string]$StateDir='state',[string]$Engine='browser'){
     New-Item -ItemType Directory -Force "$Folder\$StateDir"|Out-Null
     [IO.File]::WriteAllText("$Folder\$StateDir\token",[guid]::NewGuid().ToString('N'))
-    [IO.File]::WriteAllText("$Folder\relay.env","# test`r`nSTATE_DIR=$StateDir`r`nRELAY_PORT=$($SitePort+1)`r`nTEAMS_URL=https://127.0.0.1:9443/`r`nBROWSER_ARGS=--headless=new --proxy-server=127.0.0.1:9`r`nHTTPS_PROXY=http://127.0.0.1:9`r`nSERVER_URL=http://127.0.0.1:$SitePort`r`nSERVER_TOKEN=$Token`r`nRELAY_ENGINE=$Engine`r`nHOST_LABEL=test`r`n")
+    [IO.File]::WriteAllText("$Folder\relay.env","# test`r`nSTATE_DIR=$StateDir`r`nRELAY_PORT=$($SitePort+1)`r`nTEAMS_URL=https://127.0.0.1:9443/`r`nBROWSER_CHANNEL=msedge`r`nBROWSER_ARGS=--headless=new --proxy-server=127.0.0.1:9`r`nHTTPS_PROXY=http://127.0.0.1:9`r`nSERVER_URL=http://127.0.0.1:$SitePort`r`nSERVER_TOKEN=$Token`r`nRELAY_ENGINE=$Engine`r`nHOST_LABEL=test`r`n")
     [IO.File]::WriteAllText("$Folder\control.json",'{"state":"connected"}')
 }
 

@@ -5,6 +5,7 @@ pub mod admin;
 pub mod calls;
 pub mod events;
 pub mod everflow;
+pub mod mail;
 pub mod messages;
 pub mod relay;
 
@@ -20,6 +21,7 @@ pub fn table() -> &'static [Route] {
         t.extend(calls::routes());
         t.extend(events::routes());
         t.extend(everflow::routes());
+        t.extend(mail::routes());
         t.extend(messages::routes());
         t.extend(relay::routes());
         t.extend(crate::mcp::routes());

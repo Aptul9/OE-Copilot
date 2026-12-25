@@ -121,6 +121,22 @@ impl Communication {
                 errors.insert("outlook".into(), json!("Provider inventory unavailable"));
             }
         }
+        if let Some(r) = &self.outlook.relayed {
+            match r.mailboxes().await {
+                Ok(list) => {
+                    for m in list {
+                        let mut a = json!({"account_id": format!("outlook:{}", m.address), "provider": "outlook", "native": m.address, "name": m.address, "status": m.status, "capabilities": OUTLOOK_CAPS});
+                        if m.status != "ok" {
+                            a["message"] = json!(m.message);
+                        }
+                        out.push(a);
+                    }
+                }
+                Err(_) => {
+                    errors.insert("outlook_relayed".into(), json!("Mailboxes served by a Teams relay unavailable"));
+                }
+            }
+        }
         if let Some(g) = &self.google {
             match g.call("/api/communication/google/accounts", None).await {
                 Ok(r) => {
@@ -178,7 +194,9 @@ impl Communication {
         let found = match provider {
             "outlook" => {
                 // a row the broker sent within two minutes of expiry is not cached, and the cache does not reload for it
-                self.outlook_accounts(false).await?.iter().any(|v| v.upn == native) || self.outlook_accounts(true).await?.iter().any(|v| v.upn == native)
+                self.outlook.relayed(native).await?.is_some_and(|m| m.address == native)
+                    || self.outlook_accounts(false).await?.iter().any(|v| v.upn == native)
+                    || self.outlook_accounts(true).await?.iter().any(|v| v.upn == native)
             }
             "gmail" | "gchat" if self.google.is_some() => {
                 let r = self.google.as_ref().map(|g| g.call("/api/communication/google/accounts", None));

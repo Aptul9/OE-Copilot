@@ -57,6 +57,8 @@ pub struct Contesto {
     pub adesso: Adesso,
     pub registro: Registro,
     pub tokens: Option<Rc<crate::diretto::GestoreToken>>,
+    /// Per le caselle di tipo "rele", lette dal PC che ha il loro accesso; None senza RELE_URL.
+    pub rele: Option<Rc<crate::rele::Rele>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -760,6 +762,10 @@ impl Fonte {
             Fonte::Android(f) => f.descrizione(),
             Fonte::Diretto(f) => f.descrizione(),
         }
+    }
+
+    pub fn per_rele(&self) -> bool {
+        matches!(self, Fonte::Diretto(f) if f.e_per_rele())
     }
 
     pub fn diretta(&self) -> bool {

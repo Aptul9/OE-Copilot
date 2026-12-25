@@ -61,7 +61,7 @@ pub fn require_relay(req: &Req) -> Res<Caller> {
 }
 
 /// Right before a write: the token still belongs to the account the request started for.
-fn still_relay(c: &Caller) -> Res<()> {
+pub fn still_relay(c: &Caller) -> Res<()> {
     match appdb::relay_account(&c.digest)? {
         Some((slot, added, _)) if slot == c.slot && added == c.added => Ok(()),
         _ => Err(refused()),

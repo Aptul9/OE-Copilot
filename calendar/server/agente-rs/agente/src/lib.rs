@@ -7,6 +7,7 @@ pub mod fonte;
 pub mod gmail;
 pub mod google_communication;
 pub mod http;
+pub mod rele;
 pub mod server;
 pub mod shared_provisioning;
 pub mod ultime;

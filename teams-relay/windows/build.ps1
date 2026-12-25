@@ -26,6 +26,8 @@ Copy-Item (Join-Path $src 'App.config') "$exe.config"
 if ($Test) {
     & $compiler @common /target:exe "/out:$output\TeamsRelay.Windows.Tests.exe" "/reference:$exe" (Join-Path $root 'tests\TrayTests.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
+    & $compiler @common /target:exe "/out:$output\TeamsRelay.Windows.SetupTests.exe" "/reference:$exe" (Join-Path $root 'tests\SetupTests.cs')
+    if ($LASTEXITCODE -ne 0) { throw 'Setup test compilation failed.' }
     & (Join-Path $output 'TeamsRelay.Windows.Tests.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed.' }
 }

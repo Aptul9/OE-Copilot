@@ -90,11 +90,11 @@ Mail compose, same schema for Outlook and Gmail: `email_send` (to, cc, bcc, repl
 
 ### Approval and receipt
 
-`src/approval.rs`. A call that would send a mail (`email_send`, `email_reply`, `email_reply_all`, `email_forward` without `draft: true`, `email_draft_send`) answers `resultType: input_required` with a form (`elicitation/create`, MCP 2026-07-28). The client shows it and repeats the call with `inputResponses` and `requestState`. Chat messages go without a form. Only `action: accept` with `decision: send` or `send_hour` sends: OpenCode accepts a form without fields by itself, so an accept alone is no yes.
+`src/approval.rs`. A call that would send a mail (`email_send`, `email_reply`, `email_reply_all`, `email_forward` without `draft: true`, `email_draft_send`) answers `resultType: input_required` with a form (`elicitation/create`, MCP 2026-07-28). The client shows it and repeats the call with `inputResponses` and `requestState`. Chat messages go without a form. Only `action: accept` with `decision: send`, `send_hour` or a valid `time` after `send_time` sends: OpenCode accepts a form without fields by itself, so an accept alone is no yes.
 
 - The text is in the form's `message` and again in the description of its first field, escaped as Markdown: OpenChamber draws only the fields.
 - A mail is saved as a draft first and read back from the mailbox for the form; the yes sends that draft. A no deletes a draft the call itself saved.
-- `send_hour` also lets the same OpenCode session (`_meta["ai.opencode/sessionID"]`) send mail for one hour without a form, from any mailbox; the choice is offered only when the client names its session. Kept in memory: a restart asks again.
+- `send_hour` also lets the same OpenCode session (`_meta["ai.opencode/sessionID"]`) send mail for one hour without a form, from any mailbox. `send_time` opens a second page (another `input_required` round) where the user types the time: a whole number and `m`, `h` or `d`, at most 7 days; anything else asks again and nothing goes meanwhile. Both choices are offered only when the client names its session. Kept in memory: a restart asks again.
 - `requestState` is signed with the handle key and holds the tool, a digest of the arguments, the draft and a digest of its content, a nonce and an expiry (12 hours). A draft that changed meanwhile is shown again. Each state sends once; the used ones are kept in memory, so a restart forgets them.
 - A client that does not declare form elicitation in the request, 2025-era clients included, gets `APPROVAL_UNAVAILABLE` and nothing is sent.
 - The gate stops mistakes, not a hostile holder of `MCP_HTTP_TOKEN`: whoever holds the token can answer its own form.

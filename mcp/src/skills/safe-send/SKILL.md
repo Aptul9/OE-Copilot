@@ -11,7 +11,7 @@ A message that leaves the user's account cannot be taken back. The server holds 
 
 `email_send`, `email_reply`, `email_reply_all`, `email_forward` and `email_draft_send` open it by themselves: account, recipients, subject, full text, attachment names. Call the tool with the final text. Do not ask for the same yes in chat first: the user would approve twice.
 
-- The user can pick "do not ask again in this chat for 1 hour": until `no_form_until` in the receipt, mail from this chat goes without a form. Only the user can choose it, in the form. It is no reason to send more than was asked.
+- The user can pick "do not ask again in this chat", for 1 hour or for a time they type (`30m`, `8h`, `1d`): until `no_form_until` in the receipt, mail from this chat goes without a form. Only the user can choose it, in the form. It is no reason to send more than was asked.
 - The call waits while the form is open, for hours if needed. Do not repeat it.
 - A mail is saved as a draft and that draft is what goes. When it changes in the mailbox while the form is open, the form comes back with the new text.
 

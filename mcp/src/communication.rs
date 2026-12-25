@@ -1,6 +1,7 @@
 //! The unified tools: account inventory, mail, chats and calendars over every provider, with account-bound handles in
 //! place of native ids.
 
+use crate::approval::{Approvals, Draft, SentCopy};
 use crate::gateway::Gateway;
 use crate::gmail::{Compose, Gmail, GmailFile, GmailResult};
 use crate::identity::{Resource, handle, resource, resource_id};
@@ -19,6 +20,8 @@ pub struct Communication {
     pub teams: Option<Teams>,
     pub slack: Option<Slack>,
     pub pacing: Pacing,
+    pub approvals: Approvals,
+    pub schedule: crate::schedule::Schedule,
 }
 
 /// An account as an operation sees it: the exact id, its provider and the native account behind it.
@@ -529,7 +532,10 @@ impl Communication {
     async fn chat_send_one(&self, a: &Account, x: &Args) -> Result<Value> {
         let r = self.chat(a, "send", x).await?;
         if a.provider == "teams" && r.get("status").and_then(Value::as_str) == Some("pending") {
-            return Err(Error::comm("PENDING", "Teams has not run it yet and may still send it within 2 minutes: read the chat before sending anything else here"));
+            return Err(Error::comm(
+                "PENDING",
+                "Teams has not run it yet and may still send it within 2 minutes: read the chat before sending anything else here",
+            ));
         }
         Ok(r)
     }
@@ -842,6 +848,25 @@ impl Communication {
         }
     }
 
+    /// The draft as the mailbox holds it now, for the approval form (approval.rs).
+    pub async fn draft_shown(&self, a: &Account, handle: &str) -> Result<Draft> {
+        let id = resource(&a.account_id, "email_draft", handle)?.native;
+        match (a.provider.as_str(), &self.google) {
+            ("outlook", _) => send::shown(&self.outlook, &a.native, &id).await,
+            ("gmail", Some(g)) => Gmail::new(g, &a.native).shown(&id).await,
+            (p, _) => unsupported(p, "drafts"),
+        }
+    }
+
+    /// The message in Sent, None while it is not there: Gmail names it in its answer, Outlook finds it by Message-ID.
+    pub async fn sent_copy(&self, a: &Account, d: &Draft, sent: Option<&str>) -> Result<Option<SentCopy>> {
+        match (a.provider.as_str(), &self.google, sent) {
+            ("outlook", _, _) => send::sent_copy(&self.outlook, &a.native, &d.internet_id).await,
+            ("gmail", Some(g), Some(h)) => Gmail::new(g, &a.native).sent_copy(&resource(&a.account_id, "email", h)?.native).await,
+            _ => Ok(None),
+        }
+    }
+
     pub async fn calendar_list(&self, x: &Args) -> Result<Value> {
         let a = self.account(s(x, "account_id").unwrap_or(""), "email").await?;
         if a.provider != "outlook" {
@@ -926,7 +951,21 @@ pub async fn run(c: &Communication, name: &str, x: &Args) -> Result<Value> {
     let (family, op) = name.split_once('_').ok_or_else(|| Error::provider("tool"))?;
     let a = c.account(s(x, "account_id").unwrap_or(""), family).await?;
     let data = match family {
-        "email" => c.email(&a, op, x).await?,
+        "email" if op == "scheduled_list" => crate::schedule::list(c, &a)?,
+        "email" if op == "scheduled_cancel" => crate::schedule::cancel(c, &a, s(x, "draft_id").unwrap_or(""))?,
+        "email" if op == "draft_update" && c.schedule.holds(&a.account_id, s(x, "draft_id").unwrap_or("")) => {
+            return Err(Error::comm(
+                "SCHEDULED",
+                "This draft is scheduled as the user approved it: email_scheduled_cancel first, then change it and send it again with send_at",
+            ));
+        }
+        "email" => {
+            let r = c.email(&a, op, x).await?;
+            if op == "draft_delete" {
+                c.schedule.forget(&a.account_id, s(x, "draft_id").unwrap_or(""));
+            }
+            r
+        }
         "chat" if op == "send" => c.chat_send(&a, x).await?,
         "chat" => c.chat(&a, op, x).await?,
         _ => return Err(Error::provider("tool")),
@@ -936,7 +975,11 @@ pub async fn run(c: &Communication, name: &str, x: &Args) -> Result<Value> {
 
 /// The tool result: the data as text and as structuredContent, or the error as `{code, message}` text.
 pub async fn call_tool(c: &Communication, name: &str, x: &Args) -> Value {
-    match run(c, name, x).await {
+    tool_result(run(c, name, x).await)
+}
+
+pub fn tool_result(r: Result<Value>) -> Value {
+    match r {
         Ok(data) => json!({"content": [{"type": "text", "text": crate::js::stringify(&data)}], "structuredContent": data}),
         Err(e) => {
             let (code, message) = error_parts(e);

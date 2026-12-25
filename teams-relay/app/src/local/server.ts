@@ -7,7 +7,8 @@ import { nowSeconds } from "@/agent/context";
 import { errorText, log } from "@/agent/log";
 import type { SlotStore } from "@/agent/store/slot-store";
 import { sleep } from "@/agent/teams/page";
-import { chatName, commandOf } from "@/shared/command-input";
+import { mentionParts } from "@/lib/mentions";
+import { chatName, commandOf, mentionNames, messageText } from "@/shared/command-input";
 import { bearerToken, sameToken } from "@/shared/bearer";
 import { HttpError } from "@/shared/http-error";
 import { subscriptionOf } from "@/shared/push-subscription";
@@ -181,7 +182,7 @@ export function apiHandler(o: ApiOptions, failures = new Failures()): http.Reque
     }
     if (route === "POST /api/cmd") {
       const b = await readJson(req);
-      const cmd = commandOf(b);
+      const cmd = sendWithMentions(b) ?? commandOf(b);
       const key = keyOf(b);
       // sent again after a lost answer: the command queued the first time, whatever the state of Teams now
       const known = key ? o.store.commandIdByKey(key) : null;
@@ -282,4 +283,20 @@ export async function startServer(o: ApiOptions & { bind: string; port: number; 
         server.closeAllConnections();
       }),
   };
+}
+
+// send with mentions (names as the members list shows them, tagged as @name in the text): queued as sendmentions,
+// so the agent picks each person in the Teams list. null for anything else.
+// An edit with mentions is queued as editmentions the same way.
+function sendWithMentions(b: Record<string, unknown>): { type: "sendmentions" | "editmentions"; arg1: string; arg2: string } | null {
+  if (b.type !== "send" && b.type !== "edit") return null;
+  const names = mentionNames(b.mentions);
+  if (!names.length) return null;
+  const parts = mentionParts(messageText(b.text), names);
+  if (!parts.some((p) => "mention" in p)) return null;
+  if (b.type === "edit") {
+    if (typeof b.mid !== "string" || !b.mid || b.mid.length > 100) return null;
+    return { type: "editmentions", arg1: chatName(b.chat), arg2: JSON.stringify({ mid: b.mid, parts }) };
+  }
+  return { type: "sendmentions", arg1: chatName(b.chat), arg2: JSON.stringify({ parts }) };
 }

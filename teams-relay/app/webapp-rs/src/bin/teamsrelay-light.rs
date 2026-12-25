@@ -28,7 +28,7 @@ fn main() {
                 }
                 stop.abort();
             });
-            slot::start_slot(0, env, abort).await
+            slot::start_slot(0, env, abort, None).await
         };
         match done {
             Ok(()) => 0,

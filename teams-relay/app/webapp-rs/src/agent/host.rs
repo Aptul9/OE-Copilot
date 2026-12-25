@@ -228,7 +228,11 @@ impl SlotHost {
 pub async fn run_host() -> Result<(), String> {
     let stream = super::ipc::from_env().ok_or("no IPC channel: the light host runs under the supervisor")?;
     let (to_parent, mut messages) = super::ipc::open(stream);
-    let runner: SlotRunner = Rc::new(|slot, env, abort| Box::pin(super::slot::start_slot(slot, env, abort)));
+    let parent = to_parent.clone();
+    let send: super::slot::ToParent = Rc::new(move |m| {
+        parent.send(&m);
+    });
+    let runner: SlotRunner = Rc::new(move |slot, env, abort| Box::pin(super::slot::start_slot(slot, env, abort, Some(send.clone()))));
     let host = SlotHost::new(
         runner,
         Box::new(move |m| {

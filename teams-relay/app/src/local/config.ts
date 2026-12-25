@@ -38,6 +38,15 @@ const Env = z.object({
   RELAY_BROWSER: z.enum(["0", "1"]).default("0"),
   // seconds without a tool call after which that browser closes; the next call opens it again
   RELAY_BROWSER_IDLE: z.coerce.number().int().min(1).max(86_400).default(900),
+  // what reads Teams: its page in the browser of the relay, or the Rust engine without a window (engine.ts), whose
+  // sign-in the browser renews headless (sign-in.ts)
+  RELAY_ENGINE: z.enum(["browser", "rust"]).default("browser"),
+  // where teamsrelay-light.exe and teamsrelay-calling.exe are: next to dist/relay.cjs unless set
+  RELAY_ENGINE_DIR: z.string().default(""),
+  // Rust engine: 0 leaves the calls to the other devices of the account
+  RELAY_CALLS: z.enum(["0", "1"]).default("1"),
+  // Rust engine: seconds between two reads of the chat list
+  LIGHT_POLL: z.coerce.number().int().min(15).max(3600).default(15),
 });
 
 // The token goes in every request: plain HTTP only to a server on this machine
@@ -60,11 +69,14 @@ export type Config = AgentSettings & {
   // the server joined, null for a relay on its own
   server: { url: string; token: string } | null;
   browserArgs: string[];
+  engine: { rust: boolean; bin: string; callingBin: string; calls: boolean; pollSeconds: number };
+  statusFile: string;
   // the browser for MCP clients: its profile, the folder its screenshots go to, its idle time; null when off
   browser: { profileDir: string; outputDir: string; idleMs: number } | null;
 };
 
-export function loadConfig(env: Record<string, string | undefined> = process.env, cwd = process.cwd()): Config {
+// `cwd` holds relay.env and state/, `dist` the bundle: the same app/ or two folders apart (an installed relay)
+export function loadConfig(env: Record<string, string | undefined> = process.env, cwd = process.cwd(), dist = path.join(cwd, "dist"), platform = process.platform): Config {
   const e = parseEnv(Env, env);
   if (!!e.RELAY_TLS_CERT !== !!e.RELAY_TLS_KEY) throw new ConfigError("RELAY_TLS_CERT and RELAY_TLS_KEY go together");
   if (!!e.SERVER_URL !== !!e.SERVER_TOKEN) throw new ConfigError("SERVER_URL and SERVER_TOKEN go together");
@@ -72,6 +84,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (e.SERVER_URL && new URL(e.SERVER_URL).protocol === "http:" && !LOOPBACK.has(new URL(e.SERVER_URL).hostname)) {
     throw new ConfigError("SERVER_URL: https:// needed, the token must not travel in clear (http:// only for localhost)");
   }
+  if (e.RELAY_ENGINE === "rust" && platform !== "win32") throw new ConfigError("RELAY_ENGINE=rust runs on Windows only");
   const server = e.SERVER_URL && e.SERVER_TOKEN ? { url: e.SERVER_URL.replace(/\/+$/, ""), token: e.SERVER_TOKEN } : null;
   const port = e.RELAY_PORT + e.INSTANCE;
   if (port > 65535) throw new ConfigError(`RELAY_PORT + INSTANCE is ${port}, over 65535 (port ${e.RELAY_PORT}, instance ${e.INSTANCE})`);
@@ -94,6 +107,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
         ? { profileDir: path.join(stateDir, "ai-profile"), outputDir: path.join(stateDir, "ai-output"), idleMs: e.RELAY_BROWSER_IDLE * 1000 }
         : null,
     teamsUrl: e.TEAMS_URL,
+    engine: {
+      rust: e.RELAY_ENGINE === "rust",
+      bin: path.resolve(cwd, e.RELAY_ENGINE_DIR || dist, "teamsrelay-light.exe"),
+      callingBin: path.resolve(cwd, e.RELAY_ENGINE_DIR || dist, "teamsrelay-calling.exe"),
+      calls: e.RELAY_CALLS === "1",
+      pollSeconds: e.LIGHT_POLL,
+    },
+    statusFile: path.join(stateDir, "status.json"),
     api: {
       bind: e.RELAY_BIND,
       port,
@@ -112,7 +133,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     // server joined, whose commands (answer, hang up, mute) the call watch then runs in that window
     answerCalls: !!server,
     alerts: {
-      signIn: `Sign in again in the relay window on ${e.HOST_LABEL}`,
+      signIn: e.RELAY_ENGINE === "rust" ? `Run npm run relay:login on ${e.HOST_LABEL}` : `Sign in again in the relay window on ${e.HOST_LABEL}`,
       browserDown: `The browser of the relay on ${e.HOST_LABEL} does not start`,
     },
   };

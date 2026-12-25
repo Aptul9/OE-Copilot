@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 if (!fs.existsSync("relay.env")) {
-  fs.copyFileSync("relay.env.example", "relay.env");
+  fs.copyFileSync(path.join(import.meta.dirname, "..", "relay.env.example"), "relay.env");
   console.log("relay.env written from relay.env.example");
 }
 process.loadEnvFile("relay.env");

@@ -20,6 +20,13 @@ export function mentionOptionPoint({ s, name }: { s: Selectors; name: string }):
   return hit && option.contains(hit) ? { x, y } : null;
 }
 
+// People tagged in the box of a message being edited (the editor inside a message item)
+export function editorMentionNames(s: Selectors): string[] {
+  const box = [...document.querySelectorAll<HTMLElement>(s.editor)].find((x) => !!x.closest(s.item) && x.offsetParent !== null);
+  if (!box) return [];
+  return [...box.querySelectorAll(s.composerMention)].map((m) => (m.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean);
+}
+
 // People tagged in the compose box, by name as Teams shows them (one element per word of the name)
 export function composerMentionNames(s: Selectors): string[] {
   const box = [...document.querySelectorAll<HTMLElement>(s.editor)].find((x) => !x.closest(s.item) && x.offsetParent !== null);

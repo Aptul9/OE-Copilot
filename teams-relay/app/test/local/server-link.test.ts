@@ -350,9 +350,13 @@ describe("relay joined to a server", () => {
 
   it("stops being taken once the account has a new token, and says why", async () => {
     const warn = vi.spyOn(log, "warn");
+    // for status.json: the server answered until now
+    expect(link.problem).toBeNull();
+    expect(Date.now() - link.lastSync).toBeLessThan(600_000);
     await renewRelayToken(slot, appDb());
     store.saveChats([{ name: "After the new token", preview: "", time: "14:00", unread: false, mention: false, muted: false, av: "" }]);
     await until("the refusal logged", () => warn.mock.calls.find((c) => /token refused \(401\)/.test(String(c[1]))));
+    expect(link.problem).toMatchObject({ refused: true, text: expect.stringContaining("401") });
     expect(withSlot(slot, (r) => r.chats().some((c) => c.name === "After the new token"))).toBe(false);
   });
 });

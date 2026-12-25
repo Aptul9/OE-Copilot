@@ -27,7 +27,8 @@ hmac = "0.12"
 sha2 = "0.10"
 getrandom = "0.3"
 regex = "1"
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+# the image has no zoneinfo: the time zones are in the binary
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]

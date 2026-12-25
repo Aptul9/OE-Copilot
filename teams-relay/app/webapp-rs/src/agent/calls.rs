@@ -208,7 +208,9 @@ impl NativeCalls {
         let io = |e: std::io::Error| Fail::Other(e.to_string());
         super::write_private(&dir.join("discovery.json"), crate::js::stringify(&discovery).as_bytes()).map_err(io)?;
         let audio_token = dir.join("calling-audio-token");
-        let secret: String = super::random_bytes(32).iter().map(|b| format!("{b:02x}")).collect();
+        // the relay of an account on another computer has a token of its own on the server, good for its slot only
+        let given = l.config.env.get("CALL_AUDIO_TOKEN").filter(|t| !t.is_empty()).cloned();
+        let secret: String = given.unwrap_or_else(|| super::random_bytes(32).iter().map(|b| format!("{b:02x}")).collect());
         super::write_private(&audio_token, secret.as_bytes()).map_err(io)?;
         // a previous worker may have died before its terminal DELETE: remove only its saved registration
         let marker = dir.join("owned-registration.json");
@@ -227,6 +229,7 @@ impl NativeCalls {
         }
         let (oid, name) = l.me.borrow().clone();
         let mut env = l.config.env.clone();
+        env.remove("CALL_AUDIO_TOKEN");
         for (k, v) in [
             ("HOST_STATE", dir.display().to_string()),
             ("HOST_BUNDLES", "/app/calling".into()),

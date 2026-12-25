@@ -13,6 +13,8 @@ services:
     volumes:
       # the slackcli workspace store, kept by the OE autologin (oe-slack) and read by Everflow too
       - /opt/communication-mcp-state/slackcli:/slackcli:ro
+      # the scheduled mails (src/schedule.rs)
+      - state:/state
     read_only: true
     cap_drop:
       - ALL
@@ -25,6 +27,10 @@ services:
       - oe_default
       - tr_default
     restart: unless-stopped
+
+volumes:
+  state:
+    name: communication-mcp_state
 
 # declared as the calendar and TeamsRelay declare them: three stacks, one project on oe-vm (deploy/stack/compose.yml)
 networks:

@@ -197,6 +197,10 @@ describe("commands", () => {
         [{ type: "send", chat: "Anna Rossi", text: "hello\nworld" }, "send", "Anna Rossi", "hello\nworld"],
         [{ type: "reply", chat: "Anna Rossi", mid: "1", text: "On it" }, "reply", "Anna Rossi", '{"mid":"1","text":"On it"}'],
         [{ type: "edit", chat: "Anna Rossi", mid: "2", text: "fixed" }, "edit", "Anna Rossi", '{"mid":"2","text":"fixed"}'],
+        [{ type: "send", chat: "Cloud team", text: "hi @Anna Rossi ok?", mentions: ["Anna Rossi"] }, "sendmentions", "Cloud team", '{"parts":[{"text":"hi "},{"mention":"Anna Rossi"},{"text":" ok?"}]}'],
+        [{ type: "edit", chat: "Cloud team", mid: "2", text: "@Anna Rossi", mentions: ["Anna Rossi"] }, "editmentions", "Cloud team", '{"mid":"2","parts":[{"mention":"Anna Rossi"}]}'],
+        // nobody tagged in the text: a plain message
+        [{ type: "send", chat: "Cloud team", text: "hello", mentions: ["Anna Rossi"] }, "send", "Cloud team", "hello"],
         [{ type: "delete", chat: "Anna Rossi", mid: "2" }, "delete", "Anna Rossi", '{"mid":"2"}'],
         [{ type: "undodelete", chat: "Anna Rossi", mid: "2" }, "undodelete", "Anna Rossi", '{"mid":"2"}'],
         [{ type: "react", chat: "Anna Rossi", mid: "1", emoji: "heart" }, "react", "Anna Rossi", '{"mid":"1","emoji":"heart"}'],

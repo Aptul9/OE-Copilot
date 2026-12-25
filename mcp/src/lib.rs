@@ -1,6 +1,7 @@
 //! Communication MCP: one remote MCP endpoint for mail, calendars and chats (Outlook, Gmail, Google Chat, Teams, Slack).
 //! Rust rewrite of the TypeScript server in ts/, same tools, schemas, handles and answers.
 
+pub mod approval;
 pub mod calendar;
 pub mod calls;
 pub mod communication;
@@ -16,6 +17,7 @@ pub mod mail;
 pub mod mcp;
 pub mod outlook;
 pub mod pacing;
+pub mod schedule;
 pub mod schema;
 pub mod send;
 pub mod skills;

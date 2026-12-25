@@ -26,9 +26,14 @@ function Task-State{"$((Get-ScheduledTask -TaskName $task).State)"}
 function Holder{try{$l=Get-Content "$folder\state\relay.lock" -Raw|ConvertFrom-Json}catch{return ''};$p=Get-CimInstance Win32_Process -Filter "ProcessId=$($l.pid)";if(-not $p){''}elseif($p.ExecutablePath -eq "$program\relay\node.exe"){'app'}else{'pm2'}}
 function Rows([string]$Db){& "$program\relay\node.exe" -e "const D=require(process.argv[1]);const d=new D(process.argv[2],{readonly:true});console.log(d.prepare('SELECT count(*) n FROM t').get().n)" "$program\relay\node_modules\better-sqlite3" $Db}
 function Takeover([string]$Label,[string[]]$More,[int]$Expected=0){
-    $out=& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$program\takeover.ps1" -AppData $settings @More 2>&1|ForEach-Object{"$_"}|Out-String
-    [IO.File]::AppendAllText("$OutputDir\takeover.log","== $Label (exit $LASTEXITCODE)`n$out`n")
-    if(($LASTEXITCODE -ne 0) -ne ($Expected -ne 0)){throw "${Label}: exit $LASTEXITCODE`n$out"}
+    # to files: a pm2 daemon started on the way would hold a pipe open for as long as it runs
+    $quoted=@($More|ForEach-Object{"`"$_`""}) -join ' '
+    $p=Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$program\takeover.ps1`" -AppData `"$settings`" $quoted" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt"
+    $null=$p.Handle
+    if(-not $p.WaitForExit(240000)){throw "$Label does not end."}
+    $out=(Get-Content "$work\out.txt","$work\err.txt"|Out-String).Trim()
+    [IO.File]::AppendAllText("$OutputDir\takeover.log","== $Label (exit $($p.ExitCode))`n$out`n")
+    if(($p.ExitCode -ne 0) -ne ($Expected -ne 0)){throw "${Label}: exit $($p.ExitCode)`n$out"}
     $out
 }
 $give=@('-DataFolder',$folder,'-Pm2App',$name,'-TaskName',$task,'-Pm2',$pm2)
@@ -66,7 +71,7 @@ try{
     Check-Before 'start'
 
     # 1. taken over
-    $out=Takeover 'takeover' ($give+@('-Engine','rust'))
+    $out=Takeover 'takeover' $give
     if((Pm2-List) -ne "$otherName=online" -or (Dump-List) -ne $otherName){throw "pm2 after: $(Pm2-List), saved $(Dump-List)"}
     if((Task-State) -ne 'Disabled'){throw "Task after: $(Task-State)"}
     if((Holder) -ne 'app'){throw "Relay after: $(Holder)"}
@@ -88,7 +93,7 @@ try{
     $results.undo='pm2 list, task, relay.env, settings and start at sign-in as before, pm2 runs the relay'
 
     # 3. relay.env edited after a takeover, the pm2 of the other app gone as after a reboot: the edit stays, both apps are back
-    Takeover 'takeover 2' ($give+@('-Engine','rust'))|Out-Null
+    Takeover 'takeover 2' $give|Out-Null
     [IO.File]::AppendAllText("$folder\relay.env","HOST_LABEL=new`r`n")
     & $pm2 kill *>$null
     Takeover 'undo 2' @('-Undo')|Out-Null

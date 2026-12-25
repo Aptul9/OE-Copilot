@@ -1,6 +1,6 @@
 <#
 Hands a relay that pm2 runs on this PC over to the tray app, and back with -Undo. No administrator rights.
-  powershell -NoProfile -ExecutionPolicy Bypass -File takeover.ps1 -DataFolder C:\path\to\teamsrelay\app [-Engine rust]
+  powershell -NoProfile -ExecutionPolicy Bypass -File takeover.ps1 -DataFolder C:\path\to\teamsrelay\app [-Engine browser]
   powershell -NoProfile -ExecutionPolicy Bypass -File takeover.ps1 -Undo [-RestoreDb]
 
 Takeover: copies of relay.env, relay.db, the pm2 list and the settings of the app go aside; the relay leaves pm2 (pm2 save)
@@ -12,7 +12,8 @@ relay.db stays the current one, with the messages that came in meanwhile, unless
 [CmdletBinding()]
 param(
     [string]$DataFolder='',
-    [ValidateSet('','rust','browser')][string]$Engine='',
+    # what reads Teams from now on, RELAY_ENGINE in relay.env
+    [ValidateSet('rust','browser')][string]$Engine='rust',
     [switch]$Undo,
     [switch]$RestoreDb,
     # leaves the scheduled task on, for a PC where pm2 runs something else that it has to start
@@ -57,7 +58,11 @@ function Wait-For([string]$What,[int]$Seconds,[scriptblock]$Condition){
     for($until=(Get-Date).AddSeconds($Seconds);(Get-Date) -lt $until;Start-Sleep -Milliseconds 500){if(& $Condition){return}}
     throw "$What did not happen within $Seconds s."
 }
-function Hash([string]$File){(Get-FileHash -LiteralPath $File).Hash}
+# not Get-FileHash: Windows PowerShell started from PowerShell 7 does not find it
+function Hash([string]$File){
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{[BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($File)))}finally{$sha.Dispose()}
+}
 function Holder{
     try{$lock=[IO.File]::ReadAllText((Join-Path $was.stateDir 'relay.lock'))|ConvertFrom-Json}catch{return 0}
     if(Get-Process -Id $lock.pid -ErrorAction SilentlyContinue){$lock.pid}else{0}
@@ -134,7 +139,7 @@ try{
     else{[void](Disable-ScheduledTask -TaskName $TaskName);$was.taskDisabled=$true;Save-Record;Say "scheduled task $TaskName disabled"}
     if($facts.others -and $was.taskDisabled){Write-Warning "pm2 also runs $($facts.others): without the task nothing starts it at sign-in. -Undo, then again with -KeepTask, leaves the task on."}
     App '--close-running' @(0,3)
-    App "--install-settings --startup on --data-folder `"$DataFolder`"$(if($Engine){" --engine $Engine"})"
+    App "--install-settings --startup on --data-folder `"$DataFolder`" --engine $Engine"
     $was.envAfter=Hash $envFile;Save-Record
     Start-Process $exe -ArgumentList "--data-dir `"$AppData`""
     Wait-For 'The start of the relay by the app' 60 {(Holder) -ne 0}

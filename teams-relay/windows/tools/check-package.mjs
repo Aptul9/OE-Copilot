@@ -1,7 +1,8 @@
 // The package is a public download: node tools/check-package.mjs <folder> fails when it holds anything private.
 //   every file          no .env, key, token, database, log, source map or debug file by name; nothing that names this
 //                       machine, its user or the authors of the repository; no private key, no token of a known service
-//   files built here    also no path of any machine, no mail address and no network address but the examples listed below
+//   files built here    also no path of any machine and no mail address but the public ones below. Network addresses are
+//                       only listed, to be read: section and version numbers look the same
 // The files of others (Node.js, npm packages) are the published ones: tools/build-relay.ps1 checks the SHA-256 of Node.js,
 // npm ci the integrity of package-lock.json.
 import { execFileSync } from "node:child_process";
@@ -12,8 +13,10 @@ import path from "node:path";
 const root = path.resolve(process.argv[2]);
 const BAD_NAME = /(^|\/)(\.env[^/]*|\.npmrc|\.git[^/]*|relay\.env|fleet\.[^/]*|token|[^/]*\.(map|pdb|pem|key|p12|pfx|db|db-wal|sqlite|log|lock))$/i;
 const OTHERS = /^relay\/(node_modules\/|node\.exe$|node\.LICENSE\.txt$)/;
-const ALLOWED = new Set(["admin@example.com", "you@example.com"]);
-const IPS = /^(0\.0\.0\.0|127\.|255\.|10\.0\.0\.0$|172\.16\.0\.0$|192\.168\.0\.0$)/;
+// examples, the suffix of a Teams chat id, and the authors named in ring and ws
+const PUBLIC_MAIL = /@(example\.(com|org)|my-site\.com|unq\.gbl)|^(appro@openssl\.org|einaros@gmail\.com)$/;
+// 0.x is the version number of a build
+const IPS = /^(0\.|127\.|255\.|10\.0\.0\.0$|172\.16\.0\.0$|192\.168\.0\.0$|22[4-9]\.|23\d\.|\d+\.0\.0\.0$)/;
 
 const EVERYWHERE = {
   "private key": /-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\\r|\\n|\s)*[A-Za-z0-9+/]{40}/g,
@@ -29,7 +32,8 @@ const OURS = {
 
 // who and where: a build must not carry its own machine. Short or common words (runner, a CI host) say nothing.
 const git = (...args) => execFileSync("git", ["-C", import.meta.dirname, ...args], { encoding: "utf8", maxBuffer: 1 << 26 }).split("\n");
-const own = new Set([os.userInfo().username, os.hostname(), path.basename(path.resolve(import.meta.dirname, "../../..")), ...git("log", "--format=%ae%n%ce", "-n", "5000")].map((s) => s.trim().toLowerCase()));
+const user = os.userInfo().username.toLowerCase();
+const own = new Set([user, os.hostname(), path.basename(path.resolve(import.meta.dirname, "../../..")), ...git("log", "--format=%ae%n%ce", "-n", "5000")].map((s) => s.trim().toLowerCase()));
 for (const common of ["", "runner", "runneradmin", "oe-copilot", "noreply@github.com"]) own.delete(common);
 
 const found = [];
@@ -48,10 +52,11 @@ for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true 
   const plain = data.toString("latin1");
   for (const text of plain.includes("\0") ? [plain, plain.replaceAll("\0", "")] : [plain]) {
     const low = text.toLowerCase();
-    for (const word of own) if (low.includes(word)) found.push({ file: name, what: "own name", text: word });
+    // in the files of others a user name alone can be a city: only as part of a path
+    for (const word of own) if (others && word === user ? low.includes(`users\\${word}`) || low.includes(`users/${word}`) : low.includes(word)) found.push({ file: name, what: "own name", text: word });
     for (const [what, pattern] of Object.entries(others ? EVERYWHERE : { ...EVERYWHERE, ...OURS })) {
       for (const [hit] of text.matchAll(pattern)) {
-        if (ALLOWED.has(hit) || (what === "network address" && IPS.test(hit))) continue;
+        if ((what === "mail address" && PUBLIC_MAIL.test(hit)) || (what === "network address" && IPS.test(hit))) continue;
         found.push({ file: name, what, text: /key|token|secret/.test(what) ? `${hit.slice(0, 12)}...` : hit });
       }
     }
@@ -59,6 +64,8 @@ for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true 
 }
 const seen = new Set();
 const unique = found.filter((f) => !seen.has(JSON.stringify(f)) && seen.add(JSON.stringify(f)));
-for (const f of unique.slice(0, 60)) console.error(`${f.file}: ${f.what} ${f.text}`);
-console.log(JSON.stringify({ files: count, bytes, found: unique.length }));
-process.exit(unique.length ? 1 : 0);
+const bad = unique.filter((f) => f.what !== "network address");
+for (const f of bad.slice(0, 60)) console.error(`${f.file}: ${f.what} ${f.text}`);
+const addresses = [...new Set(unique.filter((f) => f.what === "network address").map((f) => f.text))];
+console.log(JSON.stringify({ files: count, bytes, found: bad.length, addresses }));
+process.exit(bad.length ? 1 : 0);

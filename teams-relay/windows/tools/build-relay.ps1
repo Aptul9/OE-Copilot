@@ -53,13 +53,14 @@ if(-not $EngineDir){
     New-Item -ItemType Directory -Force $TargetDir|Out-Null
     $TargetDir=(Resolve-Path $TargetDir).Path
     $cargoHome=if($env:CARGO_HOME){$env:CARGO_HOME}else{Join-Path $env:USERPROFILE '.cargo'}
-    $saved=@{};foreach($key in 'PATH','CARGO_TARGET_DIR','CMAKE_POLICY_VERSION_MINIMUM','CARGO_ENCODED_RUSTFLAGS'){$saved[$key]=[Environment]::GetEnvironmentVariable($key)}
+    $saved=@{};foreach($key in 'PATH','CARGO_TARGET_DIR','CMAKE_POLICY_VERSION_MINIMUM','CARGO_ENCODED_RUSTFLAGS','CFLAGS'){$saved[$key]=[Environment]::GetEnvironmentVariable($key)}
     Push-Location (Join-Path $App 'webapp-rs')
     try{
         if($cmake){$env:PATH="$(Split-Path $cmake);$env:PATH"}
         $env:CARGO_TARGET_DIR=$TargetDir;$env:CMAKE_POLICY_VERSION_MINIMUM='3.5'
         # the C runtime inside, so that a PC without the Visual C++ package runs them; no path of this machine in the text
-        # of a panic
+        # of a panic, nor in the assertions of the C libraries (/d1trimfile, for __FILE__)
+        $env:CFLAGS="/d1trimfile:$cargoHome\registry\src\"
         $env:CARGO_ENCODED_RUSTFLAGS=@('-Ctarget-feature=+crt-static',"--remap-path-prefix=$cargoHome=cargo","--remap-path-prefix=$App=app","--remap-path-prefix=$TargetDir=target") -join [char]0x1f
         cargo "+stable-$target" build --release --locked --target $target @($engines|ForEach-Object{'--bin',$_})|Out-Host;Step 'cargo build'
     }finally{

@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$OutputDir=(Join-Path $env:LOCALAPPDATA ('Temp/opencode/teamsrelay-update-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))),
-    # a relay built by tools/build-relay.ps1 for the first and the good version, in the place of tests/fake-relay.cjs
+    # a relay built by tools/build-relay.ps1 for the first and the good version, in the place of tests/fake-relay.cjs;
+    # on its Rust engine
     [string]$RelayDir=''
 )
 # Updates of the installed app against a local web server. Refused or given up, with app and relay of before back: a wrong
@@ -45,7 +46,7 @@ function New-Package([string]$Name,[int]$Build,[string]$Relay,[string]$To=''){
 function Publish([string]$Name){Copy-Item "$work\package-$Name\TeamsRelay-Windows-x64.zip","$work\package-$Name\TeamsRelay-Windows-x64.json" $served -Force}
 try{
     $port=Get-Random -Minimum 20000 -Maximum 40000;$token=[guid]::NewGuid().ToString('N')
-    New-DataFolder $folder $port $token
+    New-DataFolder $folder $port $token -Engine $(if($RelayDir){'rust'}else{'browser'})
     $site=Start-FakeSite $port $token (Join-Path $OutputDir 'site.log')
     if($RelayDir){$RelayDir=(Resolve-Path $RelayDir).Path}else{$RelayDir=Join-Path $work 'relay';New-FakeRelay $RelayDir}
     New-FakeRelay "$work\relay-broken" 'console.error("relay: broken on purpose"); process.exit(3);'

@@ -71,7 +71,7 @@ cd app/webapp-rs                # CMake on PATH, CMAKE_POLICY_VERSION_MINIMUM=3.
 cargo build --release --locked --bin teamsrelay-light --bin teamsrelay-calling
 ```
 
-- Copy both `.exe` from `target/release` to `app/dist`, or name their folder in `RELAY_ENGINE_DIR`.
+- The app of `windows/` brings both `.exe`. Without it: copy them from `target/release` to `app/dist`, or name their folder in `RELAY_ENGINE_DIR`.
 - `relay.env` and `state/` are those of the working folder; `dist/`, `node_modules/`, `public/` and `src/local/web/` are found from `dist/relay.cjs`. The app can sit in a folder it cannot write to.
 - `npm run relay:login` works while the relay runs: it stops its engine, waits for the sign-in and goes on with it.
 - `RELAY_CALLS=0` leaves the calls to the other devices of the account. `LIGHT_POLL`: seconds between two reads of the chat list.

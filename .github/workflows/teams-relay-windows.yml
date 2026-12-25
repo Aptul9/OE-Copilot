@@ -1,18 +1,18 @@
 name: TeamsRelay Windows
 
-# The tray app of the local relay (teams-relay/windows). A pull request builds and tests it; a push to main also puts it
+# The tray app of the local relay (teams-relay/windows) with the relay in it (teams-relay/app). A pull request builds and tests it; a push to main also puts it
 # among the downloads of servizi.everbright.it, where the installed copies look for a higher version.
 on:
   push:
     branches: [main]
     paths:
       - "teams-relay/windows/**"
-      - "teams-relay/app/public/static/icon.svg"
+      - "teams-relay/app/**"
       - ".github/workflows/teams-relay-windows.yml"
   pull_request:
     paths:
       - "teams-relay/windows/**"
-      - "teams-relay/app/public/static/icon.svg"
+      - "teams-relay/app/**"
       - ".github/workflows/teams-relay-windows.yml"
   workflow_dispatch:
 
@@ -28,7 +28,7 @@ jobs:
     name: Build, tests and installer
     # Inno Setup 6 comes with this image
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 75
     defaults:
       run:
         shell: pwsh
@@ -38,14 +38,25 @@ jobs:
         with:
           persist-credentials: false
 
-      # runs tests/fake-relay.cjs in the installer and update tests
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: teams-relay/app/package-lock.json
 
-      - name: Build and unit tests
-        run: ./build.ps1 -Test
+      # the target folder of the build step below, short: see tools/build-relay.ps1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: teams-relay/app/webapp-rs -> ../../../../../tr
 
+      # the third number of the version is the one of the run: every release is higher than the one before
+      - name: App and unit tests
+        run: ./build.ps1 -Test -BuildNumber $env:GITHUB_RUN_NUMBER
+
+      - name: Relay
+        run: ./tools/build-relay.ps1 -TargetDir "$env:GITHUB_WORKSPACE/../../tr"
+
+      # looks for private data in every file first
       - name: ZIP
         run: ./tools/package.ps1
 
@@ -55,8 +66,11 @@ jobs:
       - name: Install, reinstall and uninstall
         run: ./tools/test-installer.ps1 -Setup ./artifacts/release/TeamsRelay-Windows-x64-Setup.exe -OutputDir "$env:RUNNER_TEMP/installer"
 
-      - name: Update of the installed app
-        run: ./tools/update-smoke.ps1 -Setup ./artifacts/release/TeamsRelay-Windows-x64-Setup.exe -OutputDir "$env:RUNNER_TEMP/update"
+      - name: Updates of the installed app
+        run: ./tools/update-smoke.ps1 -OutputDir "$env:RUNNER_TEMP/update"
+
+      - name: Handover from pm2 and back
+        run: ./tools/test-takeover.ps1 -OutputDir "$env:RUNNER_TEMP/takeover"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -74,7 +88,7 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     # one upload at a time: a newer main waits instead of racing an older one
     concurrency:
       group: servizi-download-teams-relay
@@ -121,6 +135,6 @@ jobs:
           for file in "$NAME.zip" "$NAME-Setup.exe" "$NAME.json"; do
             sum=$(sha256sum "$file" | cut -d' ' -f1)
             ssh "$TARGET" "$file $sum" < "$file"
-            test "$(curl -fsS --max-time 60 "$BASE/$file" | sha256sum | cut -d' ' -f1)" = "$sum"
+            test "$(curl -fsS --max-time 300 "$BASE/$file" | sha256sum | cut -d' ' -f1)" = "$sum"
             echo "$BASE/$file $sum"
           done

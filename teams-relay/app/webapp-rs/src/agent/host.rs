@@ -228,7 +228,11 @@ impl SlotHost {
 pub async fn run_host() -> Result<(), String> {
     let stream = super::ipc::from_env().ok_or("no IPC channel: the light host runs under the supervisor")?;
     let (to_parent, mut messages) = super::ipc::open(stream);
-    let runner: SlotRunner = Rc::new(|slot, env, abort| Box::pin(super::slot::start_slot(slot, env, abort)));
+    let parent = to_parent.clone();
+    let send: super::slot::ToParent = Rc::new(move |m| {
+        parent.send(&m);
+    });
+    let runner: SlotRunner = Rc::new(move |slot, env, abort| Box::pin(super::slot::start_slot(slot, env, abort, Some(send.clone()))));
     let host = SlotHost::new(
         runner,
         Box::new(move |m| {
@@ -237,8 +241,11 @@ pub async fn run_host() -> Result<(), String> {
         TIMING,
     );
     info("light", "host start", &[("pid", (std::process::id() as i64).into())]);
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut term = super::terminate().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let mut int = tokio::signal::windows::ctrl_c().map_err(|e| e.to_string())?;
     loop {
         tokio::select! {
             m = messages.recv() => match m {

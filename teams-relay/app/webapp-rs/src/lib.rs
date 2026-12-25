@@ -27,6 +27,7 @@ pub mod slotdb;
 pub mod slots;
 pub mod state;
 pub mod status;
+#[cfg(unix)]
 pub mod supervisor;
 pub mod uploads;
 pub mod web;
@@ -37,7 +38,7 @@ pub mod zod;
 #[cfg(test)]
 pub static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Shared HTTP client: no redirects, rustls with the webpki roots.
+/// Shared HTTP client: no redirects, rustls with the webpki roots (on Windows its certificate store too).
 pub fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {

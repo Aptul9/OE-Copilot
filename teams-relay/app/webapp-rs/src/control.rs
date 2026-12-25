@@ -2,12 +2,21 @@
 //! (src/lib/control.ts): start, stop, wipe and show the accounts, and the directory of the shared Microsoft accounts.
 
 use crate::web::{Error, Res, err};
+#[cfg(unix)]
 use bytes::Bytes;
+#[cfg(unix)]
 use http_body_util::{BodyExt, Full};
 use serde_json::Value;
 use std::time::Duration;
 
+/// Windows has no supervisor to reach.
+#[cfg(windows)]
+pub async fn call(socket: &str, _method: &str, _path: &str, _body: Option<String>, _wait: Duration) -> Result<(u16, String), String> {
+    Err(connect_text(socket, &std::io::ErrorKind::NotFound.into()))
+}
+
 /// A request on the socket: status and body, or the error text of the connection.
+#[cfg(unix)]
 pub async fn call(socket: &str, method: &str, path: &str, body: Option<String>, wait: Duration) -> Result<(u16, String), String> {
     let run = async {
         let stream = tokio::net::UnixStream::connect(socket).await.map_err(|e| connect_text(socket, &e))?;

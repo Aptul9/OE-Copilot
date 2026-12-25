@@ -61,6 +61,11 @@ ezk-g722 = "0.1"
 flate2 = "1"
 async-trait = "0.1"
 
+# on Windows the certificate store of the system too: the bundled roots miss the CA of a proxy that inspects TLS
+[target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["rustls-tls-native-roots"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 

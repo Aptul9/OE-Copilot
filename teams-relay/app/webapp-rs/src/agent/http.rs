@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 /// Requests that took this long are logged, with when their answer started.
 const SLOW_MS: u128 = 10_000;
 
-/// A client of its own for one slot: no redirects, rustls with the webpki roots.
+/// A client of its own for one slot: no redirects, rustls with the webpki roots (on Windows its certificate store too).
 pub fn slot_http() -> Http {
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).build().expect("HTTP client");
     Rc::new(move |r: Request| {

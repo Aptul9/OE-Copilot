@@ -133,12 +133,12 @@ pub async fn watch_desktop(a: &Agent) {
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()))
             .envs(&d.session)
-            .uid(d.uid)
-            .gid(d.gid)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.uid(d.uid).gid(d.gid);
         // find exits 1 when no window matches; anything else is an error: this account taken as the one in front
         front = match tokio::time::timeout(std::time::Duration::from_secs(3), cmd.status()).await {
             Ok(Ok(s)) if s.success() => true,

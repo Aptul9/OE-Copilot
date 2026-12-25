@@ -432,9 +432,10 @@ impl ChatSvc {
         Ok(Some(id))
     }
 
-    /// A message with people tagged: each mention as the Mention span Teams writes, its person named in
-    /// properties.mentions by mri; a mention whose person is unknown goes as plain "@Name".
-    pub async fn send_mentions(&self, http: &Http, auth: &TeamsAuth, conv: &str, parts: &[Part], mri_of: &dyn Fn(&str) -> Option<String>) -> R<Option<String>> {
+    /// The body of a message with people tagged and its plain text: each mention as the Mention span Teams writes, its
+    /// person named in properties.mentions by mri; a mention whose person is unknown goes as plain "@Name". None when
+    /// it says nothing.
+    fn mentions_body(parts: &[Part], mri_of: &dyn Fn(&str) -> Option<String>) -> Option<(Value, String)> {
         let (mut mentions, mut html, mut plain) = (vec![], String::new(), String::new());
         for p in parts {
             match p {
@@ -460,14 +461,51 @@ impl ChatSvc {
             }
         }
         if js_trim(&plain).is_empty() {
-            return Ok(None);
+            return None;
         }
-        let mut body =
-            json!({ "content": format!("<p>{html}</p>"), "messagetype": "RichText/Html", "contenttype": "Text", "clientmessageid": client_message_id() });
+        let mut body = json!({ "content": format!("<p>{html}</p>"), "messagetype": "RichText/Html", "contenttype": "Text" });
         if !mentions.is_empty() {
             body["properties"] = json!({ "mentions": crate::js::stringify(&Value::Array(mentions)) });
         }
+        Some((body, plain))
+    }
+
+    /// A message with people tagged.
+    pub async fn send_mentions(&self, http: &Http, auth: &TeamsAuth, conv: &str, parts: &[Part], mri_of: &dyn Fn(&str) -> Option<String>) -> R<Option<String>> {
+        let Some((mut body, _)) = Self::mentions_body(parts, mri_of) else { return Ok(None) };
+        body["clientmessageid"] = json!(client_message_id());
         self.post_message(http, auth, conv, body, "sendMentionsMessage", &[]).await
+    }
+
+    /// One of your messages edited, with people tagged.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn edit_mentions(
+        &self,
+        http: &Http,
+        auth: &TeamsAuth,
+        conv: &str,
+        mid: &str,
+        parts: &[Part],
+        mri_of: &dyn Fn(&str) -> Option<String>,
+    ) -> R<bool> {
+        let Some((body, plain)) = Self::mentions_body(parts, mri_of) else { return Ok(false) };
+        let html = parse_teams_message_html(body["content"].as_str().unwrap_or(""), auth.name.as_deref()).html;
+        self.put_edit(http, auth, conv, mid, &body, plain, html, "editMentionsMessage").await
+    }
+
+    /// How far each member of a conversation has read: mri and the id (ms) of the last message read. Empty when the
+    /// service does not say.
+    pub async fn read_marks(&self, http: &Http, auth: &TeamsAuth, conv: &str) -> R<Vec<(String, i64)>> {
+        let url = format!("{SERVER}/api/chatsvc/{}/v1/threads/{}/consumptionhorizons", auth.region, crate::js::encode_uri_component(conv));
+        let r = self.call(http, auth, "GET", &url, false, vec![], 10_000).await?;
+        let marks = if r.ok() { json(&r)?.get("consumptionhorizons").and_then(Value::as_array).cloned().unwrap_or_default() } else { vec![] };
+        let s = |m: &Value, k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        Ok(marks.iter().map(|m| (s(m, "id"), s(m, "consumptionhorizon").split(';').next().and_then(|t| t.parse().ok()).unwrap_or(0))).collect())
+    }
+
+    /// The message is one of yours.
+    pub async fn is_own(&self, http: &Http, auth: &TeamsAuth, conv: &str, mid: &str) -> bool {
+        self.get_message(http, auth, conv, mid).await.is_some_and(|(_, _, mri)| Self::mine(auth, conv, &mri))
     }
 
     /// Author, preview and mri of a message, for the quote of a reply.
@@ -518,16 +556,22 @@ impl ChatSvc {
     pub async fn edit_text(&self, http: &Http, auth: &TeamsAuth, conv: &str, mid: &str, text: &str) -> R<bool> {
         let html = to_paragraphs(text);
         let body = json!({ "content": html, "messagetype": "RichText/Html", "contenttype": "Text" });
-        let r = self.call(http, auth, "PUT", &format!("{}/{mid}", messages_url(auth, conv)), true, crate::js::stringify(&body).into_bytes(), 15_000).await?;
+        self.put_edit(http, auth, conv, mid, &body, text.into(), html, "editTextMessage").await
+    }
+
+    /// An edit; the message shows as edited at once, before the service has it.
+    #[allow(clippy::too_many_arguments)]
+    async fn put_edit(&self, http: &Http, auth: &TeamsAuth, conv: &str, mid: &str, body: &Value, text: String, html: String, what: &str) -> R<bool> {
+        let r = self.call(http, auth, "PUT", &format!("{}/{mid}", messages_url(auth, conv)), true, crate::js::stringify(body).into_bytes(), 15_000).await?;
         if !r.ok() {
             warn(
                 "chatsvc",
-                &format!("editTextMessage HTTP {}", r.status),
+                &format!("{what} HTTP {}", r.status),
                 &[("error", cut(&super::http::text(&r), 200).into()), ("convId", conv.into()), ("mid", mid.into())],
             );
             return Ok(false);
         }
-        self.optimistic.borrow_mut().entry(conv.into()).or_default().edited.insert(mid.into(), (text.into(), html, now_ms() + 8_000));
+        self.optimistic.borrow_mut().entry(conv.into()).or_default().edited.insert(mid.into(), (text, html, now_ms() + 8_000));
         Ok(true)
     }
 

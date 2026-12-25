@@ -39,7 +39,11 @@ fn node() -> String {
 }
 
 struct Process {
+    #[cfg(unix)]
     pid: i32,
+    /// asks the task that waits for the worker to end it now
+    #[cfg(windows)]
+    end: mpsc::UnboundedSender<()>,
     channel: super::ipc::Sender,
     gone: Rc<std::cell::Cell<bool>>,
 }
@@ -51,10 +55,21 @@ impl Worker for Process {
     fn connected(&self) -> bool {
         !self.gone.get() && self.channel.connected()
     }
+    #[cfg(unix)]
     fn kill(&self, signal: i32) {
         if !self.gone.get() {
             // SAFETY: a signal to the worker this process started and has not reaped
             unsafe { libc::kill(self.pid, signal) };
+        }
+    }
+    /// Windows has no signals: the channel closed for SIGTERM, on which the worker ends as cleanly, the process ended
+    /// for SIGKILL.
+    #[cfg(windows)]
+    fn kill(&self, signal: i32) {
+        if signal == SIGKILL {
+            let _ = self.end.send(());
+        } else {
+            self.channel.close();
         }
     }
     fn gone(&self) -> bool {
@@ -63,7 +78,8 @@ impl Worker for Process {
 }
 
 /// The worker as a child of this process: stdin and stdout ignored, stderr to the host's, the channel on fd 3, in the
-/// process group of the host (a stop of the host reaches it). A script runs on Node, a native worker by itself.
+/// process group of the host (a stop of the host reaches it). A script runs on Node, a native worker by itself. On
+/// Windows the channel is stdin and stdout (ipc.rs), and only a native worker knows it.
 pub fn fork_worker() -> Spawn {
     Rc::new(|script: &str, args: &[&str], env: &Env| {
         let mut cmd = if [".mjs", ".cjs", ".js"].iter().any(|x| script.ends_with(x)) {
@@ -75,19 +91,45 @@ pub fn fork_worker() -> Spawn {
         };
         cmd.args(args).env_clear().envs(env);
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
+        #[cfg(unix)]
         let (mut child, ours) = super::ipc::spawn_with_channel(&mut cmd, false).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let (mut child, ours) = {
+            // Winsock does not load without it
+            if let Ok(root) = std::env::var("SystemRoot") {
+                cmd.env("SystemRoot", root);
+            }
+            super::ipc::spawn_with_channel(&mut cmd).map_err(|e| e.to_string())?
+        };
+        #[cfg(unix)]
         let pid = child.id().unwrap_or(0) as i32;
+        #[cfg(windows)]
+        let (end, mut ended) = mpsc::unbounded_channel();
         let (channel, messages) = super::ipc::open(ours);
         let gone = Rc::new(std::cell::Cell::new(false));
         let (tx, exit) = oneshot::channel();
         let done = gone.clone();
         tokio::task::spawn_local(async move {
-            use std::os::unix::process::ExitStatusExt;
+            #[cfg(windows)]
+            tokio::select! {
+                _ = child.wait() => {}
+                Some(()) = ended.recv() => {
+                    let _ = child.start_kill();
+                }
+            }
             let status = child.wait().await.ok();
             done.set(true);
-            let _ = tx.send((status.and_then(|s| s.code()), status.and_then(|s| s.signal())));
+            #[cfg(unix)]
+            let signal = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s));
+            #[cfg(windows)]
+            let signal = None;
+            let _ = tx.send((status.and_then(|s| s.code()), signal));
         });
-        Ok(Spawned { worker: Rc::new(Process { pid, channel, gone }), messages, exit })
+        #[cfg(unix)]
+        let worker = Process { pid, channel, gone };
+        #[cfg(windows)]
+        let worker = Process { end, channel, gone };
+        Ok(Spawned { worker: Rc::new(worker), messages, exit })
     })
 }
 
@@ -125,7 +167,10 @@ pub struct NativeCalls {
 }
 
 const SIGTERM: i32 = libc::SIGTERM;
+#[cfg(unix)]
 const SIGKILL: i32 = libc::SIGKILL;
+#[cfg(windows)]
+const SIGKILL: i32 = 9;
 
 impl NativeCalls {
     pub fn new(l: &Rc<Light>, spawn: Spawn) -> Rc<NativeCalls> {
@@ -163,7 +208,9 @@ impl NativeCalls {
         let io = |e: std::io::Error| Fail::Other(e.to_string());
         super::write_private(&dir.join("discovery.json"), crate::js::stringify(&discovery).as_bytes()).map_err(io)?;
         let audio_token = dir.join("calling-audio-token");
-        let secret: String = super::random_bytes(32).iter().map(|b| format!("{b:02x}")).collect();
+        // the relay of an account on another computer has a token of its own on the server, good for its slot only
+        let given = l.config.env.get("CALL_AUDIO_TOKEN").filter(|t| !t.is_empty()).cloned();
+        let secret: String = given.unwrap_or_else(|| super::random_bytes(32).iter().map(|b| format!("{b:02x}")).collect());
         super::write_private(&audio_token, secret.as_bytes()).map_err(io)?;
         // a previous worker may have died before its terminal DELETE: remove only its saved registration
         let marker = dir.join("owned-registration.json");
@@ -182,6 +229,7 @@ impl NativeCalls {
         }
         let (oid, name) = l.me.borrow().clone();
         let mut env = l.config.env.clone();
+        env.remove("CALL_AUDIO_TOKEN");
         for (k, v) in [
             ("HOST_STATE", dir.display().to_string()),
             ("HOST_BUNDLES", "/app/calling".into()),
@@ -404,11 +452,13 @@ impl NativeCalls {
 pub fn signal_name(s: i32) -> String {
     match s {
         libc::SIGTERM => "SIGTERM".into(),
-        libc::SIGKILL => "SIGKILL".into(),
+        SIGKILL => "SIGKILL".into(),
         libc::SIGINT => "SIGINT".into(),
         libc::SIGABRT => "SIGABRT".into(),
         libc::SIGSEGV => "SIGSEGV".into(),
+        #[cfg(unix)]
         libc::SIGHUP => "SIGHUP".into(),
+        #[cfg(unix)]
         libc::SIGPIPE => "SIGPIPE".into(),
         n => format!("{n}"),
     }
@@ -420,6 +470,7 @@ mod tests {
 
     /// A real Node worker on the channel of fork_worker: it says it is ready, answers a command, ends on SIGTERM. Runs
     /// where NODE_BIN names a Node (scripts/check.sh sets it).
+    #[cfg(unix)]
     #[test]
     fn a_node_worker_talks_over_the_channel_of_fork() {
         if std::env::var("NODE_BIN").map_or(true, |n| n.is_empty()) {
@@ -449,6 +500,100 @@ setInterval(() => {}, 1000);"#,
             let (code, signal) = tokio::time::timeout(Duration::from_secs(10), s.exit).await.expect("in time").expect("exit");
             assert_eq!((code, signal), (Some(0), None));
             assert!(s.worker.gone() && !s.worker.connected());
+        });
+    }
+
+    /// This test binary as the worker of the tests below, where they start it: it says it is ready, answers a command,
+    /// ends with its channel.
+    #[cfg(windows)]
+    #[test]
+    fn worker_of_the_windows_tests() {
+        if std::env::var("TEST_ROLE").as_deref() != Ok("worker") {
+            return;
+        }
+        crate::agent::testing::run(async {
+            // the harness may have left its line open
+            println!();
+            let (out, mut inbox) = crate::agent::ipc::open(crate::agent::ipc::from_env().expect("channel"));
+            out.send(&json!({ "stage": "worker-ready", "slot": std::env::var("ACCOUNT").ok() }));
+            while let Some(m) = inbox.recv().await {
+                out.send(&json!({ "command": m["id"], "ok": m["op"] == "answer" && m["since"] == 123 }));
+            }
+            eprintln!("worker: channel closed");
+            std::process::exit(0);
+        });
+    }
+
+    #[cfg(windows)]
+    const WORKER: [&str; 3] = ["--exact", "agent::calls::tests::worker_of_the_windows_tests", "--nocapture"];
+
+    #[cfg(windows)]
+    fn this_binary() -> String {
+        std::env::current_exe().expect("path").display().to_string()
+    }
+
+    /// The worker of a test, ready and spoken to over its channel.
+    #[cfg(windows)]
+    async fn talked_to() -> Spawned {
+        let env: Env = [("ACCOUNT".to_string(), "4".to_string()), ("TEST_ROLE".to_string(), "worker".to_string())].into_iter().collect();
+        let mut s = fork_worker()(&this_binary(), &WORKER, &env).expect("spawned");
+        let ready = tokio::time::timeout(Duration::from_secs(10), s.messages.recv()).await.expect("in time").expect("message");
+        assert_eq!(ready, json!({ "stage": "worker-ready", "slot": "4" }));
+        assert!(s.worker.connected());
+        assert!(s.worker.send(&json!({ "id": 1, "op": "answer", "since": 123 })));
+        let answer = tokio::time::timeout(Duration::from_secs(10), s.messages.recv()).await.expect("in time").expect("message");
+        assert_eq!(answer, json!({ "command": 1, "ok": true }));
+        s
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_worker_on_windows_talks_over_its_stdio_and_ends_with_the_channel_or_killed() {
+        crate::agent::testing::run(async {
+            for (signal, code) in [(SIGTERM, 0), (SIGKILL, 1)] {
+                let s = talked_to().await;
+                s.worker.kill(signal);
+                let exit = tokio::time::timeout(Duration::from_secs(10), s.exit).await.expect("in time").expect("exit");
+                assert_eq!(exit, (Some(code), None));
+                assert!(s.worker.gone() && !s.worker.connected());
+            }
+        });
+    }
+
+    /// This test binary as the parent of a worker, until it is killed.
+    #[cfg(windows)]
+    #[test]
+    fn parent_of_the_windows_tests() {
+        if std::env::var("TEST_ROLE").as_deref() != Ok("parent") {
+            return;
+        }
+        crate::agent::testing::run(async {
+            let _worker = talked_to().await;
+            eprintln!("parent: worker ready");
+            std::future::pending::<()>().await;
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_worker_on_windows_ends_when_its_parent_is_killed() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        crate::agent::testing::run(async {
+            let mut parent = tokio::process::Command::new(this_binary())
+                .args(["--exact", "agent::calls::tests::parent_of_the_windows_tests", "--nocapture"])
+                .env("TEST_ROLE", "parent")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("parent");
+            // the worker writes to the stderr of its parent: it ends once both are gone
+            let mut lines = BufReader::new(parent.stderr.take().expect("stderr")).lines();
+            let mut next = async || tokio::time::timeout(Duration::from_secs(20), lines.next_line()).await.expect("in time").expect("line");
+            assert_eq!(next().await.as_deref(), Some("parent: worker ready"));
+            parent.kill().await.expect("killed");
+            assert_eq!(next().await.as_deref(), Some("worker: channel closed"));
+            assert_eq!(next().await, None);
         });
     }
 }

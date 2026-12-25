@@ -78,6 +78,9 @@ class ServerError extends Error {
   }
 }
 
+// Why the server did not answer last, and since when it does not (ms); refused: the token of this relay is no good
+export type LinkProblem = { text: string; since: number; refused: boolean };
+
 // What the server has taken, by digest: what changed since goes in the next sync
 type Sent = {
   chats: string;
@@ -145,7 +148,10 @@ export class ServerLink {
   private viewingTs = 0;
   // the clock of the server minus the clock of this computer, in seconds; null until the server answered
   private offset: number | null = null;
-  private readonly errors = new Map<string, string>();
+  // the loops that fail now
+  private readonly problems = new Map<string, LinkProblem>();
+  // when the server last took a sync (ms), 0 before the first one
+  lastSync = 0;
   // rows the server would refuse, logged once each
   private readonly leftOut = new Set<string>();
   // files a sync named that did not go for a failure of the server or of the network: they go at the next sync, logged
@@ -189,17 +195,23 @@ export class ServerLink {
         wait = await step();
         if (failures) log.info("server", `${name}: back`);
         failures = 0;
-        this.errors.delete(name);
+        this.problems.delete(name);
       } catch (e) {
         if (signal.aborted) break;
         failures++;
         const text = errorText(e);
-        if (this.errors.get(name) !== text) log.warn("server", `${name}: ${text}`);
-        this.errors.set(name, text);
+        const before = this.problems.get(name);
+        if (before?.text !== text) log.warn("server", `${name}: ${text}`);
+        this.problems.set(name, { text, since: before?.since ?? Date.now(), refused: e instanceof ServerError && e.status === 401 });
         wait = Math.min(30_000, 1000 * 2 ** Math.min(failures - 1, 5));
       }
       await pause(wait, signal);
     }
+  }
+
+  // null while the server answers
+  get problem(): LinkProblem | null {
+    return [...this.problems.values()].sort((a, b) => Number(b.refused) - Number(a.refused) || a.since - b.since)[0] ?? null;
   }
 
   private async call(method: string, p: string, o: { json?: unknown; body?: Uint8Array<ArrayBuffer>; timeout?: number } = {}): Promise<Response> {
@@ -238,7 +250,10 @@ export class ServerLink {
     const { body, complete, commit } = changes;
     const live = this.live();
     if (Object.keys(live.state).length) body.state = { ...body.state, ...live.state };
-    if (Object.keys(body).length > 1) await this.call("POST", "/api/relay/sync", { json: { ...body, now: Date.now() } satisfies SyncBody, timeout: 60_000 });
+    if (Object.keys(body).length > 1) {
+      await this.call("POST", "/api/relay/sync", { json: { ...body, now: Date.now() } satisfies SyncBody, timeout: 60_000 });
+      this.lastSync = Date.now();
+    }
     commit();
     live.commit();
     // what is left goes at the next sync, which reads again even without a new write

@@ -456,7 +456,7 @@ pub async fn serve() -> i32 {
     let mut w = Worker { e, out, state_dir, call: None, idle_since: Instant::now(), token_expiry, pending: vec![] };
     w.send(json!({ "stage": "worker-ready" }));
     let mut tick = tokio::time::interval(Duration::from_millis(500));
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut term = crate::agent::terminate().ok();
     loop {
         // the token renewed ahead of its end, idle or in a call: a call that rings needs it at once (attach, progress,
         // accept), and the lifetime of a Skype token follows the access token it came from (1260 s seen, 2026-11-15)

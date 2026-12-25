@@ -34,6 +34,9 @@ pub struct Config {
     pub status_db: PathBuf,
     /// the environment this was read from: the calling worker starts on it
     pub env: Env,
+    /// LOCAL_RELAY=1: the engine of a relay on its owner's computer (app/src/local/engine.ts). Its parent signs in and
+    /// writes the token file, and sends the notifications
+    pub relay: bool,
     pub native_calls: bool,
     pub calling_host: String,
     pub call_audio_url: String,
@@ -132,6 +135,7 @@ pub fn load(env: &Env) -> R<Config> {
         light_poll,
         status_db: app_db.parent().map(PathBuf::from).unwrap_or_default().join("status.db"),
         env: env.clone(),
+        relay: given(env, "LOCAL_RELAY") == Some("1"),
         native_calls: given(env, "NATIVE_CALLS") == Some("1"),
         // the calling worker in Rust (teamsrelay-calling) unless CALLS_RUST is 0: the Node host of Teams web's calling stack
         calling_host: given(env, "CALLING_HOST")
@@ -139,6 +143,7 @@ pub fn load(env: &Env) -> R<Config> {
             .to_string(),
         call_audio_url: given(env, "CALL_AUDIO_URL").map(String::from).unwrap_or_else(|| format!("wss://{domain}/api/call/audio/socket?a={slot}")),
         alert_sign_in: match given(env, "SHARED_BROKER_ACCOUNT") {
+            _ if given(env, "ALERT_SIGN_IN").is_some() => given(env, "ALERT_SIGN_IN").unwrap_or("").into(),
             Some(a) => format!("Sign in again to {a} in the Account window of the calendar, then check its Chat Teams capability"),
             None => "Open the remote desktop of the account and sign in again".into(),
         },
@@ -210,6 +215,9 @@ mod tests {
         assert_eq!(c.calling_host, "/app/teamsrelay-calling");
         assert_eq!(load(&env(&[("CALLS_RUST", "0")])).expect("config").calling_host, "/app/calling-live-host.mjs");
         assert_eq!(load(&env(&[("CALLS_RUST", "0"), ("CALLING_HOST", "/opt/h.mjs")])).expect("config").calling_host, "/opt/h.mjs");
+        assert!(!c.relay && c.alert_sign_in.starts_with("Open the remote desktop"));
+        let r = load(&env(&[("LOCAL_RELAY", "1"), ("ALERT_SIGN_IN", "Run npm run relay:login on test-pc")])).expect("config");
+        assert_eq!((r.relay, r.alert_sign_in.as_str()), (true, "Run npm run relay:login on test-pc"));
         assert!(load(&env(&[("LIGHT_POLL", "5")])).is_err());
         assert!(load(&env(&[("ACCOUNT", "x")])).is_err());
     }

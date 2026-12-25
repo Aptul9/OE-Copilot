@@ -1,12 +1,16 @@
 //! The images of the messages of a light account (the part of src/agent/media.ts it uses): data/N/media, a file written
-//! once and kept while a row names it. An image of AMS is fetched with the chatsvc token.
+//! once and kept while a row names it. An image of AMS is fetched with the chatsvc token. The attachments of the slot of
+//! a relay (data/N/files), with a SharePoint token of the same sign-in.
 
 use super::http::{Http, send};
-use super::{text_of, warn};
+use super::token::Token;
+use super::web::media::{MAX_DOWNLOAD, download_file, is_share_point_url};
+use super::{Fail, text_of, warn};
+use base64::Engine;
 use sha1::Digest;
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Maximum size of an image fetched from a message.
 const MAX_IMAGE: usize = 8_000_000;
@@ -83,11 +87,84 @@ impl Media {
         std::fs::write(self.dir.join(format!("{key}.{ext}")), &data).ok()?;
         Some(format!("{key}.{ext}"))
     }
+
+    /// A SharePoint or OneDrive attachment, by its address: the shares API of its site takes the address and answers with
+    /// a link that carries its own short permission. File name in `files`, or why not.
+    pub async fn download(&self, files: &Path, token: &Token, url: &str, name: &str) -> Result<String, &'static str> {
+        let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).filter(|_| is_share_point_url(url)).ok_or("not-sharepoint")?;
+        let file = download_file(url, name);
+        if files.join(&file).exists() {
+            return Ok(file);
+        }
+        let access = token.access_token(&format!("https://{host}/.default")).await.map_err(|e| {
+            warn("download", &text_of(&e), &[]);
+            if matches!(e, Fail::SignedOut(_)) { "signed-out" } else { "unreachable" }
+        })?;
+        let share = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(url);
+        let mut at = format!("https://{host}/_api/v2.0/shares/u!{share}/driveItem/content");
+        let mut headers = vec![("Authorization", format!("Bearer {access}"))];
+        for _ in 0..5 {
+            let r = send(&self.http, "GET", &at, std::mem::take(&mut headers), vec![], 300_000).await.map_err(|e| {
+                warn("download", &text_of(&e), &[]);
+                "unreachable"
+            })?;
+            match (r.status, r.header("location")) {
+                (200, _) if r.body.len() > MAX_DOWNLOAD => return Err("too-large"),
+                (200, _) => {
+                    let _ = std::fs::create_dir_all(files);
+                    return std::fs::write(files.join(&file), &r.body).map(|_| file).map_err(|_| "not-saved");
+                }
+                (300..400, Some(l)) => {
+                    at = url::Url::parse(&at).and_then(|u| u.join(l)).map(String::from).ok().filter(|u| is_share_point_url(u)).ok_or("refused")?;
+                }
+                (status, _) => {
+                    warn("download", "refused", &[("status", status.into())]);
+                    return Err(if status == 404 { "not-found" } else { "refused" });
+                }
+            }
+        }
+        Err("refused")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attachment_comes_with_a_token_of_its_site_and_says_why_when_it_does_not() {
+        use crate::agent::testing::{Net, response, run, temp_dir};
+        let (net, dir) = (Net::new(), temp_dir());
+        let file = dir.join("light-token.json");
+        std::fs::write(&file, r#"{"refreshToken":"rt","clientId":"c","tenantId":"t","region":"emea","expiresOn":1}"#).expect("token");
+        let token = Token::new(file, None, net.http());
+        let media = Media::new(dir.join("media"), net.http());
+        let files = dir.join("files");
+        net.respond(|s| match s.url.as_str() {
+            u if u.contains("/oauth2/v2.0/token") => response(200, &[], r#"{"access_token":"sp","expires_in":3600}"#),
+            u if u.contains("/shares/") && s.header("authorization") == Some("Bearer sp") => {
+                response(302, &[("Location", "/_layouts/15/download.aspx?tempauth=x")], "")
+            }
+            u if u.contains("download.aspx") && s.header("authorization").is_none() => response(200, &[], "hello"),
+            _ => response(403, &[], ""),
+        });
+        let url = "https://contoso-my.sharepoint.com/personal/a/Documents/Report.PDF";
+        let got = run(media.download(&files, &token, url, "Report.PDF")).expect("downloaded");
+        assert_eq!((got.as_str(), std::fs::read(files.join(&got)).expect("file")), (download_file(url, "Report.PDF").as_str(), b"hello".to_vec()));
+        let asked = net.requests();
+        assert!(asked[0].text().contains("scope=https%3A%2F%2Fcontoso-my.sharepoint.com%2F.default"), "{}", asked[0].text());
+        assert!(asked[1].url.starts_with("https://contoso-my.sharepoint.com/_api/v2.0/shares/u!aHR0cHM6"), "{}", asked[1].url);
+        // saved once
+        run(media.download(&files, &token, url, "Report.PDF")).expect("saved");
+        assert_eq!(net.requests().len(), 3);
+
+        // a redirect away from SharePoint is not followed, another site is never asked
+        net.respond(|s| if s.url.contains("/shares/") { response(302, &[("Location", "https://evil.example/x")], "") } else { response(200, &[], "{}") });
+        assert_eq!(run(media.download(&files, &token, "https://contoso-my.sharepoint.com/b", "b.txt")), Err("refused"));
+        net.respond(|_| response(404, &[], ""));
+        assert_eq!(run(media.download(&files, &token, "https://contoso-my.sharepoint.com/c", "c.txt")), Err("not-found"));
+        assert_eq!(run(media.download(&files, &token, "https://contoso.example/x", "x")), Err("not-sharepoint"));
+    }
 
     #[test]
     fn names_and_placeholders() {

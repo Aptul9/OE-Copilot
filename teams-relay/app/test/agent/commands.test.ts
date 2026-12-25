@@ -34,6 +34,7 @@ vi.mock("@/agent/teams/actions", () => ({
 vi.mock("@/agent/teams/mentions", () => ({
   readMembers: vi.fn(async () => ["ROSSI Anna", "BIANCHI Luca"]),
   sendWithMentions: vi.fn(async () => "sent" as const),
+  editWithMentions: vi.fn(async () => true),
 }));
 
 const message = (mid: string, text: string): PageMessage => ({
@@ -307,6 +308,13 @@ describe("command handlers", () => {
     expect(evaluated).toContain("readMessages");
     vi.mocked(mentionActions.sendWithMentions).mockResolvedValueOnce("failed");
     expect(await runCommand(agent(), cmd("sendmentions", "Anna Rossi", JSON.stringify({ parts })))).toBe("failed");
+  });
+
+  it("editmentions: hands the message and its parts to Teams, done once the editor closed", async () => {
+    const parts = [{ text: "Hi " }, { mention: "ROSSI Anna" }];
+    expect(await runCommand(agent(), cmd("editmentions", "Anna Rossi", JSON.stringify({ mid: "7", parts })))).toBe("done");
+    expect(mentionActions.editWithMentions).toHaveBeenCalledWith(expect.anything(), "Anna Rossi", "7", parts);
+    expect(await runCommand(agent(), cmd("editmentions", "Anna Rossi", JSON.stringify({ parts })))).toBe("failed");
   });
 
   it("sendmentions: nothing to send, nothing typed", async () => {

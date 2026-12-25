@@ -6,8 +6,8 @@ import { CALL_FRESH_FOR, InCall, inCallOf, STATE } from "@/shared/slot-db/state"
 
 describe("call commands", () => {
   it("come last, after every earlier type, which keeps its name", () => {
-    expect(COMMAND_TYPES.slice(-4)).toEqual(["answer", "hangup", "mute", "call"]);
-    expect(COMMAND_TYPES.indexOf("check")).toBe(COMMAND_TYPES.length - 5);
+    const at = COMMAND_TYPES.indexOf("check");
+    expect(COMMAND_TYPES.slice(at + 1, at + 5)).toEqual(["answer", "hangup", "mute", "call"]);
     // a call placed from the app opens its chat: the loop runs it, not the call watch
     expect(CALL_COMMANDS).toEqual(["answer", "hangup", "mute"]);
   });

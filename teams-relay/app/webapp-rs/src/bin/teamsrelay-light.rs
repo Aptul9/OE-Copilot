@@ -1,9 +1,9 @@
 //! TeamsRelay light agent in Rust (src/agent/light/main.ts):
 //!   teamsrelay-light --host    runs the slots the supervisor sends over IPC, all in this process
 //!   teamsrelay-light --check   checks the runtime (SQLite), then exits
-//!   teamsrelay-light           runs the one slot of its environment until SIGTERM
+//!   teamsrelay-light           runs the one slot of its environment until SIGTERM (ctrl-c or ctrl-break on Windows)
 
-use teamsrelay_web::agent::{host, info, slot, warn};
+use teamsrelay_web::agent::{host, info, slot, terminate, warn};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,12 +23,12 @@ fn main() {
             let abort = host::Abort::new();
             let stop = abort.clone();
             tokio::task::spawn_local(async move {
-                if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                if let Ok(mut term) = terminate() {
                     term.recv().await;
                 }
                 stop.abort();
             });
-            slot::start_slot(0, env, abort).await
+            slot::start_slot(0, env, abort, None).await
         };
         match done {
             Ok(()) => 0,

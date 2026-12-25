@@ -10,6 +10,7 @@ import { check } from "./check";
 import { deleteCommand } from "./delete";
 import { download } from "./download";
 import { edit } from "./edit";
+import { editMentions } from "./edit-mentions";
 import { members } from "./members";
 import { open } from "./open";
 import { react } from "./react";
@@ -51,6 +52,7 @@ const HANDLERS: Record<CommandType, Handler> = {
   hangup: byCallWatch,
   mute: byCallWatch,
   call,
+  editmentions: editMentions,
 };
 
 // resync and recheck end as done whatever happened on Teams, like in the Python agent; an unknown type ends as done

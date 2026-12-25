@@ -6,6 +6,7 @@ on:
     paths:
       - "teams-relay/**"
       - "!teams-relay/mobile/**"
+      - "!teams-relay/windows/**"
       - "scripts/check.sh"
       - ".github/workflows/teams-relay.yml"
       - ".github/workflows/teams-relay-check.yml"

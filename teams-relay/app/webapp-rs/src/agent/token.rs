@@ -248,14 +248,14 @@ mod tests {
 
     #[test]
     fn keeps_the_rolled_refresh_token_with_the_expiry_of_the_first_readable_by_its_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
         let net = Net::new();
         granted(&net, "at-1", "rt-rolled");
         let (file, token) = setup(&net, Rc::new(Cell::new(1_000_000)));
         run(token.access_token(IC3)).expect("token");
         let saved = StoredToken::load(&file).expect("saved");
         assert_eq!((saved.refresh_token.as_str(), saved.expires_on), ("rt-rolled", 2_000));
-        assert_eq!(std::fs::metadata(&file).expect("file").permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).expect("file").permissions()) & 0o777, 0o600);
     }
 
     #[test]

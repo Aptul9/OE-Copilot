@@ -195,6 +195,11 @@ export class SlotStore {
       .all() as PendingCommand[];
   }
 
+  // A call placed or answered from the app that is on its way: the call shows in progress seconds later
+  callAsked(): boolean {
+    return !!this.db.prepare("SELECT 1 FROM commands WHERE type IN ('call', 'answer') AND status IN ('pending', 'running') AND ts > ? LIMIT 1").get(nowSeconds() - 60);
+  }
+
   hasPendingCommands(): boolean {
     return !!this.db.prepare("SELECT 1 FROM commands WHERE status='pending' LIMIT 1").get();
   }

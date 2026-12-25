@@ -29,6 +29,8 @@ export const COMMAND_TYPES = [
   "mute",
   // a 1:1 audio call to the person of the chat arg1: run by the loop, which opens the chat (src/agent/commands/call.ts)
   "call",
+  // edit with people tagged (EditMentionArgs), queued by the local relay for an edit that carries mentions
+  "editmentions",
 ] as const;
 export type CommandType = (typeof COMMAND_TYPES)[number];
 
@@ -80,6 +82,8 @@ const MentionPart = z.union([z.object({ text: z.string() }), z.object({ mention:
 export type MentionPart = z.infer<typeof MentionPart>;
 export const MentionArgs = z.object({ parts: z.array(MentionPart).catch([]) });
 export type MentionArgs = z.infer<typeof MentionArgs>;
+export const EditMentionArgs = z.object({ mid: text, parts: z.array(MentionPart).catch([]) });
+export type EditMentionArgs = z.infer<typeof EditMentionArgs>;
 
 // answer: the call, by when it started ringing (since of the call state, ms)
 export const AnswerArgs = z.object({ since: z.number().catch(0) });

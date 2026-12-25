@@ -38,6 +38,8 @@ const Env = z.object({
   RELAY_BROWSER: z.enum(["0", "1"]).default("0"),
   // seconds without a tool call after which that browser closes; the next call opens it again
   RELAY_BROWSER_IDLE: z.coerce.number().int().min(1).max(86_400).default(900),
+  // joined to a server, the mailbox of the account through this relay too (mail-link.ts): 0 turns it off
+  RELAY_MAIL: z.enum(["0", "1"]).default("1"),
   // what reads Teams: its page in the browser of the relay, or the Rust engine without a window (engine.ts), whose
   // sign-in the browser renews headless (sign-in.ts)
   RELAY_ENGINE: z.enum(["browser", "rust"]).default("browser"),
@@ -72,6 +74,7 @@ export type Config = AgentSettings & {
   server: { url: string; token: string } | null;
   browserArgs: string[];
   engine: { rust: boolean; bin: string; callingBin: string; calls: boolean; pollSeconds: number };
+  mail: boolean;
   statusFile: string;
   // the browser for MCP clients: its profile, the folder its screenshots go to, its idle time; null when off
   browser: { profileDir: string; outputDir: string; idleMs: number } | null;
@@ -116,6 +119,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       calls: e.RELAY_CALLS === "1",
       pollSeconds: e.LIGHT_POLL,
     },
+    mail: !!server && e.RELAY_MAIL === "1",
     statusFile: path.join(stateDir, "status.json"),
     api: {
       bind: e.RELAY_BIND,

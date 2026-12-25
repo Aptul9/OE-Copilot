@@ -24,7 +24,12 @@ export type RelayStatus = {
   lastSync: string | null;
   // when the Microsoft sign-in in use ends, null when the engine does not know (browser)
   tokenUntil: string | null;
+  // the mailbox for the server (mail-link.ts), apart from the state above: ok, off (RELAY_MAIL=0 or no server), signin
+  // (relay:login), failed (Outlook's sign-in or the server do not answer, or the server does not take it)
+  mail: RelayMail;
 };
+
+export type RelayMail = "ok" | "off" | "signin" | "failed";
 
 // the build of dist/relay.cjs (scripts/bundles.mjs)
 export const BUILD = process.env.RELAY_BUILD || "dev";
@@ -79,6 +84,9 @@ export function inCallNow(store: Pick<SlotStore, "getState" | "callAsked">, now 
   return !!ringingCall(parseState(CallState, store.getState(STATE.call)), now) || !!inCallOf(parseState(InCall, store.getState(STATE.inCall)), now) || store.callAsked();
 }
 
+export const mailOf = (m: { refused: string; signedIn: boolean; serving: boolean } | null): RelayMail =>
+  !m ? "off" : m.refused ? "signin" : m.signedIn && m.serving ? "ok" : "failed";
+
 export class StatusFile {
   private written = "";
   private writtenAt = 0;
@@ -88,7 +96,7 @@ export class StatusFile {
     private readonly fixed: Pick<RelayStatus, "engine">,
   ) {}
 
-  write(s: Pick<RelayStatus, "state" | "detail" | "account" | "busy" | "lastSync" | "tokenUntil">, now = Date.now()) {
+  write(s: Pick<RelayStatus, "state" | "detail" | "account" | "busy" | "lastSync" | "tokenUntil" | "mail">, now = Date.now()) {
     const { lastSync, ...rest } = s;
     // a sync every few seconds is no change
     const what = JSON.stringify([rest, !!lastSync]);

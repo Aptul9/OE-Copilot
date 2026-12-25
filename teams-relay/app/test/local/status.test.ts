@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { SlotStore } from "@/agent/store/slot-store";
-import { inCallNow, stateOf, StatusFile, type StatusInputs } from "@/local/status";
+import { inCallNow, mailOf, stateOf, StatusFile, type StatusInputs } from "@/local/status";
 import { STATE, type AgentHealth } from "@/shared/slot-db/state";
 import { tempDir } from "../helpers";
 
@@ -66,8 +66,18 @@ describe("busy", () => {
   });
 });
 
+describe("mail", () => {
+  it("has a state of its own", () => {
+    expect(mailOf(null)).toBe("off");
+    expect(mailOf({ refused: "", signedIn: true, serving: true })).toBe("ok");
+    expect(mailOf({ refused: "login_required", signedIn: true, serving: true })).toBe("signin");
+    expect(mailOf({ refused: "", signedIn: true, serving: false })).toBe("failed");
+    expect(mailOf({ refused: "", signedIn: false, serving: false })).toBe("failed");
+  });
+});
+
 describe("status.json", () => {
-  const some = { state: "connected", detail: "Teams is connected", account: "me@contoso.example", busy: false, tokenUntil: null } as const;
+  const some = { state: "connected", detail: "Teams is connected", account: "me@contoso.example", busy: false, tokenUntil: null, mail: "ok" } as const;
   const iso = (ms: number) => new Date(ms).toISOString();
 
   it("is written whole at every change, and again within 30 s", () => {

@@ -39,11 +39,13 @@ import * as bridgeScripts from "./call-bridge-page";
 import { loadConfig, readToken, type Config } from "./config";
 import { RelayDevices } from "./devices";
 import { Engine, engineEnv, engineSlot } from "./engine";
+import { MailLink } from "./mail-link";
+import { MailSignIn, mailTokenFile } from "./mail-sign-in";
 import { acquireLock, acquireLoginLock, LOGIN_TIMEOUT_MS, LockError, loginAsked } from "./lock";
 import { appFiles, startServer } from "./server";
 import { ServerLink, ServerNotifier } from "./server-link";
 import { headlessBrowser, lightTokenFile, SignIn } from "./sign-in";
-import { inCallNow, StatusFile, stateOf } from "./status";
+import { inCallNow, mailOf, StatusFile, stateOf } from "./status";
 import { onStop } from "./stop";
 
 // the bundle is dist/relay.cjs in app/: the page of the app is in src/local/web, the files it shares with the web app
@@ -169,13 +171,18 @@ async function run(config: Config) {
   const health = () => parseState<AgentHealth | null>(AgentHealth, store.getState(STATE.health), null);
   const account = () => parseState(Identity, store.getState(STATE.me)).email;
   const engine = rust ? new Engine({ command: config.engine.bin, env: engineEnv(process.env), slot: engineSlot(config, process.env), notifier }) : null;
+  // the mailbox of the account for the server joined, whatever Teams does
+  const mail = config.mail ? new MailSignIn({ file: mailTokenFile(config.stateDir) }) : undefined;
+  const mailLink = mail && config.server ? new MailLink({ ...config.server, mail }) : null;
   const signIn = rust
-    ? new SignIn({ file: lightTokenFile(config.stateDir), account, refusedByTeams: () => health()?.teams === "login", launch: headlessBrowser(config) })
+    ? new SignIn({ file: lightTokenFile(config.stateDir), account, mail, refusedByTeams: () => health()?.teams === "login", launch: headlessBrowser(config) })
     : null;
   const loop =
     engine && signIn
       ? runRust(config, engine, signIn, lock, stopped.signal)
       : runAgent({ config, store, notifier, media, detector: new NewMessageDetector() }, keeper, stopped.signal);
+  const mailing = rust ? undefined : mail?.run(stopped.signal, () => health()?.teams === "ok", () => keeper.context(), account);
+  mailLink?.start();
   const status = new StatusFile(config.statusFile, { engine: rust ? "rust" : "browser" });
   const iso = (ms: number) => (ms > 0 ? new Date(ms).toISOString() : null);
   const look = () => {
@@ -191,7 +198,7 @@ async function run(config: Config) {
       tokenUntil,
       engineDown: engine?.down ? engine.problem : "",
     });
-    status.write({ ...state, account: account(), busy: inCallNow(store), lastSync: iso(link?.lastSync ?? 0), tokenUntil: iso(tokenUntil * 1000) });
+    status.write({ ...state, account: account(), busy: inCallNow(store), lastSync: iso(link?.lastSync ?? 0), tokenUntil: iso(tokenUntil * 1000), mail: mailOf(mail && mailLink ? { refused: mail.refused, signedIn: mail.state() === "ok", serving: mailLink.serving } : null) });
   };
   look();
   const looking = setInterval(look, 500);
@@ -208,8 +215,10 @@ async function run(config: Config) {
     status.remove();
     bridge?.stop();
     await browserLink?.stop();
+    await mailLink?.stop();
     await keeper.close();
     await loop;
+    await mailing;
     await linked;
     await server.close();
     devices.close();

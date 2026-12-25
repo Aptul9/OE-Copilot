@@ -25,6 +25,10 @@ export const CALL_AUDIO_PATH = "/api/call/audio/socket";
 export const RELAY_BROWSER_PATH = "/api/relay/browser/socket";
 export const MAX_BROWSER_MESSAGE = 32 * 1024 * 1024;
 
+// The websocket of the mail of a relay: the relay (src/local/mail-link.ts) opens it on the server (webapp-rs,
+// src/mailhub.rs), which sends requests for the mailbox down it
+export const RELAY_MAIL_PATH = "/api/relay/mail/socket";
+
 // The host of the page a browser tool opens (its url argument), for the logs; "" for the other tools
 export function urlHost(args: unknown): string {
   const url = (args as { url?: unknown } | null)?.url;

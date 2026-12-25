@@ -1,12 +1,13 @@
 import { type Agent, WebSocket } from "undici";
 
 // The websockets this relay opens to the server it joined, with its token: the browser for MCP clients
-// (browser-link.ts) and the sound of a call (call-bridge.ts).
+// (browser-link.ts), the mail of the account (mail-link.ts) and the sound of a call (call-bridge.ts).
 
 // What a link needs of a websocket: undici's, or a fake in the tests
 export type LinkSocket = {
   binaryType?: string;
   readyState: number;
+  bufferedAmount?: number;
   send(data: string | Uint8Array): void;
   close(): void;
   onopen: ((ev: unknown) => void) | null;

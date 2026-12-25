@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { SEL, TEXTS } from "@/agent/teams/selectors";
 import { ownMessageSent } from "@/agent/teams/scripts/compose";
-import { composerMentionNames, mentionOptionPoint } from "@/agent/teams/scripts/mentions";
+import { composerMentionNames, editorMentionNames, mentionOptionPoint } from "@/agent/teams/scripts/mentions";
 import { fixture, withChrome } from "./chrome";
 
 const chrome = withChrome();
@@ -35,6 +35,17 @@ describe("person picked in the compose box, captured", () => {
   it("reads the name of the mention, words joined as Teams shows them", async () => {
     await chrome.page.setContent(fixture("mention-picked.html"));
     expect(await chrome.page.evaluate(composerMentionNames, SEL)).toEqual(["LOM Miv"]);
+    // a message being edited has an editor of its own, inside its item
+    expect(await chrome.page.evaluate(editorMentionNames, SEL)).toEqual([]);
+    await chrome.page.evaluate(() => {
+      const item = document.createElement("div");
+      item.setAttribute("data-tid", "chat-pane-item");
+      const box = document.querySelector('[data-tid="ckeditor"]')!;
+      box.replaceWith(item);
+      item.append(box);
+    });
+    expect(await chrome.page.evaluate(editorMentionNames, SEL)).toEqual(["LOM Miv"]);
+    expect(await chrome.page.evaluate(composerMentionNames, SEL)).toEqual([]);
     await chrome.page.setContent('<div data-tid="ckeditor" contenteditable="true"><p>no one</p></div>');
     expect(await chrome.page.evaluate(composerMentionNames, SEL)).toEqual([]);
   });

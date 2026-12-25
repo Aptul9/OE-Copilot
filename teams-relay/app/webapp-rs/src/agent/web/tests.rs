@@ -85,7 +85,7 @@ fn state(a: &Agent, k: &str) -> Value {
 
 #[test]
 fn every_page_script_is_a_function() {
-    assert_eq!(check_scripts(), 48);
+    assert_eq!(check_scripts(), 49);
 }
 
 #[test]

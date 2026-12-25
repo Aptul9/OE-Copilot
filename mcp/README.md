@@ -88,7 +88,20 @@ Tools: `communication_accounts`, `email_folders|list|search|read|thread|send|rep
 
 Mail compose, same schema for Outlook and Gmail: `email_send` (to, cc, bcc, reply_to, files, draft; HTML body when the text looks like HTML), `email_reply` and `email_reply_all` (thread kept, original quoted, to/cc added to the original recipients), `email_forward` (comment, original attachments kept), `email_draft_update` (recipient lists replace, text replaces the author part and keeps the quote, files added), `email_draft_send`, `email_draft_delete`. `email_send.message_id` is the old reply path (recipients replace the original ones, no quote).
 
-Outlook files: under 3,000,000 bytes in one POST on `attachments`; from there up to Outlook's 150 MB, through an upload session (`attachments/createUploadSession`, then PUT ranges of 3 MiB to its pre-authenticated `UploadUrl`, no token, until 201). A new message whose files reach 3,000,000 bytes in total is built as a draft, its files attached one by one, then sent (`sendmail` carries them inline in one request). A draft this call made is deleted when a later step fails. An Outlook refusal is the tool error `PROVIDER_ERROR` with Outlook's status, error code and message (`Outlook answered 413 on POST me/messages/{id}/attachments: ErrorX: ...`).
+### Approval and receipt
+
+`src/approval.rs`. A call that would send a mail (`email_send`, `email_reply`, `email_reply_all`, `email_forward` without `draft: true`, `email_draft_send`) answers `resultType: input_required` with a form (`elicitation/create`, MCP 2026-07-28). The client shows it and repeats the call with `inputResponses` and `requestState`. Chat messages go without a form. Only `action: accept` with `decision: send` or `send_hour` sends: OpenCode accepts a form without fields by itself, so an accept alone is no yes.
+
+- The text is in the form's `message` and again in the description of its first field, escaped as Markdown: OpenChamber draws only the fields.
+- A mail is saved as a draft first and read back from the mailbox for the form; the yes sends that draft. A no deletes a draft the call itself saved.
+- `send_hour` also lets the same OpenCode session (`_meta["ai.opencode/sessionID"]`) send mail for one hour without a form, from any mailbox; the choice is offered only when the client names its session. Kept in memory: a restart asks again.
+- `requestState` is signed with the handle key and holds the tool, a digest of the arguments, the draft and a digest of its content, a nonce and an expiry (12 hours). A draft that changed meanwhile is shown again. Each state sends once; the used ones are kept in memory, so a restart forgets them.
+- A client that does not declare form elicitation in the request, 2025-era clients included, gets `APPROVAL_UNAVAILABLE` and nothing is sent.
+- The gate stops mistakes, not a hostile holder of `MCP_HTTP_TOKEN`: whoever holds the token can answer its own form.
+
+The answer is a receipt: `status` (`confirmed`, `unconfirmed`, `partial` for a burst), `sent_at`, `message_id`, `text_matches`, for mail also subject, recipients, file names and `no_form_until` while the hour runs. Outlook: the message with the draft's Message-ID, looked up in Sent for up to 15 seconds. Gmail: the sent message, once labelled `SENT`. Teams, Slack and Google Chat: the message in the provider's own answer.
+
+Outlook files: under 3,000,000 bytes in one POST on `attachments`; from there up to Outlook's 150 MB, through an upload session (`attachments/createUploadSession`, then PUT ranges of 3 MiB to its pre-authenticated `UploadUrl`, no token, until 201). A new message whose files reach 3,000,000 bytes in total is built as a draft, its files attached one by one, then sent (`sendmail` carries them inline in one request; with the approval every mail goes as a draft anyway). A draft this call made is deleted when a later step fails. An Outlook refusal is the tool error `PROVIDER_ERROR` with Outlook's status, error code and message (`Outlook answered 413 on POST me/messages/{id}/attachments: ErrorX: ...`).
 
 Outlook lists follow same-collection pagination links (at most 20 pages) and report `has_more`, `incomplete` and `stop_reason`. Teams reads its saved chat window: no search, no threads, no uploads. Google Chat search scans recent topics.
 
@@ -105,7 +118,7 @@ Slack: the calls slackcli 0.19.1 made, from the same workspace store (browser se
 - `serverInfo.version` is `5.0.0`.
 - Outlook upload sessions for files of 3 MB or more, a 40 MiB body limit (4 MiB there), and Outlook's status and message in its tool errors exist only here.
 - Download links (`download` on `email_attachment` and `chat_attachment`, `GET /files/*`) exist only here.
-- The 2026-07-28 protocol revision, skills and resources exist only here. Tool descriptions match (`NOTES` in `ts/src/communication.ts`).
+- The 2026-07-28 protocol revision, skills, resources, the approval form and the receipts exist only here. The descriptions of the sending tools say so; the others match (`NOTES` in `ts/src/communication.ts`).
 
 ## Checks
 

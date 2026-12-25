@@ -1,5 +1,6 @@
 //! Gmail compose over the OE Copilot agent: MIME for new mail, replies, forwards and drafts. The agent holds the grant.
 
+use crate::approval::{Draft, SentCopy};
 use crate::gateway::Gateway;
 use crate::html::{html_escape, html_to_markdown, looks_like_html};
 use crate::js::{base64_decode_lenient, base64_std, base64_url, encode_uri_component, string};
@@ -288,6 +289,37 @@ fn opt_string(v: Option<&Value>) -> Option<String> {
     v.filter(|x| !x.is_null()).map(|x| string(Some(x)))
 }
 
+/// Where the quoted original starts, in a text and in an HTML body.
+static QUOTE_TEXT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\r?\n\r?\n(On [^\r\n]* wrote:\r?\n|---------- Forwarded message ---------)").expect("fixed"));
+static QUOTE_HTML: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<div class="gmail_quote">"#).expect("fixed"));
+
+/// The names of a message's files.
+fn file_names(message: &Value) -> Vec<String> {
+    let mut out = vec![];
+    let mut stack = vec![message.get("payload").cloned().unwrap_or(json!({}))];
+    while let Some(part) = stack.pop() {
+        if let Some(n) = part.get("filename").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+            out.push(n.to_string());
+        }
+        if let Some(children) = part.get("parts").and_then(Value::as_array) {
+            stack.extend(children.iter().rev().cloned());
+        }
+    }
+    out
+}
+
+/// A body as (what the author wrote as text, whether a quoted original follows, the body as stored).
+fn author_text(p: &Parsed) -> (String, bool, String) {
+    let (raw, at) = match (&p.html, &p.text) {
+        (Some(h), _) => (h.clone(), QUOTE_HTML.find(h).map(|m| m.start())),
+        (None, Some(t)) => (t.clone(), QUOTE_TEXT.find(t).map(|m| m.start())),
+        _ => (String::new(), None),
+    };
+    let own = &raw[..at.unwrap_or(raw.len())];
+    (if p.html.is_some() { html_to_markdown(own) } else { own.to_string() }, at.is_some(), raw)
+}
+
 pub struct Gmail<'a> {
     gw: &'a Gateway,
     account: String,
@@ -525,9 +557,6 @@ impl<'a> Gmail<'a> {
     /// Recipient lists given replace the draft's; text replaces the author part and keeps the quoted original; files
     /// are added.
     pub async fn update_draft(&self, id: &str, x: &Compose) -> Result<GmailResult> {
-        static QUOTE_TEXT: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\r?\n\r?\n(On [^\r\n]* wrote:\r?\n|---------- Forwarded message ---------)").expect("fixed"));
-        static QUOTE_HTML: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<div class="gmail_quote">"#).expect("fixed"));
         static NLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\r?\n").expect("fixed"));
         check_files(&x.files)?;
         let (d, p) = self.draft(id, true).await?;
@@ -580,6 +609,44 @@ impl<'a> Gmail<'a> {
             cc: bare(&m.cc),
             bcc: bare(&m.bcc),
         })
+    }
+
+    /// A draft as Gmail holds it, for the approval form (approval.rs).
+    pub async fn shown(&self, id: &str) -> Result<Draft> {
+        let (d, p) = self.draft(id, false).await?;
+        let (text, quoted, raw) = author_text(&p);
+        let people = |k: &str| from_header(p.h(k)).map(|l| bare(&l));
+        Ok(Draft {
+            subject: p.hs("subject").to_string(),
+            to: people("to")?,
+            cc: people("cc")?,
+            bcc: people("bcc")?,
+            reply_to: people("reply-to")?,
+            text,
+            quoted,
+            files: d.get("message").map(file_names).unwrap_or_default(),
+            raw,
+            internet_id: p.hs("message-id").to_string(),
+        })
+    }
+
+    /// The sent message, None unless Gmail labels it SENT.
+    pub async fn sent_copy(&self, id: &str) -> Result<Option<SentCopy>> {
+        let (m, p) = self.original(id, false).await?;
+        if !m.get("labelIds").and_then(Value::as_array).is_some_and(|l| l.contains(&json!("SENT"))) {
+            return Ok(None);
+        }
+        let people = |k: &str| from_header(p.h(k)).map(|l| bare(&l));
+        Ok(Some(SentCopy {
+            id: id.to_string(),
+            thread: opt_string(m.get("threadId")).unwrap_or_default(),
+            at: opt_string(m.get("internalDate")).and_then(|t| t.parse().ok()).and_then(crate::approval::iso_ms),
+            subject: p.hs("subject").to_string(),
+            to: people("to")?,
+            cc: people("cc")?,
+            bcc: people("bcc")?,
+            text: author_text(&p).0,
+        }))
     }
 
     pub async fn send_draft(&self, id: &str) -> Result<GmailResult> {

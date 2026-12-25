@@ -569,6 +569,8 @@ impl Slack {
                 let mut o = Obj::new();
                 o.insert("channel_id".into(), json!(target));
                 set(&mut o, "ts", posted.clone());
+                // as Slack stored it, for the receipt (approval.rs)
+                set(&mut o, "text", r.pointer("/message/text").cloned());
                 let link = self.request(&w, "chat.getPermalink", &[("channel", target), ("message_ts", crate::js::string(posted.as_ref()))]).await.ok();
                 set(&mut o, "permalink", link.and_then(|l| l.get("permalink").filter(|p| truthy(p)).cloned()));
                 Ok(Value::Object(o))

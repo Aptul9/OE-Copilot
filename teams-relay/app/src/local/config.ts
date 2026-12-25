@@ -149,6 +149,6 @@ export function readToken(file: string): string {
   } catch {
     // reported below
   }
-  if (token.length < 24) throw new ConfigError(`no API token in ${file}: run npm run relay:setup`);
+  if (token.length < 24) throw new ConfigError(`no API token in ${file}: ${process.env.RELAY_TRAY ? "choose Set up from the TeamsRelay icon" : "run npm run relay:setup"}`);
   return token;
 }

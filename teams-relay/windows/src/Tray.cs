@@ -30,12 +30,13 @@ namespace TeamsRelayWindows
         readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer { Interval = 5000 };
         readonly BalloonGate balloons = new BalloonGate();
         readonly HttpClient http = Updater.Client();
-        readonly MenuItem state, detail, signIn, restart, check, fallback;
+        readonly MenuItem state, mail, detail, setUp, signIn, restart, check, fallback;
         RelayView view = new RelayView();
         readonly DateTime opened = DateTime.UtcNow;
         Probation probation;
+        SetupWindow setup;
         string iconShown = "", logged = "", checkText = CheckLabel;
-        bool updating, exiting, ready, postponed;
+        bool updating, exiting, ready, postponed, asked;
 
         public int ExitCode { get; private set; }
 
@@ -50,14 +51,16 @@ namespace TeamsRelayWindows
             if (update.RelayWorked) probation = new Probation(DateTime.UtcNow);
             host = new RelayHost(storage, new RelayPackage(program));
             state = new MenuItem { Enabled = false };
+            mail = new MenuItem { Enabled = false };
             detail = new MenuItem { Enabled = false };
+            setUp = new MenuItem("Set up...", delegate { OpenSetup(); });
             signIn = new MenuItem("Sign in...", delegate { host.SignIn(); });
             restart = new MenuItem("Restart", delegate { host.Restart(); });
             check = new MenuItem(CheckLabel, async delegate { await CheckForUpdate(true); });
             fallback = new MenuItem("Use Node fallback", delegate { host.UseFallback(!view.Fallback); });
             var menu = new ContextMenu(new[] {
-                state, detail, new MenuItem("-"),
-                signIn, restart, check, fallback, new MenuItem("Choose data folder...", delegate { ChooseFolder(); }), new MenuItem("-"),
+                state, mail, detail, new MenuItem("-"),
+                setUp, signIn, restart, check, fallback, new MenuItem("Choose data folder...", delegate { ChooseFolder(); }), new MenuItem("-"),
                 new MenuItem("Open teams.everbright.it", delegate { Open(Site, ""); }),
                 new MenuItem("Open log", delegate { Open("notepad.exe", "\"" + storage.Output.FilePath + "\""); }), new MenuItem("-"),
                 new MenuItem("Exit", delegate { Exit(); })
@@ -99,9 +102,10 @@ namespace TeamsRelayWindows
             view = RelayView.From(host.Facts, DateTime.UtcNow);
             ShowState();
             if (logged != view.Title) { logged = view.Title; storage.Log("state", view.Title); }
-            if (postponed && !view.Busy && !view.SigningIn) { postponed = false; updateTimer.Interval = 10000; }
+            if (postponed && !Occupied) { postponed = false; updateTimer.Interval = 10000; }
             if (probation != null && !exiting) Try();
-            if (probation == null && !exiting && balloons.Needed(view)) Balloon();
+            if (probation == null && !exiting && setup == null && balloons.Needed(view)) Balloon();
+            if (probation == null && !exiting && ready && !asked) OfferSetup();
         }
 
         // The helper of the update waits for these
@@ -123,11 +127,56 @@ namespace TeamsRelayWindows
             Exit();
         }
 
+        string Setting(string key) { return EnvFile.Read(DataFolder.EnvPath(storage.DataFolder(storage.LoadSettings())), key) ?? ""; }
+
+        // Once on a PC that joined no site yet, by itself; afterwards from the menu
+        void OfferSetup()
+        {
+            if (host.Facts.Phase == HostPhase.Stopped) return;
+            asked = true;
+            RelaySettings settings = storage.LoadSettings();
+            if (settings.SetupShown || view.OtherRelay || view.Unusable || Setting(EnvFile.TokenKey).Length > 0) return;
+            OpenSetup();
+        }
+
+        void OpenSetup()
+        {
+            if (setup != null) { setup.Activate(); return; }
+            RelaySettings settings = storage.LoadSettings();
+            settings.SetupShown = true;
+            storage.SaveSettings(settings);
+            string site = Setting(EnvFile.UrlKey), computer = Setting(EnvFile.ComputerKey);
+            Uri joined;
+            var start = new SetupStart
+            {
+                Joined = Setting(EnvFile.TokenKey).Length > 0 && Uri.TryCreate(site, UriKind.Absolute, out joined), Site = site,
+                Account = host.Facts.Status != null ? host.Facts.Status.Account : "", Computer = computer.Length > 0 ? computer : Environment.MachineName
+            };
+            start.AtSignIn = !start.Joined || InstallSupport.StartsAtSignIn();
+            HttpClient client = SiteCheck.Client();
+            var actions = new SetupActions
+            {
+                Check = (lines, cancel) => SiteCheck.Run(client, lines, cancel), Apply = host.SetUp, SignIn = host.SignIn, Facts = () => host.Facts,
+                StartAtSignIn = on => InstallSupport.StartAtSignIn(on, InstallSupport.Exe), OpenSite = address => Open(address, ""), ForgetToken = ForgetToken
+            };
+            setup = new SetupWindow(start, actions, Icon.ExtractAssociatedIcon(InstallSupport.Exe));
+            setup.FormClosed += delegate { client.Dispose(); setup.Dispose(); setup = null; };
+            setup.Show();
+            setup.Activate();
+        }
+
+        static void ForgetToken(string token)
+        {
+            try { if (Clipboard.GetText().Contains(token)) Clipboard.Clear(); }
+            catch (ExternalException) { }
+        }
+
         void Balloon()
         {
-            storage.Log("notice", view.Title);
-            string text = view.State == TrayState.SignIn ? "Right-click the icon and choose Sign in..." : view.Detail.Length > 0 ? view.Detail : "Right-click the icon and choose Open log.";
-            icon.ShowBalloonTip(10000, "TeamsRelay: " + view.Title, text, view.State == TrayState.SignIn ? ToolTipIcon.Warning : ToolTipIcon.Error);
+            string title = view.State != TrayState.SignIn && view.MailSignIn ? view.Mail : view.Title;
+            storage.Log("notice", title);
+            string text = view.Icon == TrayState.SignIn ? "Right-click the icon and choose Sign in..." : view.Detail.Length > 0 ? view.Detail : "Right-click the icon and choose Open log.";
+            icon.ShowBalloonTip(10000, "TeamsRelay: " + title, text, view.Icon == TrayState.SignIn ? ToolTipIcon.Warning : ToolTipIcon.Error);
         }
 
         static string Short(string text, int length) { return text.Length <= length ? text : text.Substring(0, length - 3) + "..."; }
@@ -141,10 +190,13 @@ namespace TeamsRelayWindows
         {
             view = RelayView.From(host.Facts, DateTime.UtcNow);
             Set(state, Short(Title, 80).Replace("&", "&&"));
+            Set(mail, view.Mail);
+            mail.Visible = !exiting && view.Mail.Length > 0;
             Set(detail, Short(view.Detail, 110).Replace("&", "&&"));
             detail.Visible = !exiting && view.Detail.Length > 0;
-            signIn.Enabled = !exiting && !view.Unusable && !view.OtherRelay && !view.SigningIn;
-            restart.Enabled = !exiting;
+            setUp.Enabled = !exiting && !view.OtherRelay && !view.Busy && probation == null;
+            signIn.Enabled = !exiting && !view.NotSetUp && !view.Unusable && !view.OtherRelay && !view.SigningIn;
+            restart.Enabled = !exiting && !view.NotSetUp;
             fallback.Enabled = signIn.Enabled;
             fallback.Checked = view.Fallback;
             ShowCheck();
@@ -161,7 +213,7 @@ namespace TeamsRelayWindows
             // NotifyIcon refuses more than 63 characters
             string tip = Short("TeamsRelay: " + Title + (view.OtherRelay ? " (not by this app)" : ""), 63);
             if (icon.Text != tip) icon.Text = tip;
-            TrayState shown = exiting ? TrayState.Stopped : view.Title.Length > 0 ? view.State : TrayState.Connecting;
+            TrayState shown = exiting ? TrayState.Stopped : view.Title.Length > 0 ? view.Icon : TrayState.Connecting;
             int size = IconSize();
             string key = shown + " " + size;
             if (key == iconShown) return;
@@ -216,16 +268,19 @@ namespace TeamsRelayWindows
         {
             if (exiting) return;
             exiting = true;
+            if (setup != null) setup.Close();
             ShowState();
             host.End();
         }
 
-        // Until the call or the sign-in is over: nobody is told, the menu shows what the update waits for
+        bool Occupied { get { return view.Busy || view.SigningIn || setup != null; } }
+
+        // Until the call, the sign-in or the setup is over: nobody is told, the menu shows what the update waits for
         bool Postpone(string version)
         {
-            if (!view.Busy && !view.SigningIn) return false;
+            if (!Occupied) return false;
             storage.Log("update_postponed", version);
-            checkText = "Update to " + version + " waits for the end of the " + (view.Busy ? "call" : "sign-in");
+            checkText = "Update to " + version + " waits for the end of the " + (view.Busy ? "call" : view.SigningIn ? "sign-in" : "setup");
             postponed = true;
             return true;
         }

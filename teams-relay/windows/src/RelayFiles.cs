@@ -15,6 +15,8 @@ namespace TeamsRelayWindows
         public const string EngineKey = "RELAY_ENGINE";
         public const string EngineRust = "rust";
         public const string EngineBrowser = "browser";
+        public const string UrlKey = "SERVER_URL", TokenKey = "SERVER_TOKEN", ComputerKey = "HOST_LABEL", BrowserKey = "BROWSER_CHANNEL";
+        public const string BrowserEdge = "msedge";
 
         // one byte per character both ways, so that every other line goes back exactly as it was, whatever its encoding
         static readonly Encoding Bytes = Encoding.GetEncoding(28591);
@@ -66,8 +68,16 @@ namespace TeamsRelayWindows
             catch (UnauthorizedAccessException) { return null; }
         }
 
+        // A value as Node reads it back: quoted when it has more than letters, digits and the signs of an address
+        static string Written(string value)
+        {
+            string line = value.Replace("\r", " ").Replace("\n", " ").Replace("'", "\u2019").Trim();
+            return System.Text.RegularExpressions.Regex.IsMatch(line, @"^[A-Za-z0-9._~:/+=@\[\]-]*\z") ? line : "'" + line + "'";
+        }
+
         public static byte[] With(byte[] content, string key, string value)
         {
+            value = Bytes.GetString(Encoding.UTF8.GetBytes(Written(value)));
             string text = Bytes.GetString(content);
             string[] lines = text.Split('\n');
             bool found = false;
@@ -150,6 +160,8 @@ namespace TeamsRelayWindows
         public DateTime At;
         // a call is under way on this relay
         public bool Busy;
+        // the mail of the account: ok, off, signin or failed; empty from a relay without it
+        public string Mail = "";
 
         public static RelayStatus Parse(string json)
         {
@@ -158,6 +170,7 @@ namespace TeamsRelayWindows
             object version;
             if (!values.TryGetValue("v", out version) || !object.Equals(version, 1)) throw new InvalidDataException("status.json has a version this app does not know.");
             var status = new RelayStatus { State = Text(values, "state"), Detail = Text(values, "detail"), Account = Text(values, "account"), Engine = Text(values, "engine") };
+            status.Mail = Text(values, "mail");
             object busy;
             status.Busy = values.TryGetValue("busy", out busy) && object.Equals(busy, true);
             DateTimeOffset at;

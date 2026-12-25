@@ -8,9 +8,19 @@ Tray app for a Windows PC that carries the local relay (`../app`), runs it, show
 | data folder | `relay.env` and `state\`: the working folder of the relay. No update touches it |
 | `%LOCALAPPDATA%\TeamsRelayWindows` | `settings.json`, `Logs\relay.log`, downloads, and the data folder `relay\` made at the first start when no other was chosen |
 
+## Set up another PC
+
+1. On that PC, download and open **TeamsRelay for Windows** from https://servizi.everbright.it/prodotti/. It needs no administrator rights. If Windows says it does not know the publisher: **More info**, **Run anyway**.
+2. On the same PC, open https://teams.everbright.it and sign in. In the account menu choose **Add from another computer**, then press **Copy**.
+3. In the window **Set up TeamsRelay** press **Paste**, check the name of the computer and press **Connect**.
+4. A browser window opens: sign in to Teams with the account the site should show. Answer **Yes** to "Stay signed in?". It closes by itself.
+5. The setup ends with **Connected as** and the address. The account shows on the site within a minute, and the icon near the clock is purple with a green check.
+
+The window closed too early, or another site or account: right-click the icon near the clock, **Set up...**. The two lines show only once on the site: **New token** in its Settings makes new ones, and stops the PC that used the old ones.
+
 ## Install
 
-`TeamsRelay-Windows-x64-Setup.exe` installs and starts the app at sign-in (HKCU `Run`). A PC that never had a relay gets a data folder with `relay.env`, push keys and API token; **Choose data folder...** in the menu points the app at another one. Unattended:
+`TeamsRelay-Windows-x64-Setup.exe` installs and starts the app at sign-in (HKCU `Run`). On a PC without a relay the app starts with the setup above. It asks the site about the token first (`GET /api/relay/browser`, which changes nothing), then makes the data folder with `relay.env`, push keys and API token, on the Rust engine and on Edge. The window opens by itself once; until the setup is done no relay runs. **Choose data folder...** in the menu points the app at the folder of a relay that is already there. Unattended:
 
 ```powershell
 TeamsRelay-Windows-x64-Setup.exe /VERYSILENT /DATAFOLDER="C:\path\with\relay.env"   # /MERGETASKS=!startup
@@ -40,11 +50,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File takeover.ps1 -Undo
 |---|---|---|
 | purple and blue | green, check | `connected` |
 | amber | dots | `connecting`, the relay is starting or starting again |
-| orange | exclamation mark | `signin`, or a sign-in is under way |
+| orange | exclamation mark | `signin`, or a sign-in is under way, or the mail wants a sign-in |
 | red | cross | `failed`, no heartbeat for 2 minutes, three stops in a row, data folder missing |
-| grey | square | `offline`, stopped, or another relay without a status |
+| grey | square | `offline`, not set up yet, stopped, or another relay without a status |
 
-The state is `STATE_DIR/status.json`, which the relay writes at each change and at least every 30 seconds. A balloon appears when a sign-in becomes needed or the relay fails, once until the next connection.
+The state is `STATE_DIR/status.json`, which the relay writes at each change and at least every 30 seconds. `mail` in it (`ok`, `off`, `signin`, `failed`) shows as a line of its own in the menu. A balloon appears when a sign-in becomes needed or the relay fails, once until the next connection.
 
 ## Behaviour
 
@@ -52,6 +62,8 @@ The state is `STATE_DIR/status.json`, which the relay writes at each change and 
 - A relay that ends starts again after 2, 4, 8 seconds, up to 5 minutes; a minute of running resets the wait.
 - Restart, Exit, an update and the uninstaller stop it with Ctrl+C and wait 15 seconds, then end it. The relay and everything it starts are in a job object: they also end if the app is killed.
 - Another relay on the same state folder (`relay.lock`) is shown as such and never started twice. The app takes over a minute after it is gone, or at once with Restart.
+- **Set up...** on a PC that has a relay replaces `SERVER_URL`, `SERVER_TOKEN` and, when changed, `HOST_LABEL` in `relay.env`, and nothing else. **Use another Teams account** also renames `state\` to `state-before-<time>` and signs in anew.
+- The token of the site shows as dots in the setup, is taken off the clipboard once it is in `relay.env`, and is replaced by `(token)` in whatever is written to the log.
 - **Sign in...** stops the relay, runs `relay.cjs login` and starts the relay again.
 - **Use Node fallback** writes `RELAY_ENGINE=browser` in `relay.env`, or `rust` when turned off, leaves every other line as it is and restarts the relay.
 
@@ -81,7 +93,9 @@ pwsh -NoProfile -File tools/installer.ps1              # installer from that ZIP
 pwsh -NoProfile -File tools/test-installer.ps1 -Setup artifacts/release/TeamsRelay-Windows-x64-Setup.exe
 pwsh -NoProfile -File tools/update-smoke.ps1           # updates of the installed app against a local server
 pwsh -NoProfile -File tools/test-takeover.ps1          # handover from a pm2 of its own, and back
-pwsh -NoProfile -File tools/smoke.ps1 -Screenshots     # all states; the menu opens on the desktop
+pwsh -NoProfile -File tools/test-setup.ps1             # the setup window against a fake site, with pictures of its pages
+pwsh -NoProfile -File tools/smoke.ps1 -Screenshots     # all states and the menu, on the desktop
+pwsh -NoProfile -File tools/on-hidden-desktop.ps1 smoke.ps1   # the same without pictures, where nobody sees it
 pwsh -NoProfile -File tools/icon-sheet.ps1 -OutputDir <folder>   # the icons at 100% and 200%, light and dark
 ```
 

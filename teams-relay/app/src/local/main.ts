@@ -135,7 +135,7 @@ async function run(config: Config) {
   const store = SlotStore.open(config.dbPath);
   const devices = RelayDevices.open(config.dbPath);
   const vapid = loadVapidKeys(config.vapid.privateKeyFile, config.vapid.appKeyFile);
-  if (!vapid) log.warn("push", "no VAPID private key: push notifications off, run npm run relay:setup", { file: config.vapid.privateKeyFile });
+  if (!vapid) log.warn("push", `no VAPID private key: push notifications off${process.env.RELAY_TRAY ? "" : ", run npm run relay:setup"}`, { file: config.vapid.privateKeyFile });
   // joined to a server, the sound of a call answered or placed from its app goes to that app (call-bridge.ts)
   const bridge = config.server && !rust ? new CallBridge(config.server) : null;
   // the Rust engine says so itself, once the worker of its calls is ready
@@ -250,7 +250,7 @@ async function login(config: Config): Promise<number> {
     return 1;
   }
   await (context as BrowserContext).close();
-  console.error("Nobody signed in within 15 minutes: run npm run relay:login again.");
+  console.error(`Nobody signed in within 15 minutes: ${process.env.RELAY_TRAY ? "choose Sign in from the TeamsRelay icon" : "run npm run relay:login"} again.`);
   return 1;
 }
 

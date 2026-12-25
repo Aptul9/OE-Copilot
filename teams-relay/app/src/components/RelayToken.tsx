@@ -62,6 +62,13 @@ export function RelayTokenDialog({ token, server, onClose }: { token: string | n
         <pre ref={pre} className="overflow-x-auto rounded-lg bg-muted p-3 font-mono text-xs select-all">
           {lines}
         </pre>
+        <p className="text-sm text-muted-foreground">
+          On Windows, paste them in{" "}
+          <a href="https://servizi.everbright.it/prodotti/" target="_blank" rel="noreferrer" className="font-medium text-foreground underline-offset-4 hover:underline">
+            TeamsRelay for Windows
+          </a>
+          : it does the rest.
+        </p>
         {copied === "failed" && <p className="text-sm text-muted-foreground">Could not copy: the lines are selected, copy them with Ctrl+C (Cmd+C on a Mac).</p>}
         <AlertDialogFooter>
           <Button variant="outline" onClick={() => void copy()}>

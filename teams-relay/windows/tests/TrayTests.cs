@@ -292,6 +292,63 @@ public static class TrayTests
                 Equal(false, FileSwap.Heal(root, "9.9.9"));
             });
         });
+        Check("the lines of the site, however they are pasted", delegate {
+            string token = new string('a', 43);
+            foreach (string text in new[] {
+                "SERVER_URL=https://s.example.com\nSERVER_TOKEN=" + token, "SERVER_TOKEN=" + token + "\r\nSERVER_URL=https://s.example.com/\r\n",
+                "  server_url = \"https://s.example.com\"   server_token = '" + token + "'  ", "SERVER_URL:https://s.example.com;SERVER_TOKEN:" + token,
+                "\u201CSERVER_URL=https://s.example.com\u201D \u201CSERVER_TOKEN=" + token + "\u201D", "\u200BSERVER_URL=https://s.example.com\u200B\u00A0SERVER_TOKEN=" + token + "\uFEFF" })
+            {
+                JoinLines lines = JoinLines.Parse(text);
+                Equal("", lines.Problem); Equal("https://s.example.com", lines.Url); Equal(token, lines.Token);
+            }
+            Equal("", JoinLines.Parse("SERVER_URL=http://127.0.0.1:8090 SERVER_TOKEN=" + token).Problem);
+            foreach (string text in new[] { null, "", token, "SERVER_URL=https://s.example.com", "SERVER_TOKEN=" + token, "SERVER_URL=http://s.example.com SERVER_TOKEN=" + token, "SERVER_URL=ftp://s SERVER_TOKEN=" + token,
+                "SERVER_URL=https://u:p@s.example.com SERVER_TOKEN=" + token, "SERVER_URL=https://s.example.com SERVER_TOKEN=" + token.Substring(12), "SERVER_URL=https://s.example.com SERVER_TOKEN=" + token + "\u00E8", "MY_SERVER_URL=https://s SERVER_TOKEN=" + token })
+            {
+                string problem = JoinLines.Parse(text).Problem;
+                Equal(true, problem.Length > 0); Equal(false, problem.Contains(token.Substring(12)));
+            }
+        });
+        Check("what the site answers, in plain words", delegate {
+            Equal("", SiteCheck.Answer("s", 200, "{\"slot\":3}"));
+            Equal(true, SiteCheck.Answer("s", 401, "").Contains("New token"));
+            Equal(true, SiteCheck.Answer("s", 503, "").Contains("Try again"));
+            foreach (int status in new[] { 200, 302, 404 }) Equal(true, SiteCheck.Answer("s", status, "<html>").Contains("Something else answers"));
+            Equal(true, SiteCheck.Answer("s", 200, "{\"ok\":true}").Contains("Something else answers"));
+        });
+        Check("a name with spaces and signs goes through relay.env and back", delegate {
+            foreach (string name in new[] { "PC-1", "Front desk #2", "Caff\u00E8 = 1", "O\u2019Brien \"x\"" })
+                Equal(name, EnvFile.Parse(EnvFile.With(Latin("HOST_LABEL=\nA=1\n"), EnvFile.ComputerKey, name), EnvFile.ComputerKey));
+            Equal("HOST_LABEL='a B=2'\nA=1\n", Latin(EnvFile.With(Latin("HOST_LABEL=\nA=1\n"), EnvFile.ComputerKey, "a\nB=2")));
+        });
+        Check("the token does not get in the log", delegate {
+            InFolder(root => {
+                var log = new RotatingLog(Path.Combine(root, "relay.log"), 10000, 1);
+                string token = new string('t', 43);
+                log.Hide(token); log.Hide(""); log.Hide(null);
+                log.Write("crash: Bearer " + token + " x");
+                Equal(true, File.ReadAllText(log.FilePath).TrimEnd().EndsWith("crash: Bearer (token) x"));
+            });
+        });
+        Check("a PC without a setup waits for it", delegate {
+            RelayView view = RelayView.From(new HostFacts { Phase = HostPhase.NotSetUp }, Now);
+            Equal(TrayState.Stopped, view.State); Equal("Not set up yet", view.Title); Equal(true, view.NotSetUp);
+            Equal(Verdict.Good, new Probation(Now).Judge(view, Now));
+            Equal(false, new BalloonGate().Needed(view));
+        });
+        Check("the mail has its line, and the icon only when it wants a sign-in", delegate {
+            Func<string, string, RelayView> with = (state, mail) => { RelayStatus status = Status(state, 5); status.Mail = mail; return RelayView.From(Running(status, 60), Now); };
+            Equal("", with("connected", "").Mail); Equal("", with("connected", "later").Mail);
+            Equal("Mail: connected", with("connected", "ok").Mail); Equal("Mail: off", with("connected", "off").Mail);
+            Equal("Mail: not working", with("connected", "failed").Mail); Equal(TrayState.Connected, with("connected", "failed").Icon);
+            RelayView view = with("connected", "signin");
+            Equal("Mail: sign in needed", view.Mail); Equal(TrayState.SignIn, view.Icon); Equal(TrayState.Connected, view.State); Equal("Connected: a@b.it", view.Title);
+            Equal(TrayState.Failed, with("failed", "signin").Icon);
+            var gate = new BalloonGate();
+            Equal(true, gate.Needed(view)); Equal(false, gate.Needed(view)); Equal(false, gate.Needed(with("connected", "ok"))); Equal(true, gate.Needed(view));
+            Equal("ok", RelayStatus.Parse("{\"v\":1,\"mail\":\"ok\",\"at\":\"2026-12-25T09:00:00Z\"}").Mail);
+        });
         Check("waits grow up to five minutes", delegate {
             Equal(2.0, RelayHost.Backoff(1).TotalSeconds); Equal(8.0, RelayHost.Backoff(3).TotalSeconds); Equal(300.0, RelayHost.Backoff(9).TotalSeconds); Equal(300.0, RelayHost.Backoff(5000).TotalSeconds);
         });

@@ -17,7 +17,6 @@ use drive::{Progress, Source, Uploaded};
 use provider::TeamsSignIn;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -189,6 +188,25 @@ impl From<Vec<u8>> for Data {
     }
 }
 
+/// Fills `buf` from `at` on, without the position of the file.
+#[cfg(unix)]
+fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, at)
+}
+
+#[cfg(windows)]
+fn read_at(file: &std::fs::File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_read(file, buf, at)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        at += n as u64;
+    }
+    Ok(())
+}
+
 impl drive::Source for Data {
     fn size(&self) -> usize {
         match self {
@@ -202,7 +220,7 @@ impl drive::Source for Data {
             Data::Memory(v) => v.part(at, end),
             Data::Disk(file, _) => {
                 let mut buf = vec![0; end + 1 - at];
-                file.read_exact_at(&mut buf, at as u64)?;
+                read_at(file, &mut buf, at as u64)?;
                 Ok(buf)
             }
         }

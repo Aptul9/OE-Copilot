@@ -12,6 +12,7 @@ export type Scheda = { evento: Evento; titolo: string; inizio: Date | null; fine
 type Props = {
   scheda: Scheda | null;
   senzaTeams: Set<string>;
+  teamsrelay?: string;
   onChiudi: () => void;
   /** `uid` c'è per un evento personale, che si cancella davvero; gli altri si tolgono dalla vista (elimina_evento). */
   onElimina: (evento: Evento, uid: string | null) => void;
@@ -22,7 +23,7 @@ type Props = {
 };
 
 /** I dettagli di una riunione, vicino al clic; su uno schermo stretto è un riquadro in basso. */
-export function SchedaEvento({ scheda, senzaTeams, onChiudi, onElimina, preparate, onPreparaCall }: Props) {
+export function SchedaEvento({ scheda, senzaTeams, teamsrelay, onChiudi, onElimina, preparate, onPreparaCall }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
@@ -53,7 +54,7 @@ export function SchedaEvento({ scheda, senzaTeams, onChiudi, onElimina, preparat
 
   if (!scheda) return null;
   const p = scheda.evento;
-  const a = azioniEvento(p, senzaTeams);
+  const a = azioniEvento(p, senzaTeams, teamsrelay);
   const apri = (url: string) => window.open(url, "_blank", "noopener");
   // una call è una riunione con un orario: non un giorno intero, non un evento personale
   const puoPreparare = !!p.id && !p.allDay && !p.is_local;
@@ -97,6 +98,11 @@ export function SchedaEvento({ scheda, senzaTeams, onChiudi, onElimina, preparat
         {a.partecipa && (
           <Button size="sm" className="join" onClick={() => apri(a.partecipa!)}>
             Partecipa
+          </Button>
+        )}
+        {a.daTeamsRelay && (
+          <Button id="ev-teamsrelay" size="sm" variant="outline" title="Solo audio, dal browser" onClick={() => { apri(a.daTeamsRelay!); onChiudi(); }}>
+            Partecipa da TeamsRelay
           </Button>
         )}
         {a.apriInTeams && (

@@ -102,13 +102,25 @@ describe("agent store", () => {
     const now = Math.floor(Date.now() / 1000);
     const old = store.enqueue("send", "Anna Rossi", "queued while signed out");
     const recent = store.enqueue("send", "Anna Rossi", "just now");
-    expect(store.expirePendingCommands(120, now + 60)).toBe(0);
-    expect(store.expirePendingCommands(120, now + 130)).toBe(2);
+    expect(store.expirePendingCommands(120, now + 60)).toEqual([]);
+    expect(store.expirePendingCommands(120, now + 130).map((c) => c.id)).toEqual([old, recent]);
     expect([store.commandStatus(old), store.commandStatus(recent)]).toEqual(["failed", "failed"]);
     const fresh = store.enqueue("send", "Anna Rossi", "fresh");
     store.finishCommand(fresh, "done");
-    expect(store.expirePendingCommands(0, now + 999)).toBe(0);
+    expect(store.expirePendingCommands(0, now + 999)).toEqual([]);
     expect(store.commandStatus(fresh)).toBe("done");
+  });
+
+  it("gives back the commands it ended, with their arguments, and only those that were still pending", () => {
+    const now = Math.floor(Date.now() / 1000);
+    const files = JSON.stringify({ files: [{ file: "0123456789abcdef.bin", name: "a.pdf" }], text: "" });
+    const waiting = store.enqueue("sendfile", "Anna Rossi", files);
+    const taken = store.enqueue("sendfile", "Anna Rossi", files);
+    store.startCommand(taken);
+    const expired = store.expirePendingCommands(120, now + 130);
+    expect(expired).toEqual([{ id: waiting, type: "sendfile", arg1: "Anna Rossi", arg2: files, ts: expect.any(Number) }]);
+    expect([store.commandStatus(waiting), store.commandStatus(taken)]).toEqual(["failed", "running"]);
+    expect(store.expirePendingCommands(120, now + 130)).toEqual([]);
   });
 
   it("reads back the messages of a chat as the web app does", () => {

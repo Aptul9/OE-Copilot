@@ -1,11 +1,28 @@
 import { describe, expect, it } from "vitest";
-import { COMMAND_TYPES, DownloadArgs, ImageArgs, MentionArgs, MessageArgs, parseArgs, ReactArgs, TextArgs } from "@/shared/slot-db/commands";
+import { COMMAND_TYPES, DownloadArgs, FILE_UPLOAD, FileArgs, ImageArgs, MentionArgs, MessageArgs, parseArgs, ReactArgs, stagedUploads, TextArgs } from "@/shared/slot-db/commands";
 import { IMAGE_TYPES, MEDIA_NAME } from "@/shared/slot-db/rows";
 import { AgentHealth, cmdResultKey, Identity, Members, membersKey, oneToOneKey, parseState, selfCheckKey, Viewing } from "@/shared/slot-db/state";
 
 describe("command types", () => {
   it("keeps the names of earlier releases, new ones at the end", () => {
-    expect(COMMAND_TYPES).toEqual(["open", "send", "reply", "react", "edit", "delete", "undodelete", "download", "activity", "resync", "recheck", "sendimage", "members", "sendmentions", "check", "answer", "hangup", "mute", "call", "editmentions"]);
+    expect(COMMAND_TYPES).toEqual(["open", "send", "reply", "react", "edit", "delete", "undodelete", "download", "activity", "resync", "recheck", "sendimage", "members", "sendmentions", "check", "answer", "hangup", "mute", "call", "editmentions", "sendfile"]);
+  });
+});
+
+describe("file commands", () => {
+  it("read the uploads, the names and the caption", () => {
+    const arg2 = '{"files":[{"file":"0123456789abcdef.bin","name":"a.pdf"},{"file":"fedcba9876543210.bin","name":"b.txt"}],"text":"For you"}';
+    expect(parseArgs(FileArgs, arg2)).toEqual({ files: [{ file: "0123456789abcdef.bin", name: "a.pdf" }, { file: "fedcba9876543210.bin", name: "b.txt" }], text: "For you" });
+    expect(parseArgs(FileArgs, "{}")).toEqual({ files: [], text: "" });
+    expect(parseArgs(FileArgs, '{"files":"a.pdf"}')).toEqual({ files: [], text: "" });
+  });
+
+  it("name uploads with 16 hex characters and .bin, and own only those", () => {
+    expect(FILE_UPLOAD.test("0123456789abcdef.bin")).toBe(true);
+    for (const bad of ["../1/app.db", "0123456789abcdef.png", "0123456789ABCDEF.bin", "0123456789abcdef.bin/x", "abc.bin", ""]) expect(FILE_UPLOAD.test(bad), bad).toBe(false);
+    const arg2 = JSON.stringify({ files: [{ file: "../secret.bin", name: "a" }, { file: "0123456789abcdef.bin", name: "b" }, { name: "c" }] });
+    expect(stagedUploads(arg2)).toEqual(["0123456789abcdef.bin"]);
+    expect(stagedUploads("{")).toEqual([]);
   });
 });
 

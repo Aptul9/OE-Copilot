@@ -1,13 +1,15 @@
 //! Chats, messages, the Activity feed and the commands of the app; files and images of an account; push devices.
 
+use crate::agent::files::{Reason, is_name, is_upload};
+use crate::auth::routes::require_app_origin;
 use crate::auth::{require_session, require_slot, require_user};
-use crate::commands::{chat_name, command_route, idle_reason, mention_names, mention_parts, message_text, queue};
+use crate::commands::{chat_name, command_route, files_refusal, idle_reason, mention_names, mention_parts, message_text, queue};
 use crate::route;
-use crate::server::Route;
+use crate::server::{Route, take_stream};
 use crate::slotdb::{slot_dir, with_slot};
-use crate::uploads::{attachment_name, content_disposition, file_response, image_type, save_image, uploads_dir};
+use crate::uploads::{attachment_name, content_disposition, file_response, free_space, image_type, save_image, save_stream, uploads_dir};
 use crate::web::{Req, Res, err, json, now_ms, ok, text};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub fn routes() -> Vec<Route> {
     vec![
@@ -28,6 +30,8 @@ pub fn routes() -> Vec<Route> {
         route!("POST", "/api/members", members),
         route!("POST", "/api/download", download),
         route!("POST", "/api/sendimage", sendimage),
+        route!("POST", "/api/sendfile", sendfile),
+        route!("PUT", "/api/sendfile/file", sendfile_file, stream),
         route!("GET", "/api/cmd/[id]", cmd),
         route!("POST", "/api/viewing", viewing),
         route!("GET", "/files/[file]", files),
@@ -211,6 +215,60 @@ async fn sendimage(req: Req) -> Res {
     }
 }
 
+/// What both halves of a `sendfile` from the page check: the app's own origin and an account that can send a file now.
+fn sends_files(req: &Req) -> Res<i64> {
+    let (_, slot) = require_slot(req)?;
+    require_app_origin(req)?;
+    if let Some(why) = crate::appdb::slot_row(slot)?.as_ref().map_or(Some(Reason::NoLight), files_refusal) {
+        return Err(err(409, why.sentence()));
+    }
+    if let Some(why) = idle_reason(slot)? {
+        return Err(err(409, why));
+    }
+    Ok(slot)
+}
+
+/// The body is the file itself, of any size: staged in the uploads, under the name the answer gives for /api/sendfile.
+async fn sendfile_file(req: Req) -> Res {
+    let slot = sends_files(&req)?;
+    let declared = req.declared_length().filter(|l| l.is_finite()).unwrap_or(0.0) as u64;
+    let Some(body) = take_stream(&req) else { return Err(err(400, "Missing file")) };
+    let file = save_stream(slot, body, declared, free_space).await?;
+    json(json!({ "ok": true, "file": file }))
+}
+
+/// name (chat), text (caption, optional), file (the staged upload) and filename, the name it shows. The agent owns the
+/// upload once the command is queued; a refusal before that removes it.
+fn queue_staged(slot: i64, b: &Map<String, Value>) -> Res<i64> {
+    let Some(file) = b.get("file").and_then(Value::as_str).filter(|f| is_upload(f)) else { return Err(err(400, "Missing file")) };
+    let staged = uploads_dir(slot).join(file);
+    if !staged.is_file() {
+        return Err(err(400, "Missing file"));
+    }
+    let queued = (|| {
+        let name = chat_name(b.get("name"))?;
+        let caption = match b.get("text") {
+            None => String::new(),
+            v => text(v, "text", 20000)?,
+        };
+        let file_name = b.get("filename").and_then(Value::as_str).unwrap_or("");
+        let shown = attachment_name(Some(file_name));
+        if !is_name(file_name) || !is_name(&shown) {
+            return Err(err(400, "Invalid file name"));
+        }
+        queue(slot, "sendfile", &name, &crate::js::stringify(&json!({ "files": [{ "file": file, "name": shown }], "text": caption })))
+    })();
+    if queued.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    queued
+}
+
+async fn sendfile(req: Req) -> Res {
+    let slot = sends_files(&req)?;
+    json(json!({ "ok": true, "id": queue_staged(slot, &req.json()?)? }))
+}
+
 /// Outcome of a queued command: pending, done or failed.
 async fn cmd(req: Req) -> Res {
     let (_, slot) = require_slot(&req)?;
@@ -327,4 +385,85 @@ async fn oauth_clients(req: Req) -> Res {
 async fn oauth_client_delete(req: Req) -> Res {
     require_user(&req)?;
     ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status<T>(r: Res<T>) -> u16 {
+        match r {
+            Err(crate::web::Error::Http(code, _, _)) => code,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("accepted"),
+        }
+    }
+
+    #[test]
+    fn a_staged_file_is_queued_by_its_name_and_a_refusal_removes_it() {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let saved = std::env::var_os("APP_DB");
+        let dir = crate::agent::testing::temp_dir();
+        // SAFETY: the tests that set the environment hold TEST_ENV
+        unsafe { std::env::set_var("APP_DB", dir.join("app.db")) };
+        crate::appdb::with(crate::appdb::migrate).expect("migrated");
+        crate::appdb::with(crate::auth::rows::migrate).expect("auth tables");
+        let owner = crate::auth::rows::create_user("owner@contoso.example", "Test User", "user", 1).expect("user").id;
+        let slot = crate::appdb::claim_slot(&owner, None).expect("slot");
+        crate::appdb::set_light(slot, true).expect("light");
+        drop(crate::agent::store::Store::open(&crate::slotdb::slot_db_path(slot)).expect("store"));
+        std::fs::create_dir_all(uploads_dir(slot)).unwrap();
+        let staged = uploads_dir(slot).join("0123456789abcdef.bin");
+        let stage = || std::fs::write(&staged, b"%PDF-1.7").unwrap();
+        let body = |v: Value| v.as_object().unwrap().clone();
+        let full = json!({"name": "Anna Rossi", "text": "the report", "file": "0123456789abcdef.bin", "filename": "report q3.pdf"});
+        let replacing = |k: &str, v: Value| {
+            let mut b = body(full.clone());
+            b.insert(k.into(), v);
+            b
+        };
+
+        stage();
+        queue_staged(slot, &body(full.clone())).unwrap();
+        assert!(staged.is_file(), "the agent's now");
+        let db = rusqlite::Connection::open(crate::slotdb::slot_db_path(slot)).unwrap();
+        let queued = crate::slotdb::rows(&db, "SELECT type, arg1, arg2 FROM commands", []).unwrap();
+        assert_eq!(queued[0]["type"], "sendfile");
+        assert_eq!(queued[0]["arg1"], "Anna Rossi");
+        assert_eq!(queued[0]["arg2"], r#"{"files":[{"file":"0123456789abcdef.bin","name":"report q3.pdf"}],"text":"the report"}"#);
+
+        let (long, units) = ("é".repeat(256), "a".repeat(20_001));
+        let bad_names = ["", " ", ".", "..", "dir/a.pdf", "dir\\a.pdf", "a\u{7}.pdf", "a\nb.pdf", long.as_str()];
+        let refused = bad_names.iter().map(|n| replacing("filename", json!(n)));
+        for b in refused.chain([replacing("name", json!("  ")), replacing("text", json!(units)), replacing("text", json!(1))]) {
+            stage();
+            assert_eq!(status(queue_staged(slot, &b)), 400, "{b:?}");
+            assert!(!staged.exists(), "{b:?}");
+        }
+
+        // what is no upload of this account is neither queued nor removed
+        stage();
+        let other = uploads_dir(slot).join("0123456789abcdef.png");
+        std::fs::write(&other, b"x").unwrap();
+        for file in ["0123456789abcdef.png", "../0123456789abcdef.bin", "ffffffffffffffff.bin"] {
+            assert_eq!(status(queue_staged(slot, &replacing("file", json!(file)))), 400, "{file}");
+        }
+        assert!(staged.exists() && other.exists());
+
+        match saved {
+            // SAFETY: as above
+            Some(v) => unsafe { std::env::set_var("APP_DB", v) },
+            // SAFETY: as above
+            None => unsafe { std::env::remove_var("APP_DB") },
+        }
+    }
+
+    #[test]
+    fn multipart_parses_a_two_part_body() {
+        let body = b"--XyZ\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nAnna Rossi\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a b.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF\r\n-1\r\n--XyZ--\r\n";
+        let parts = multipart("multipart/form-data; boundary=XyZ", body).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!((parts[0].name.as_str(), parts[0].file.clone(), parts[0].data.as_slice()), ("name", None, b"Anna Rossi".as_slice()));
+        assert_eq!((parts[1].name.as_str(), parts[1].file.as_deref(), parts[1].data.as_slice()), ("file", Some("a b.pdf"), b"%PDF\r\n-1".as_slice()));
+    }
 }

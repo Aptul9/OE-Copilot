@@ -48,6 +48,10 @@ services:
       AGENT_RUST: ${AGENT_RUST:-1}
       # the calling workers in Rust (/app/teamsrelay-calling, no Teams web JavaScript); 0: the Node host
       CALLS_RUST: ${CALLS_RUST:-1}
+      # the media backend of the calling worker: webrtc-rs or libwebrtc; empty: the one the binary was built with
+      CALLING_MEDIA: ${CALLING_MEDIA:-}
+      # the TURN probe of the calling worker: 0 skips it
+      CALLING_TURN_PROBE: ${CALLING_TURN_PROBE:-1}
       DESKTOP_ON_DEMAND: ${DESKTOP_ON_DEMAND:-1}
       DOMAIN: ${DOMAIN:?set DOMAIN in .env}
       # shared Microsoft accounts of the OE calendar agent (app/src/supervisor/broker.ts): its address and the key it gives

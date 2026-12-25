@@ -114,7 +114,8 @@ impl Env {
 /// The agent of the account: runs every pending command with this outcome; a message sent becomes a message of the
 /// account in the chat, a download writes its file, an open (when it opens) makes the chat the active one with a new
 /// message.
-fn agent(slot: i64, outcome: &'static str) -> tokio::task::JoinHandle<()> {
+fn agent(slot: i64, outcome: &str) -> tokio::task::JoinHandle<()> {
+    let outcome = outcome.to_string();
     tokio::task::spawn_local(async move {
         let db = Connection::open(slot_db_path(slot)).unwrap();
         loop {
@@ -123,8 +124,11 @@ fn agent(slot: i64, outcome: &'static str) -> tokio::task::JoinHandle<()> {
                 let id = c["id"].as_i64().unwrap();
                 let kind = c["type"].as_str().unwrap();
                 let arg1 = c["arg1"].as_str().unwrap();
-                let ok = outcome != "failed";
-                if ok && ["send", "sendmentions", "reply", "sendimage"].contains(&kind) {
+                let ok = !outcome.starts_with("failed");
+                if let Some(result) = outcome.strip_prefix("failed:") {
+                    db.execute("INSERT OR REPLACE INTO state(k, v) VALUES(?, ?)", params![format!("cmd_result:{id}"), result]).unwrap();
+                }
+                if ok && ["send", "sendmentions", "reply", "sendimage", "sendfile"].contains(&kind) {
                     let idx: i64 = db.query_row("SELECT COUNT(*) FROM chat_messages WHERE chat=?", [arg1], |r| r.get(0)).unwrap();
                     db.execute(
                         "INSERT INTO chat_messages(chat, idx, mid, author, text, mine, reacts, extra) VALUES(?,?,?,?,?,?,?,?)",
@@ -140,7 +144,7 @@ fn agent(slot: i64, outcome: &'static str) -> tokio::task::JoinHandle<()> {
                 }
                 if kind == "open" {
                     db.execute("INSERT OR REPLACE INTO state(k, v) VALUES('viewing', ?)", [json!({"chat": arg1, "ts": now_s()}).to_string()]).unwrap();
-                    if outcome == "opens" {
+                    if outcome.as_str() == "opens" {
                         db.execute("INSERT OR REPLACE INTO state(k, v) VALUES('active_chat', ?)", [arg1]).unwrap();
                         db.execute(
                             "INSERT INTO chat_messages(chat, idx, mid, author, text, mine, reacts, extra) VALUES(?,?,?,?,?,?,?,?)",
@@ -183,6 +187,7 @@ fn mcp_endpoint() {
         reads(&env);
         refresh(&env).await;
         commands(&env).await;
+        files(&env).await;
         attachments(&env).await;
     });
     let _ = std::fs::remove_dir_all(dir);
@@ -537,6 +542,312 @@ async fn commands(env: &Env) {
     assert_eq!(r["note"], json!("Queued, not run yet: the agent runs it within 2 minutes or drops it. read_chat shows the outcome later"));
     assert_eq!(r.as_object().unwrap().keys().collect::<Vec<_>>(), ["account", "chat", "command", "status", "note"]);
     env.reset();
+}
+
+fn uploaded(slot: i64) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(slot_dir(slot).join("uploads"))
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+fn clean(env: &Env) {
+    env.reset();
+    let _ = std::fs::remove_dir_all(slot_dir(env.mine).join("uploads"));
+}
+
+/// The account as the app stores it: with its own light sign-in, a browser, a relay or a shared account.
+fn set_account(slot: i64, light: i64, relay: &str, shared: &str) {
+    crate::appdb::with(|c| c.execute("UPDATE teams_accounts SET light=?, relay_token=?, shared_account=? WHERE slot=?", params![light, relay, shared, slot]))
+        .unwrap();
+}
+
+fn attach(name: &str, mime: &str, bytes: &[u8]) -> Value {
+    json!({"name": name, "mime_type": mime, "data": crate::js::base64_std(bytes)})
+}
+
+async fn files(env: &Env) {
+    use crate::agent::files::Reason;
+    let slot = env.mine;
+    let png: Vec<u8> = [vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], vec![0; 16]].concat();
+    let pdf = b"%PDF-1.7 mocked".to_vec();
+    let send = |v: Value| async move { tools::send_message("u1", &args(v), FAST).await };
+    let hex = regex::Regex::new(r"^[0-9a-f]{16}\.bin$").unwrap();
+    clean(env);
+
+    // the store: a .bin by a random name, a day of keeping as for images, an empty or an oversized file refused
+    let dir = slot_dir(slot).join("uploads");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("0000000000000000.bin"), b"old").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join("0000000000000000.bin"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400))
+        .unwrap();
+    std::fs::write(dir.join("1111111111111111.bin"), b"fresh").unwrap();
+    let name = crate::uploads::save_file(slot, b"any bytes, a PDF for instance").unwrap();
+    assert!(hex.is_match(&name), "{name}");
+    assert_eq!(std::fs::read(dir.join(&name)).unwrap(), b"any bytes, a PDF for instance");
+    assert_eq!(uploaded(slot), {
+        let mut kept = vec!["1111111111111111.bin".to_string(), name];
+        kept.sort();
+        kept
+    });
+    let status = |r: crate::web::Res<String>| match r.unwrap_err() {
+        crate::web::Error::Http(code, _, _) => code,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(status(crate::uploads::save_file(slot, b"")), 400);
+    assert_eq!(status(crate::uploads::save_file(slot, &vec![0; crate::uploads::MAX_UPLOAD + 1])), 413);
+    let largest = crate::uploads::save_file(slot, &vec![0; crate::uploads::MAX_UPLOAD]).unwrap();
+    assert_eq!(std::fs::metadata(dir.join(largest)).unwrap().len(), crate::uploads::MAX_UPLOAD as u64);
+    clean(env);
+
+    // two files and a caption: one sendfile with the stored names, the display names and the caption
+    set_account(slot, 1, "", "");
+    let a = agent(slot, "done");
+    let r = send(json!({"chat": "BIANCHI Luca", "text": "the two", "files": [attach("Report.pdf", "application/pdf", &pdf), attach("notes ü.txt", "text/plain", b"hello")]})).await.unwrap();
+    a.abort();
+    assert_eq!(r["status"], json!("done"));
+    assert_eq!(r["message"]["text"], json!("sent"));
+    let q = env.queued();
+    assert_eq!(q.len(), 1);
+    assert_eq!((q[0]["type"].as_str(), q[0]["arg1"].as_str()), (Some("sendfile"), Some("BIANCHI Luca")));
+    let command: Value = serde_json::from_str(q[0]["arg2"].as_str().unwrap()).unwrap();
+    assert_eq!(command["text"], json!("the two"));
+    let list = command["files"].as_array().unwrap();
+    assert_eq!(list.iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Report.pdf", "notes ü.txt"]);
+    let stored: Vec<&str> = list.iter().map(|f| f["file"].as_str().unwrap()).collect();
+    assert!(stored.iter().all(|f| hex.is_match(f)) && stored[0] != stored[1], "{stored:?}");
+    assert_eq!(std::fs::read(slot_dir(slot).join("uploads").join(stored[0])).unwrap(), pdf);
+    assert_eq!(std::fs::read(slot_dir(slot).join("uploads").join(stored[1])).unwrap(), b"hello");
+    assert_eq!(uploaded(slot).len(), 2);
+    clean(env);
+
+    // without a caption the command carries an empty one, and a blank mime type of an unknown kind is only a label
+    let a = agent(slot, "done");
+    send(json!({"chat": "BIANCHI Luca", "files": [attach("a.bin", "", b"x")]})).await.unwrap();
+    a.abort();
+    let command: Value = serde_json::from_str(env.queued()[0]["arg2"].as_str().unwrap()).unwrap();
+    assert_eq!(command["text"], json!(""));
+    clean(env);
+
+    // exactly one PNG, JPEG, GIF or WebP with an image type keeps the inline image path, on any account
+    set_account(slot, 0, "", "");
+    let a = agent(slot, "done");
+    let r = send(json!({"chat": "BIANCHI Luca", "text": "look", "files": [attach("shot.png", "IMAGE/png", &png)]})).await.unwrap();
+    assert_eq!(r["status"], json!("done"));
+    let q = env.queued();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0]["type"], json!("sendimage"));
+    let image: Value = serde_json::from_str(q[0]["arg2"].as_str().unwrap()).unwrap();
+    assert_eq!(image["text"], json!("look"));
+    let file = image["file"].as_str().unwrap();
+    assert!(regex::Regex::new(r"^[0-9a-f]{16}\.png$").unwrap().is_match(file), "{file}");
+    assert_eq!(std::fs::read(slot_dir(slot).join("uploads").join(file)).unwrap(), png);
+    clean(env);
+    // an image type with bytes of something else is a file, which this account cannot send
+    let r = send(json!({"chat": "BIANCHI Luca", "files": [attach("shot.png", "image/png", &pdf)]})).await;
+    assert_eq!(fail_text(r), format!("files-no-light: {}", Reason::NoLight.sentence()));
+    assert!(env.queued().is_empty() && uploaded(slot).is_empty());
+    set_account(slot, 1, "", "");
+    for files in [
+        vec![attach("shot.png", "image/png", &png), attach("b.txt", "text/plain", b"b")],
+        vec![attach("shot.png", "application/pdf", &png)],
+        vec![attach("shot.png", "image/png", &pdf)],
+        vec![attach("shot.bmp", "image/bmp", b"BM0000")],
+    ] {
+        let r = send(json!({"chat": "BIANCHI Luca", "files": files})).await.unwrap();
+        assert_eq!(r["status"], json!("done"));
+        let q = env.queued();
+        assert_eq!((q.len(), q[0]["type"].as_str()), (1, Some("sendfile")), "{files:?}");
+        clean(env);
+    }
+    a.abort();
+
+    // what files cannot go with, and what is not a file, is refused before anything is saved or queued
+    let nothing = |why: &str| {
+        assert!(env.queued().is_empty(), "{why}: queued");
+        assert!(uploaded(slot).is_empty(), "{why}: saved");
+    };
+    let one = attach("a.pdf", "application/pdf", &pdf);
+    let alone = "files go alone or with a caption in text: no image, reply_to or mentions with them";
+    for (why, extra) in [
+        ("image", json!({"image": crate::js::base64_std(&png)})),
+        ("reply_to", json!({"reply_to": "1790431027228"})),
+        ("mentions", json!({"mentions": ["VERDI Carla"], "text": "@VERDI Carla"})),
+    ] {
+        let mut v = json!({"chat": "BIANCHI Luca", "files": [one.clone()]});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert_eq!(fail_text(send(v).await), alone, "{why}");
+        nothing(why);
+    }
+    // a single inline image is still a file call
+    let v = json!({"chat": "BIANCHI Luca", "reply_to": "1", "files": [attach("shot.png", "image/png", &png)]});
+    assert_eq!(fail_text(send(v).await), alone);
+    nothing("inline with reply_to");
+    let huge = vec![0u8; 10_000_001];
+    let cases: Vec<(&str, Value)> = vec![
+        ("bad base64", json!([{"name": "a.pdf", "mime_type": "application/pdf", "data": "***"}])),
+        ("garbage in base64", json!([{"name": "a.pdf", "mime_type": "application/pdf", "data": "aGVs*bG8="}])),
+        ("empty", json!([attach("a.pdf", "application/pdf", b"")])),
+        ("over 10 MB", json!([attach("a.pdf", "application/pdf", &huge)])),
+        ("6 files", json!((0..6).map(|i| attach(&format!("{i}.txt"), "text/plain", b"x")).collect::<Vec<_>>())),
+        ("none", json!([])),
+        ("long name", json!([attach(&"n".repeat(256), "text/plain", b"x")])),
+        ("blank name", json!([attach("  ", "text/plain", b"x")])),
+        ("dot name", json!([attach("..", "text/plain", b"x")])),
+        ("path", json!([attach("../etc/passwd", "text/plain", b"x")])),
+        ("backslash", json!([attach("a\\b.txt", "text/plain", b"x")])),
+        ("control", json!([attach("a\nb.txt", "text/plain", b"x")])),
+        ("long type", json!([attach("a.txt", &"t".repeat(201), b"x")])),
+        ("no type", json!([{"name": "a.txt", "data": "eA=="}])),
+        ("not a list", json!("a.pdf")),
+        ("not an object", json!(["a.pdf"])),
+        (
+            "late bad file",
+            json!([attach("ok.pdf", "application/pdf", &pdf), attach("ok2.pdf", "application/pdf", &pdf), attach("bad.pdf", "application/pdf", b"")]),
+        ),
+    ];
+    for (why, files) in cases {
+        let r = send(json!({"chat": "BIANCHI Luca", "files": files})).await;
+        assert!(r.is_err(), "{why}");
+        nothing(why);
+    }
+    assert!(fail_text(send(json!({"chat": "BIANCHI Luca", "files": [attach("a.pdf", "application/pdf", b"")]})).await).starts_with("files-empty: "));
+    assert!(fail_text(send(json!({"chat": "Nobody", "files": [one.clone()]})).await).contains("list_chats"));
+    nothing("no chat");
+    env.health("login");
+    assert!(fail_text(send(json!({"chat": "BIANCHI Luca", "files": [one.clone()]})).await).contains("not working"));
+    nothing("not working");
+    clean(env);
+
+    // a failed sendfile answers its reason, and the detail only when it is one of the fixed words
+    let one = || json!({"chat": "BIANCHI Luca", "files": [attach("a.pdf", "application/pdf", &pdf)]});
+    for (result, tail) in [
+        (r#"{"reason":"no-grant"}"#.to_string(), String::new()),
+        (r#"{"reason":"no-grant","detail":""}"#.to_string(), String::new()),
+        (r#"{"reason":"binding","detail":"account unknown"}"#.to_string(), " (account unknown)".to_string()),
+        (r#"{"reason":"upload","detail":"status 403"}"#.to_string(), String::new()),
+        (r#"{"reason":"policy","detail":"HTTP 403"}"#.to_string(), String::new()),
+        (r#"{"reason":"no-grant","detail":"scope"}"#.to_string(), String::new()),
+        (r#"{"reason":"share-denied","detail":"deadline"}"#.to_string(), String::new()),
+        (r#"{"reason":"no-drive","detail":"https://x.example/a?sig=1"}"#.to_string(), String::new()),
+    ] {
+        let a = agent(slot, &format!("failed:{result}"));
+        let reason = Reason::parse(serde_json::from_str::<Value>(&result).unwrap()["reason"].as_str().unwrap()).unwrap();
+        let text = fail_text(send(one()).await);
+        a.abort();
+        assert_eq!(text, format!("files-{}: {}{tail}", reason.as_str(), reason.sentence()), "{result}");
+        assert_eq!(env.queued().len(), 1, "{result}: one command");
+        assert_eq!(uploaded(slot).len(), 1, "{result}: the command owns the upload");
+        clean(env);
+    }
+    // every reason of the vocabulary answers with its sentence
+    for reason in [
+        "no-light",
+        "shared-account",
+        "mcas",
+        "no-grant",
+        "policy",
+        "no-drive",
+        "binding",
+        "recipients",
+        "share-denied",
+        "empty",
+        "upload",
+        "rejected",
+        "unknown",
+    ] {
+        let a = agent(slot, &format!(r#"failed:{{"reason":"{reason}"}}"#));
+        let text = fail_text(send(one()).await);
+        a.abort();
+        assert_eq!(text, format!("files-{reason}: {}", Reason::parse(reason).unwrap().sentence()));
+        clean(env);
+    }
+    // a failed command without a known reason keeps the text of the other tools
+    let confirm = "Teams did not confirm the file was sent: read_chat (or refresh_chat) shows whether it happened, check before trying again";
+    for outcome in [
+        "failed",
+        r#"failed:{"reason":"mystery","detail":"config-disabled"}"#,
+        r#"failed:{"detail":"config-disabled"}"#,
+        "failed:null",
+        r#"failed:{"reason":7}"#,
+    ] {
+        let a = agent(slot, outcome);
+        let text = fail_text(send(one()).await);
+        a.abort();
+        assert_eq!(text, confirm, "{outcome}");
+        clean(env);
+    }
+
+    // an account that cannot send files answers before anything is saved
+    let two = json!([attach("a.pdf", "application/pdf", &pdf), attach("b.pdf", "application/pdf", &pdf)]);
+    for (light, relay, shared, reason) in
+        [(0, "", "", Reason::NoLight), (1, "digest", "", Reason::NoLight), (1, "", "calendar@contoso.example", Reason::SharedAccount)]
+    {
+        set_account(slot, light, relay, shared);
+        for files in [two.clone(), json!([attach("a.pdf", "application/pdf", &pdf)])] {
+            let text = fail_text(send(json!({"chat": "BIANCHI Luca", "files": files})).await);
+            assert_eq!(text, format!("files-{}: {}", reason.as_str(), reason.sentence()), "{light} {relay} {shared}");
+            nothing("refused account");
+        }
+    }
+    set_account(slot, 1, "", "");
+
+    // past the wait the answer says the file may still arrive, and the command keeps its upload
+    let r = tools::send_message("u1", &args(one()), Wait { timeout_ms: 60, poll_ms: 20 }).await.unwrap();
+    assert_eq!(r["status"], json!("pending"));
+    assert_eq!(r["note"], json!("the file may still arrive: read the chat before sending again"));
+    assert_eq!(r.as_object().unwrap().keys().collect::<Vec<_>>(), ["account", "chat", "command", "status", "note"]);
+    assert_eq!(env.queued().len(), 1);
+    assert_eq!(uploaded(slot).len(), 1);
+    clean(env);
+    let r = tools::send_message(
+        "u1",
+        &args(json!({"chat": "BIANCHI Luca", "files": [attach("shot.png", "image/png", &png)]})),
+        Wait { timeout_ms: 60, poll_ms: 20 },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["note"], json!("the file may still arrive: read the chat before sending again"));
+    assert_eq!((env.queued().len(), uploaded(slot).len()), (1, 1));
+    clean(env);
+    let r = tools::send_message("u1", &args(json!({"chat": "BIANCHI Luca", "text": "hi"})), Wait { timeout_ms: 60, poll_ms: 20 }).await.unwrap();
+    assert_eq!(r["note"], json!("Queued, not run yet: the agent runs it within 2 minutes or drops it. read_chat shows the outcome later"));
+    clean(env);
+
+    // the dispatch: the wait of a call with files, the schema in front of the tool
+    let plain = args(json!({"chat": "x", "text": "hi"}));
+    assert_eq!(tools::send_wait(&plain).timeout_ms, 45_000);
+    assert_eq!(tools::send_wait(&args(json!({"chat": "x", "files": []}))).timeout_ms, 100_000);
+    assert_eq!((tools::FILE_WAIT.timeout_ms, tools::FILE_WAIT.poll_ms), (100_000, 300));
+    let a = agent(slot, "done");
+    let r = call("send_message", json!({"chat": "BIANCHI Luca", "text": "wired", "files": [attach("a.pdf", "application/pdf", &pdf)]})).await;
+    assert_eq!(r["structuredContent"]["status"], json!("done"));
+    assert_eq!(env.queued()[0]["type"], json!("sendfile"));
+    clean(env);
+    let r = call("send_message", json!({"chat": "BIANCHI Luca", "reply_to": "1", "files": [attach("a.pdf", "application/pdf", &pdf)]})).await;
+    assert_eq!(r, json!({"content": [{"type": "text", "text": alone}], "isError": true}));
+    let r = call("send_message", json!({"chat": "BIANCHI Luca", "files": (0..6).map(|i| attach(&format!("{i}.txt"), "text/plain", b"x")).collect::<Vec<_>>()}))
+        .await;
+    assert_eq!(r["isError"], json!(true));
+    assert!(r["content"][0]["text"].as_str().unwrap().starts_with("Input validation error: Invalid arguments for tool send_message: files: Too big"), "{r}");
+    a.abort();
+    nothing("dispatch");
+
+    // a failure while saving or queueing leaves nothing of the call behind
+    let file = |name: &str, data: Vec<u8>| tools::Attached { name: name.into(), mime: "application/pdf".into(), data };
+    let (good, empty) = (file("a.pdf", pdf.clone()), file("b.pdf", vec![]));
+    assert!(tools::stage_and_queue(slot, "BIANCHI Luca", "", &[good.clone(), empty]).is_err());
+    nothing("late save failure");
+    set_account(slot, 0, "", "");
+    assert!(tools::stage_and_queue(slot, "BIANCHI Luca", "", &[good.clone(), good.clone()]).is_err());
+    nothing("queue refused");
+    set_account(slot, 0, "", "");
+    clean(env);
 }
 
 async fn attachments(env: &Env) {

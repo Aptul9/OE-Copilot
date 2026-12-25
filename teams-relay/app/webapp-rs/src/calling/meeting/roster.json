@@ -1,0 +1,2810 @@
+{
+  "meta": {
+    "title": "Synthetic meeting roster and admission traces for C tests",
+    "synthetic": "All names, MRIs, times, versions and blobs are invented. No real id, link, credential or payload.",
+    "t0": "2030-01-01T09:00:00Z",
+    "time": "Session cases S1 to S5 only: every step has t, whole seconds after t0, the worker clock of the join command. Default JoinLimits: start 60, accept 45, lobby 1800. Roster cases R1 to R4 and the link case W1 have no clock and no t.",
+    "own_mri": "8:orgid:synthetic-sam",
+    "own_name": "Sam Self",
+    "layers": {
+      "roster": "Pure Roster. Input is one body, output is people, count, waiting, own_lobby and the changed flag. No clock, no phase, no mute policy.",
+      "session": "Session state machine of calling::join. Consumes roster bodies, acceptances, the join POST result, ticks and ends. Output is phase, end, answered, answer_held, wanted and effective mute, server mute due.",
+      "ui": "Evidence of a call in progress only: the meeting object of the calls entry and the card title word (spec :281). Derived from session plus roster, never an input. Never used for an ended call.",
+      "session_view": "Internal Session::view of an ended session (spec :257, plan :371): no people and zero counts. It is not what the phone shows. Nothing asserts that any card or row displays it.",
+      "phone_event": "The callend event of the events stream (spec :274): a list of entries with acc, caller, since and end. Only the end word is asserted. Toast and card display are not asserted (spec :282).",
+      "worker_link": "Callback acceptance by link scope, before the session sees anything. Abstract fields only."
+    },
+    "conventions": [
+      "expect lists only the keys that are asserted. A missing key is not asserted.",
+      "roster.people lists others only: this client and 28: bots never appear. In-meeting people come before lobby people.",
+      "people are compared as a set inside each group. First-seen order is kept by the implementation and is not pinned by the cases (A12).",
+      "count is people in the meeting including this client once it is listed with a call endpoint, bots (28:) excluded (A3). waiting is as stated above.",
+      "waiting is the larger of participantCounts.lobbyParticipants and the lobby entries of the roster (A2); no subtraction of this client.",
+      "Every participant that matters carries an explicit version, except in R5, which tests a missing version, a null participant and a stateless body (A5).",
+      "own_lobby is true when this client is listed with a lobby endpoint and no call endpoint, false when listed with a call endpoint, null when not listed.",
+      "people entries always carry muted; a lobby-only person is muted false (A4). muted is true when there is at least one call endpoint and every call endpoint has isMuted true or an audio stream with serverMuted true."
+    ],
+    "revision": "Cases R5 and S6 cover the rules A5 and A7."
+  },
+  "bodies": {
+    "participant_in_call": {
+      "version": 9,
+      "state": "active",
+      "details": {
+        "displayName": "Alice Example"
+      },
+      "endpoints": {
+        "ep1": {
+          "call": {
+            "mediaStreams": []
+          },
+          "endpointState": {
+            "state": {
+              "isMuted": false
+            }
+          }
+        }
+      }
+    },
+    "participant_in_lobby": {
+      "version": 9,
+      "state": "active",
+      "details": {
+        "displayName": "Cara Example"
+      },
+      "endpoints": {
+        "ep1": {
+          "lobby": {
+            "mediaStreams": []
+          }
+        }
+      }
+    },
+    "participant_departed": {
+      "version": 12,
+      "state": "inactive"
+    },
+    "roster_snapshot_or_delta": {
+      "sequenceNumber": 10,
+      "participants": {
+        "8:orgid:synthetic-alice": "<participant>"
+      },
+      "participantCounts": {
+        "lobbyParticipants": 0
+      }
+    },
+    "counts_only_delta": {
+      "participantCounts": {
+        "lobbyParticipants": 3
+      }
+    },
+    "acceptance_lobby": {
+      "callAcceptance": {
+        "controllerName": "lobby",
+        "callKeepAliveInterval": 2700,
+        "mediaContent": {
+          "blob": "v=0 synthetic lobby answer"
+        }
+      }
+    },
+    "acceptance_in_meeting": {
+      "callAcceptance": {
+        "mediaContent": {
+          "blob": "v=0 synthetic answer"
+        }
+      }
+    },
+    "end": {
+      "callEnd": {
+        "code": 0,
+        "subCode": 5000,
+        "phrase": "synthetic"
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "R1-snapshot-delta-removal-stale-version",
+      "layers": [
+        "roster"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "Join snapshot, later delta, removal by inactive, an older update after the removal is ignored, a newer one re-adds.",
+      "steps": [
+        {
+          "n": 1,
+          "op": "apply_snapshot",
+          "body": {
+            "sequenceNumber": 10,
+            "participants": {
+              "8:orgid:synthetic-alice": {
+                "version": 9,
+                "state": "active",
+                "details": {
+                  "displayName": "Alice Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-bob": {
+                "version": 7,
+                "state": "active",
+                "details": {
+                  "displayName": "Bob Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 8,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 0
+            }
+          },
+          "expect": {
+            "roster": {
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": true,
+                  "lobby": false
+                }
+              ],
+              "count": 3,
+              "waiting": 0,
+              "own_lobby": false
+            }
+          }
+        },
+        {
+          "n": 2,
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 11,
+            "participants": {
+              "8:orgid:synthetic-carol": {
+                "version": 11,
+                "state": "active",
+                "details": {
+                  "displayName": "Carol Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": true,
+                  "lobby": false
+                },
+                {
+                  "name": "Carol Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 4
+            }
+          }
+        },
+        {
+          "n": 3,
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 12,
+            "participants": {
+              "8:orgid:synthetic-bob": {
+                "version": 12,
+                "state": "inactive"
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Carol Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 3
+            }
+          }
+        },
+        {
+          "n": 4,
+          "note": "Participant version 11 is above the snapshot floor 10 (roster.rs:178) and below the removal at 12 (roster.rs:171), so only the removal discriminates.",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 13,
+            "participants": {
+              "8:orgid:synthetic-bob": {
+                "version": 11,
+                "state": "active",
+                "details": {
+                  "displayName": "Bob Stale"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": false,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Carol Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 3
+            }
+          }
+        },
+        {
+          "n": 5,
+          "note": "A1: a body at exactly the removal version 12 is ignored (version <= the remembered removal).",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 14,
+            "participants": {
+              "8:orgid:synthetic-bob": {
+                "version": 12,
+                "state": "active",
+                "details": {
+                  "displayName": "Bob Equal"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": false,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Carol Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 3
+            }
+          }
+        },
+        {
+          "n": 6,
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 15,
+            "participants": {
+              "8:orgid:synthetic-bob": {
+                "version": 13,
+                "state": "active",
+                "details": {
+                  "displayName": "Bob Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": true,
+                  "lobby": false
+                },
+                {
+                  "name": "Carol Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 4
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "R2-later-snapshot-drops-unlisted-and-keeps-newer",
+      "layers": [
+        "roster"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "A snapshot removes unlisted people older than its sequence and keeps a delta that is newer than it.",
+      "steps": [
+        {
+          "n": 1,
+          "op": "apply_snapshot",
+          "body": {
+            "sequenceNumber": 10,
+            "participants": {
+              "8:orgid:synthetic-alice": {
+                "version": 9,
+                "state": "active",
+                "details": {
+                  "displayName": "Alice Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-bob": {
+                "version": 7,
+                "state": "active",
+                "details": {
+                  "displayName": "Bob Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-carol": {
+                "version": 9,
+                "state": "active",
+                "details": {
+                  "displayName": "Carol Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 8,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 0
+            }
+          },
+          "expect": {
+            "roster": {
+              "count": 4,
+              "waiting": 0
+            }
+          }
+        },
+        {
+          "n": 2,
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 21,
+            "participants": {
+              "8:orgid:synthetic-dana": {
+                "version": 21,
+                "state": "active",
+                "details": {
+                  "displayName": "Dana Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "count": 5
+            }
+          }
+        },
+        {
+          "n": 3,
+          "note": "Snapshot sequence 20 lists only Sam and Alice. Bob (7) and Carol (9) are older and unlisted, Dana (21) is newer.",
+          "op": "apply_snapshot",
+          "body": {
+            "sequenceNumber": 20,
+            "participants": {
+              "8:orgid:synthetic-alice": {
+                "version": 19,
+                "state": "active",
+                "details": {
+                  "displayName": "Alice Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 19,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 0
+            }
+          },
+          "expect": {
+            "roster": {
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Dana Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 3,
+              "waiting": 0
+            }
+          }
+        },
+        {
+          "n": 4,
+          "note": "A6: Eve is unlisted by the snapshot of sequence 20 and her version 20 is not above it, so the delta is ignored.",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 22,
+            "participants": {
+              "8:orgid:synthetic-eve": {
+                "version": 20,
+                "state": "active",
+                "details": {
+                  "displayName": "Eve Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": false,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Dana Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 3
+            }
+          }
+        },
+        {
+          "n": 5,
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 23,
+            "participants": {
+              "8:orgid:synthetic-eve": {
+                "version": 21,
+                "state": "active",
+                "details": {
+                  "displayName": "Eve Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Dana Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Eve Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 4
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "R3-mixed-muted-endpoints-self-and-bot-exclusion",
+      "layers": [
+        "roster"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "A person is muted only when every call endpoint is muted. This client and a 28: bot are not in people. A lobby-only person is listed as lobby.",
+      "steps": [
+        {
+          "n": 1,
+          "op": "apply_snapshot",
+          "body": {
+            "sequenceNumber": 4,
+            "participants": {
+              "8:orgid:synthetic-alice": {
+                "version": 4,
+                "state": "active",
+                "details": {
+                  "displayName": "Alice Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  },
+                  "ep2": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-bob": {
+                "version": 4,
+                "state": "active",
+                "details": {
+                  "displayName": "Bob Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  },
+                  "ep2": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-cara": {
+                "version": 4,
+                "state": "active",
+                "details": {
+                  "displayName": "Cara Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "lobby": {
+                      "mediaStreams": []
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 4,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              },
+              "28:synthetic-recorder": {
+                "version": 4,
+                "state": "active",
+                "details": {
+                  "displayName": "Recorder Bot"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 1
+            }
+          },
+          "expect": {
+            "roster": {
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": true,
+                  "lobby": false
+                },
+                {
+                  "name": "Cara Example",
+                  "lobby": true,
+                  "muted": false
+                }
+              ],
+              "waiting": 1,
+              "own_lobby": false,
+              "count": 3
+            }
+          }
+        },
+        {
+          "n": 2,
+          "note": "Alice's second endpoint is now muted: every call endpoint muted.",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 5,
+            "participants": {
+              "8:orgid:synthetic-alice": {
+                "version": 5,
+                "state": "active",
+                "details": {
+                  "displayName": "Alice Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  },
+                  "ep2": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": true,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": true,
+                  "lobby": false
+                },
+                {
+                  "name": "Cara Example",
+                  "lobby": true,
+                  "muted": false
+                }
+              ]
+            }
+          }
+        },
+        {
+          "n": 3,
+          "note": "A third, unmuted endpoint appears for Alice.",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 6,
+            "participants": {
+              "8:orgid:synthetic-alice": {
+                "version": 6,
+                "state": "active",
+                "details": {
+                  "displayName": "Alice Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  },
+                  "ep2": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  },
+                  "ep3": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": true,
+                  "lobby": false
+                },
+                {
+                  "name": "Cara Example",
+                  "lobby": true,
+                  "muted": false
+                }
+              ]
+            }
+          }
+        },
+        {
+          "n": 4,
+          "note": "A4: ep1 is not muted by its own state but its audio stream is server muted, ep2 is muted: every call endpoint counts as muted.",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 7,
+            "participants": {
+              "8:orgid:synthetic-alice": {
+                "version": 7,
+                "state": "active",
+                "details": {
+                  "displayName": "Alice Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": [
+                        {
+                          "type": "audio",
+                          "sourceId": 201,
+                          "serverMuted": true
+                        }
+                      ]
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  },
+                  "ep2": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": true,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": true,
+                  "lobby": false
+                },
+                {
+                  "name": "Cara Example",
+                  "muted": false,
+                  "lobby": true
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "R4-counts-and-waiting",
+      "layers": [
+        "roster"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "count includes this client only once listed with a call endpoint. waiting follows participantCounts.lobbyParticipants, also from a counts-only delta.",
+      "steps": [
+        {
+          "n": 1,
+          "note": "This client is not listed yet.",
+          "op": "apply_snapshot",
+          "body": {
+            "sequenceNumber": 6,
+            "participants": {
+              "8:orgid:synthetic-alice": {
+                "version": 5,
+                "state": "active",
+                "details": {
+                  "displayName": "Alice Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-bob": {
+                "version": 5,
+                "state": "active",
+                "details": {
+                  "displayName": "Bob Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-gina": {
+                "version": 5,
+                "state": "active",
+                "details": {
+                  "displayName": "Gina Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "lobby": {
+                      "mediaStreams": []
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-hugo": {
+                "version": 5,
+                "state": "active",
+                "details": {
+                  "displayName": "Hugo Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "lobby": {
+                      "mediaStreams": []
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 2
+            }
+          },
+          "expect": {
+            "roster": {
+              "count": 2,
+              "waiting": 2,
+              "own_lobby": null,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Gina Example",
+                  "lobby": true,
+                  "muted": false
+                },
+                {
+                  "name": "Hugo Example",
+                  "lobby": true,
+                  "muted": false
+                }
+              ]
+            }
+          }
+        },
+        {
+          "n": 2,
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 7,
+            "participants": {
+              "8:orgid:synthetic-sam": {
+                "version": 7,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "count": 3,
+              "waiting": 2,
+              "own_lobby": false
+            }
+          }
+        },
+        {
+          "n": 3,
+          "op": "apply",
+          "body": {
+            "participantCounts": {
+              "lobbyParticipants": 3
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "count": 3,
+              "waiting": 3
+            }
+          }
+        },
+        {
+          "n": 4,
+          "note": "Hugo leaves and the count drops to the one remaining lobby entry.",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 8,
+            "participants": {
+              "8:orgid:synthetic-hugo": {
+                "version": 8,
+                "state": "inactive"
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 1
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "count": 3,
+              "waiting": 1,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Gina Example",
+                  "lobby": true,
+                  "muted": false
+                }
+              ]
+            }
+          }
+        },
+        {
+          "n": 5,
+          "note": "A2: the count says 0 while Gina is still listed in the lobby, waiting is the larger value.",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 9,
+            "participantCounts": {
+              "lobbyParticipants": 0
+            }
+          },
+          "expect": {
+            "roster": {
+              "count": 3,
+              "waiting": 1,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Gina Example",
+                  "muted": false,
+                  "lobby": true
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "S1-lobby-wait-then-call-admission",
+      "layers": [
+        "roster",
+        "session",
+        "ui"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "A roster that lists this client in the lobby moves joining to lobby before any acceptance. A later lobby acceptance is applied once. The call endpoint admits. A second acceptance is ignored.",
+      "steps": [
+        {
+          "n": 0,
+          "t": 0,
+          "op": "command_join",
+          "expect": {
+            "session": {
+              "phase": "joining",
+              "answered": false,
+              "ended": false,
+              "wanted_muted": true,
+              "effective_muted": true
+            },
+            "ui": {
+              "card_title": "Joining",
+              "phase_line": "Joining the meeting",
+              "meeting": {
+                "phase": "joining",
+                "count": 0,
+                "waiting": 0,
+                "people": []
+              }
+            }
+          }
+        },
+        {
+          "n": 1,
+          "t": 3,
+          "op": "roster_update",
+          "note": "Callback ahead of the join POST answer.",
+          "body": {
+            "sequenceNumber": 3,
+            "participants": {
+              "8:orgid:synthetic-hana": {
+                "version": 2,
+                "state": "active",
+                "details": {
+                  "displayName": "Hana Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 3,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "lobby": {
+                      "mediaStreams": []
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 1
+            }
+          },
+          "expect": {
+            "roster": {
+              "own_lobby": true,
+              "count": 1,
+              "waiting": 1
+            },
+            "session": {
+              "phase": "lobby",
+              "answered": false,
+              "admitted": false
+            },
+            "ui": {
+              "card_title": "Waiting in the lobby of",
+              "phase_line": "Waiting to be let in",
+              "meeting": {
+                "phase": "lobby",
+                "count": 1,
+                "waiting": 1,
+                "people": [
+                  {
+                    "name": "Hana Example",
+                    "muted": false,
+                    "lobby": false
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "n": 2,
+          "t": 4,
+          "op": "join_post_ok",
+          "expect": {
+            "session": {
+              "phase": "lobby",
+              "acceptance_deadline_t": 49
+            }
+          }
+        },
+        {
+          "n": 3,
+          "t": 5,
+          "op": "acceptance",
+          "body": {
+            "callAcceptance": {
+              "controllerName": "lobby",
+              "callKeepAliveInterval": 2700,
+              "mediaContent": {
+                "blob": "v=0 synthetic lobby answer"
+              }
+            }
+          },
+          "expect": {
+            "session": {
+              "accept": "apply",
+              "phase": "lobby",
+              "answer_held": true,
+              "keepalive_period_s": 2100
+            }
+          }
+        },
+        {
+          "n": 4,
+          "t": 60,
+          "op": "tick",
+          "note": "Past 4 plus 45, but the acceptance of t 5 satisfied the clock.",
+          "expect": {
+            "session": {
+              "tick": null,
+              "phase": "lobby",
+              "ended": false
+            }
+          }
+        },
+        {
+          "n": 5,
+          "t": 70,
+          "op": "roster_update",
+          "body": {
+            "sequenceNumber": 8,
+            "participants": {
+              "8:orgid:synthetic-sam": {
+                "version": 9,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 0
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "own_lobby": false,
+              "count": 2,
+              "waiting": 0,
+              "people": [
+                {
+                  "name": "Hana Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ]
+            },
+            "session": {
+              "phase": "in",
+              "answered": true,
+              "admitted": true,
+              "server_mute_due": true,
+              "wanted_muted": true,
+              "effective_muted": true
+            },
+            "ui": {
+              "card_title": "In meeting",
+              "phase_line": "2 people",
+              "meeting": {
+                "phase": "in",
+                "count": 2,
+                "waiting": 0,
+                "people": [
+                  {
+                    "name": "Hana Example",
+                    "muted": false,
+                    "lobby": false
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "n": 6,
+          "t": 71,
+          "op": "acceptance",
+          "body": {
+            "callAcceptance": {
+              "mediaContent": {
+                "blob": "v=0 synthetic second answer"
+              }
+            }
+          },
+          "expect": {
+            "session": {
+              "accept": "ignore",
+              "phase": "in",
+              "answer_replaced": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "S2-lobby-acceptance-before-join-response-and-older-snapshot",
+      "layers": [
+        "roster",
+        "session"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "Callback and acceptance arrive before the join POST returns. The snapshot of that answer is older than the callback and takes only what is not newer. Asserts roster and session keys only; no ui key is asserted in this case.",
+      "steps": [
+        {
+          "n": 0,
+          "t": 0,
+          "op": "command_join",
+          "expect": {
+            "session": {
+              "phase": "joining"
+            }
+          }
+        },
+        {
+          "n": 1,
+          "t": 1,
+          "op": "roster_update",
+          "body": {
+            "sequenceNumber": 5,
+            "participants": {
+              "8:orgid:synthetic-hana": {
+                "version": 5,
+                "state": "active",
+                "details": {
+                  "displayName": "Hana Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-jon": {
+                "version": 5,
+                "state": "active",
+                "details": {
+                  "displayName": "Jon Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 5,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "lobby": {
+                      "mediaStreams": []
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 1
+            }
+          },
+          "expect": {
+            "roster": {
+              "own_lobby": true,
+              "count": 2,
+              "waiting": 1
+            },
+            "session": {
+              "phase": "lobby"
+            }
+          }
+        },
+        {
+          "n": 2,
+          "t": 2,
+          "op": "acceptance",
+          "body": {
+            "callAcceptance": {
+              "controllerName": "lobby",
+              "mediaContent": {
+                "blob": "v=0 synthetic early answer"
+              }
+            }
+          },
+          "expect": {
+            "session": {
+              "accept": "apply",
+              "phase": "lobby",
+              "answer_held": true
+            }
+          }
+        },
+        {
+          "n": 3,
+          "t": 4,
+          "op": "join_post_ok_with_snapshot",
+          "snapshot": {
+            "sequenceNumber": 3,
+            "participants": {
+              "8:orgid:synthetic-hana": {
+                "version": 3,
+                "state": "active",
+                "details": {
+                  "displayName": "Hana Old"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 3,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "lobby": {
+                      "mediaStreams": []
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "count": 2,
+              "waiting": 1,
+              "own_lobby": true,
+              "people": [
+                {
+                  "name": "Hana Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Jon Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ]
+            },
+            "session": {
+              "phase": "lobby"
+            }
+          }
+        },
+        {
+          "n": 4,
+          "t": 60,
+          "op": "tick",
+          "expect": {
+            "session": {
+              "tick": null,
+              "phase": "lobby",
+              "ended": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "S3-acceptance-outside-lobby-enters-at-once",
+      "layers": [
+        "session",
+        "ui"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "An acceptance without controllerName lobby admits at once. The wanted mute is due once at admission and the media stays muted.",
+      "steps": [
+        {
+          "n": 0,
+          "t": 0,
+          "op": "command_join",
+          "expect": {
+            "session": {
+              "phase": "joining",
+              "wanted_muted": true
+            }
+          }
+        },
+        {
+          "n": 1,
+          "t": 2,
+          "op": "join_post_ok",
+          "expect": {
+            "session": {
+              "phase": "joining"
+            }
+          }
+        },
+        {
+          "n": 2,
+          "t": 3,
+          "op": "acceptance",
+          "body": {
+            "callAcceptance": {
+              "mediaContent": {
+                "blob": "v=0 synthetic answer"
+              }
+            }
+          },
+          "expect": {
+            "session": {
+              "accept": "apply",
+              "phase": "in",
+              "answered": true,
+              "answer_held": true,
+              "server_mute_due": true,
+              "wanted_muted": true,
+              "effective_muted": true
+            },
+            "ui": {
+              "card_title": "In meeting",
+              "phase_line": "In the meeting",
+              "meeting": {
+                "phase": "in",
+                "count": 0,
+                "waiting": 0,
+                "people": []
+              }
+            }
+          }
+        },
+        {
+          "n": 3,
+          "t": 3,
+          "op": "take_server_mute",
+          "expect": {
+            "session": {
+              "value": true
+            }
+          }
+        },
+        {
+          "n": 4,
+          "t": 3,
+          "op": "take_server_mute",
+          "expect": {
+            "session": {
+              "value": null
+            }
+          }
+        },
+        {
+          "n": 5,
+          "t": 50,
+          "op": "tick",
+          "expect": {
+            "session": {
+              "tick": null,
+              "phase": "in"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "S4-removal-in-meeting-then-stale-callbacks-after-end",
+      "layers": [
+        "roster",
+        "session",
+        "ui"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "Code 0 with subCode 5000 in the meeting ends as removed. After the end the session and its internal view no longer change. The phone sees the end only as a callend event word.",
+      "steps": [
+        {
+          "n": 0,
+          "t": 0,
+          "op": "command_join",
+          "expect": {
+            "session": {
+              "phase": "joining"
+            }
+          }
+        },
+        {
+          "n": 1,
+          "t": 2,
+          "op": "acceptance",
+          "body": {
+            "callAcceptance": {
+              "mediaContent": {
+                "blob": "v=0 synthetic answer"
+              }
+            }
+          },
+          "expect": {
+            "session": {
+              "accept": "apply",
+              "phase": "in"
+            }
+          }
+        },
+        {
+          "n": 2,
+          "t": 3,
+          "op": "join_post_ok_with_snapshot",
+          "note": "Join response at t 3, inside the 60 s start ceiling, carrying the snapshot.",
+          "snapshot": {
+            "sequenceNumber": 4,
+            "participants": {
+              "8:orgid:synthetic-hana": {
+                "version": 4,
+                "state": "active",
+                "details": {
+                  "displayName": "Hana Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 4,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 0
+            }
+          },
+          "expect": {
+            "ui": {
+              "meeting": {
+                "phase": "in",
+                "count": 2,
+                "waiting": 0,
+                "people": [
+                  {
+                    "name": "Hana Example",
+                    "muted": false,
+                    "lobby": false
+                  }
+                ]
+              },
+              "phase_line": "2 people"
+            }
+          }
+        },
+        {
+          "n": 3,
+          "t": 100,
+          "op": "remote_end",
+          "body": {
+            "callEnd": {
+              "code": 0,
+              "subCode": 5000,
+              "phrase": "synthetic removal"
+            }
+          },
+          "expect": {
+            "session": {
+              "end": "removed",
+              "phase": "ended",
+              "ended": true,
+              "answered": true
+            },
+            "session_view": {
+              "phase": "ended",
+              "end": "removed",
+              "count": 0,
+              "waiting": 0,
+              "people": []
+            },
+            "phone_event": {
+              "event": "callend",
+              "end": "removed",
+              "notice": {
+                "title": "Removed from the meeting",
+                "body": "The organizer removed you."
+              }
+            }
+          }
+        },
+        {
+          "n": 4,
+          "t": 101,
+          "op": "roster_update",
+          "note": "Stale delta after the end, would add a person.",
+          "body": {
+            "sequenceNumber": 9,
+            "participants": {
+              "8:orgid:synthetic-ivan": {
+                "version": 9,
+                "state": "active",
+                "details": {
+                  "displayName": "Ivan Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "session": {
+              "update_changed": false,
+              "phase": "ended",
+              "end": "removed"
+            },
+            "session_view": {
+              "phase": "ended",
+              "end": "removed",
+              "count": 0,
+              "waiting": 0,
+              "people": []
+            }
+          }
+        },
+        {
+          "n": 5,
+          "t": 102,
+          "op": "remote_end",
+          "body": {
+            "callEnd": {
+              "code": 0,
+              "subCode": 0,
+              "phrase": "synthetic"
+            }
+          },
+          "expect": {
+            "session": {
+              "returned": null,
+              "end": "removed"
+            }
+          }
+        },
+        {
+          "n": 6,
+          "t": 103,
+          "op": "acceptance",
+          "body": {
+            "callAcceptance": {
+              "controllerName": "lobby",
+              "mediaContent": {
+                "blob": "v=0 synthetic late answer"
+              }
+            }
+          },
+          "expect": {
+            "session": {
+              "phase": "ended",
+              "end": "removed",
+              "answer_held": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "S5-denial-while-waiting-in-the-lobby",
+      "layers": [
+        "session",
+        "ui"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "The same code 0 with subCode 5300 reads denied while the phase is lobby (removed in the meeting, see S4). The client was never admitted. The phone sees the end only as a callend event word.",
+      "steps": [
+        {
+          "n": 0,
+          "t": 0,
+          "op": "command_join",
+          "expect": {
+            "session": {
+              "phase": "joining"
+            }
+          }
+        },
+        {
+          "n": 1,
+          "t": 2,
+          "op": "acceptance",
+          "body": {
+            "callAcceptance": {
+              "controllerName": "lobby",
+              "mediaContent": {
+                "blob": "v=0 synthetic lobby answer"
+              }
+            }
+          },
+          "expect": {
+            "session": {
+              "accept": "apply",
+              "phase": "lobby"
+            }
+          }
+        },
+        {
+          "n": 2,
+          "t": 3,
+          "op": "join_post_ok_with_snapshot",
+          "note": "Join response at t 3, inside the 60 s start ceiling, carrying the snapshot.",
+          "snapshot": {
+            "sequenceNumber": 3,
+            "participants": {
+              "8:orgid:synthetic-hana": {
+                "version": 3,
+                "state": "active",
+                "details": {
+                  "displayName": "Hana Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 3,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "lobby": {
+                      "mediaStreams": []
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 1
+            }
+          },
+          "expect": {
+            "session": {
+              "phase": "lobby"
+            },
+            "ui": {
+              "meeting": {
+                "phase": "lobby",
+                "count": 1,
+                "waiting": 1,
+                "people": [
+                  {
+                    "name": "Hana Example",
+                    "muted": false,
+                    "lobby": false
+                  }
+                ]
+              },
+              "phase_line": "Waiting to be let in"
+            }
+          }
+        },
+        {
+          "n": 3,
+          "t": 40,
+          "op": "remote_end",
+          "body": {
+            "callEnd": {
+              "code": 0,
+              "subCode": 5300,
+              "phrase": "synthetic denial"
+            }
+          },
+          "expect": {
+            "session": {
+              "end": "denied",
+              "phase": "ended",
+              "ended": true,
+              "answered": false
+            },
+            "session_view": {
+              "phase": "ended",
+              "end": "denied",
+              "count": 0,
+              "waiting": 0,
+              "people": []
+            },
+            "phone_event": {
+              "event": "callend",
+              "end": "denied",
+              "notice": {
+                "title": "Not let in",
+                "body": "The organizer did not admit you."
+              }
+            }
+          }
+        },
+        {
+          "n": 4,
+          "t": 41,
+          "op": "tick",
+          "expect": {
+            "session": {
+              "tick": null,
+              "end": "denied"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "W1-callback-scope-before-and-after-teardown",
+      "layers": [
+        "worker_link",
+        "session"
+      ],
+      "purpose": "The link filter admits a callback by recorded tag, scope and kind while the call is live (steps 1 and 2). During the teardown of an ended call only the tag state and an unchanged ended session are asserted (step 4). After the scope is retired the callback is answered 200 and applied to nothing, and a finalized report is not changed (step 6). Abstract inputs: the callback URL grammar is not specified by either source (A11).",
+      "annotations": [
+        "Spec :198-200: a callback is processed only when the tag is recorded, the scope is the call's and the kind equals the last two segments; every other one is answered 200, not processed and counted as stale callback.",
+        "Spec :216-222 and plan :457: the first tick after an end moves the call into the teardown record; the scope is retired when the record is dropped; the report is finalized once.",
+        "Steps 4 and 6 claim nothing about the worker processing the callback or counting it. See A14."
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "op": "callback",
+          "in": {
+            "link_kind": "conversation/rosterUpdate",
+            "url_kind": "conversation/rosterUpdate",
+            "tag": "recorded",
+            "scope": "own",
+            "call": "in"
+          },
+          "expect": {
+            "http_status": 200,
+            "processed": true,
+            "stale_callback_count": 0
+          }
+        },
+        {
+          "n": 2,
+          "op": "callback",
+          "note": "Live tag on a call/end URL.",
+          "in": {
+            "link_kind": "conversation/rosterUpdate",
+            "url_kind": "call/end",
+            "tag": "recorded",
+            "scope": "own",
+            "call": "in"
+          },
+          "expect": {
+            "http_status": 200,
+            "processed": false,
+            "stale_callback_count": 1
+          }
+        },
+        {
+          "n": 3,
+          "op": "call_ends",
+          "in": {
+            "end": "removed",
+            "teardown": "running"
+          },
+          "expect": {
+            "session": {
+              "phase": "ended",
+              "end": "removed"
+            }
+          }
+        },
+        {
+          "n": 4,
+          "op": "callback",
+          "in": {
+            "link_kind": "conversation/rosterUpdate",
+            "url_kind": "conversation/rosterUpdate",
+            "tag": "recorded",
+            "scope": "own",
+            "call": "ended",
+            "teardown": "running"
+          },
+          "expect": {
+            "tag_known": true,
+            "session_changed": false,
+            "http_status": 200
+          }
+        },
+        {
+          "n": 5,
+          "op": "teardown_finished",
+          "in": {
+            "record": "dropped",
+            "report": "finalized"
+          },
+          "expect": {
+            "scope_retired": true
+          }
+        },
+        {
+          "n": 6,
+          "op": "callback",
+          "in": {
+            "link_kind": "conversation/rosterUpdate",
+            "url_kind": "conversation/rosterUpdate",
+            "tag": "retired",
+            "scope": "own",
+            "call": "ended",
+            "teardown": "finished"
+          },
+          "expect": {
+            "http_status": 200,
+            "applied": false,
+            "tag_known": false,
+            "finalized_report_changed": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "R5-null-and-unversioned-participants",
+      "layers": [
+        "roster"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "A5: a null participant departs, a missing version takes the sequenceNumber of the body for departed and active entries and else 0, a body without state is ignored.",
+      "steps": [
+        {
+          "n": 1,
+          "op": "apply_snapshot",
+          "body": {
+            "sequenceNumber": 10,
+            "participants": {
+              "8:orgid:synthetic-alice": {
+                "version": 9,
+                "state": "active",
+                "details": {
+                  "displayName": "Alice Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-bob": {
+                "version": 7,
+                "state": "active",
+                "details": {
+                  "displayName": "Bob Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 8,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 0
+            }
+          },
+          "expect": {
+            "roster": {
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 3,
+              "waiting": 0,
+              "own_lobby": false
+            }
+          }
+        },
+        {
+          "n": 2,
+          "note": "null participant, version taken from sequenceNumber 11 above Bob's 7: removed and 11 remembered.",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 11,
+            "participants": {
+              "8:orgid:synthetic-bob": null
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 2
+            }
+          }
+        },
+        {
+          "n": 3,
+          "note": "active without version takes sequenceNumber 12, above the remembered 11: re-added.",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 12,
+            "participants": {
+              "8:orgid:synthetic-bob": {
+                "state": "active",
+                "details": {
+                  "displayName": "Bob Again"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": true,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Again",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 3
+            }
+          }
+        },
+        {
+          "n": 4,
+          "note": "no sequenceNumber and no version: version 0, not above the snapshot floor 10 for an unlisted person: ignored.",
+          "op": "apply",
+          "body": {
+            "participants": {
+              "8:orgid:synthetic-cara": {
+                "state": "active",
+                "details": {
+                  "displayName": "Cara Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": false,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Again",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 3
+            }
+          }
+        },
+        {
+          "n": 5,
+          "note": "body without state, not null: ignored.",
+          "op": "apply",
+          "body": {
+            "sequenceNumber": 16,
+            "participants": {
+              "8:orgid:synthetic-bob": {
+                "version": 20
+              }
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": false,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Again",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 3
+            }
+          }
+        },
+        {
+          "n": 6,
+          "note": "null participant with no sequenceNumber: version 0 does not remove a versioned entry.",
+          "op": "apply",
+          "body": {
+            "participants": {
+              "8:orgid:synthetic-bob": null
+            }
+          },
+          "expect": {
+            "roster": {
+              "changed": false,
+              "people": [
+                {
+                  "name": "Alice Example",
+                  "muted": false,
+                  "lobby": false
+                },
+                {
+                  "name": "Bob Again",
+                  "muted": false,
+                  "lobby": false
+                }
+              ],
+              "count": 3
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "S6-roster-admits-before-lobby-acceptance",
+      "layers": [
+        "roster",
+        "session",
+        "ui"
+      ],
+      "own": "8:orgid:synthetic-sam",
+      "purpose": "A7: the roster admits first, then the first usable acceptance arrives with controllerName lobby. The phase stays in, its answer is held once, no lobby clock runs, the later acceptance is ignored.",
+      "steps": [
+        {
+          "n": 0,
+          "t": 0,
+          "op": "command_join",
+          "expect": {
+            "session": {
+              "phase": "joining",
+              "wanted_muted": true,
+              "effective_muted": true
+            }
+          }
+        },
+        {
+          "n": 1,
+          "t": 1,
+          "op": "roster_update",
+          "body": {
+            "sequenceNumber": 4,
+            "participants": {
+              "8:orgid:synthetic-hana": {
+                "version": 4,
+                "state": "active",
+                "details": {
+                  "displayName": "Hana Example"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": false
+                      }
+                    }
+                  }
+                }
+              },
+              "8:orgid:synthetic-sam": {
+                "version": 4,
+                "state": "active",
+                "details": {
+                  "displayName": "Sam Self"
+                },
+                "endpoints": {
+                  "ep1": {
+                    "call": {
+                      "mediaStreams": []
+                    },
+                    "endpointState": {
+                      "state": {
+                        "isMuted": true
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "participantCounts": {
+              "lobbyParticipants": 0
+            }
+          },
+          "expect": {
+            "roster": {
+              "own_lobby": false,
+              "count": 2,
+              "waiting": 0
+            },
+            "session": {
+              "phase": "in",
+              "answered": true,
+              "admitted": true,
+              "answer_held": false,
+              "effective_muted": true
+            },
+            "ui": {
+              "card_title": "In meeting",
+              "phase_line": "2 people",
+              "meeting": {
+                "phase": "in",
+                "count": 2,
+                "waiting": 0,
+                "people": [
+                  {
+                    "name": "Hana Example",
+                    "muted": false,
+                    "lobby": false
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "n": 2,
+          "t": 2,
+          "op": "acceptance",
+          "body": {
+            "callAcceptance": {
+              "controllerName": "lobby",
+              "callKeepAliveInterval": 2700,
+              "mediaContent": {
+                "blob": "v=0 synthetic late lobby answer"
+              }
+            }
+          },
+          "expect": {
+            "session": {
+              "accept": "apply",
+              "phase": "in",
+              "answer_held": true,
+              "keepalive_period_s": 2100
+            }
+          }
+        },
+        {
+          "n": 3,
+          "t": 3,
+          "op": "join_post_ok",
+          "expect": {
+            "session": {
+              "phase": "in",
+              "acceptance_deadline_t": null
+            }
+          }
+        },
+        {
+          "n": 4,
+          "t": 4,
+          "op": "acceptance",
+          "body": {
+            "callAcceptance": {
+              "mediaContent": {
+                "blob": "v=0 synthetic second answer"
+              }
+            }
+          },
+          "expect": {
+            "session": {
+              "accept": "ignore",
+              "phase": "in",
+              "answer_replaced": false
+            }
+          }
+        },
+        {
+          "n": 5,
+          "t": 2000,
+          "op": "tick",
+          "note": "past 1800 s from n 2 and past 45 s from n 3: neither clock runs.",
+          "expect": {
+            "session": {
+              "tick": null,
+              "phase": "in",
+              "ended": false
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "unsettled_outside_cases": [
+    {
+      "id": "A9",
+      "topic": "conversationEnd",
+      "conflict": "spec :226 classifies end and conversationEnd; signaling_loop.rs:1262 handles conversationEnd only while the callee gate waits. Body shape of conversationEnd was not read. Cases use only call/end with callEnd.code and callEnd.subCode (trouter_events.rs:495-499).",
+      "ruling": "conversationEnd is classified like end (callEnd code and subCode when integers, else ended), first end wins, no data case until a real body is seen."
+    }
+  ]
+}

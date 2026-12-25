@@ -223,12 +223,45 @@ fn slot_prefix() -> String {
     current_slot().map(|s| format!("[{s}] ")).unwrap_or_default()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// the lines of this thread while a test taps them
+    static TAP: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Starts keeping the lines `info` and `warn` write on this thread.
+#[cfg(test)]
+pub fn tap() {
+    TAP.with(|t| *t.borrow_mut() = Some(Vec::new()));
+}
+
+/// The lines kept since `tap`, which stops.
+#[cfg(test)]
+pub fn tapped() -> Vec<String> {
+    TAP.with(|t| t.borrow_mut().take().unwrap_or_default())
+}
+
+#[cfg(test)]
+fn kept(line: &str) {
+    TAP.with(|t| {
+        if let Some(lines) = t.borrow_mut().as_mut() {
+            lines.push(line.to_string());
+        }
+    });
+}
+
 pub fn info(prefix: &str, message: &str, fields: &[(&str, Field)]) {
-    println!("{}{}", slot_prefix(), format(prefix, message, fields));
+    let line = format!("{}{}", slot_prefix(), format(prefix, message, fields));
+    #[cfg(test)]
+    kept(&line);
+    println!("{line}");
 }
 
 pub fn warn(prefix: &str, message: &str, fields: &[(&str, Field)]) {
-    eprintln!("{}{}", slot_prefix(), format(prefix, message, fields));
+    let line = format!("{}{}", slot_prefix(), format(prefix, message, fields));
+    #[cfg(test)]
+    kept(&line);
+    eprintln!("{line}");
 }
 
 #[cfg(test)]

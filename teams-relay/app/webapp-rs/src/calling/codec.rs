@@ -10,10 +10,56 @@ pub const FRAME_20: usize = 960;
 /// samples of 10 ms at 48 kHz
 pub const FRAME_10: usize = 480;
 
+#[cfg(not(any(feature = "static-opus", feature = "libwebrtc")))]
+compile_error!("enable static-opus or libwebrtc");
+
+#[cfg(all(feature = "static-opus", feature = "libwebrtc"))]
+compile_error!("libwebrtc needs --no-default-features: two copies of libopus in one process");
+
+#[cfg(feature = "static-opus")]
+use audiopus_sys as opus_ffi;
+
+/// The libopus inside `libwebrtc.a`, used when `static-opus` is off so one copy of libopus exists in the process.
+#[cfg(all(feature = "libwebrtc", not(feature = "static-opus")))]
+mod opus_ffi {
+    use std::marker::{PhantomData, PhantomPinned};
+    use webrtc_sys as _;
+
+    #[repr(C)]
+    pub struct OpusEncoder {
+        _data: [u8; 0],
+        _marker: PhantomData<(*mut u8, PhantomPinned)>,
+    }
+
+    #[repr(C)]
+    pub struct OpusDecoder {
+        _data: [u8; 0],
+        _marker: PhantomData<(*mut u8, PhantomPinned)>,
+    }
+
+    pub const OPUS_APPLICATION_VOIP: i32 = 2048;
+    pub const OPUS_SET_BITRATE_REQUEST: i32 = 4002;
+
+    unsafe extern "C" {
+        pub fn opus_encoder_create(fs: i32, channels: i32, application: i32, error: *mut i32) -> *mut OpusEncoder;
+        pub fn opus_decoder_create(fs: i32, channels: i32, error: *mut i32) -> *mut OpusDecoder;
+        pub fn opus_encoder_destroy(st: *mut OpusEncoder);
+        pub fn opus_decoder_destroy(st: *mut OpusDecoder);
+        pub fn opus_encoder_ctl(st: *mut OpusEncoder, request: i32, ...) -> i32;
+        pub fn opus_encode(st: *mut OpusEncoder, pcm: *const i16, frame_size: i32, data: *mut u8, max_data_bytes: i32) -> i32;
+        pub fn opus_decode(st: *mut OpusDecoder, data: *const u8, len: i32, pcm: *mut i16, frame_size: i32, decode_fec: i32) -> i32;
+        #[cfg(test)]
+        pub fn opus_get_version_string() -> *const std::ffi::c_char;
+    }
+}
+
+#[cfg(all(test, feature = "libwebrtc"))]
+pub(super) use opus_ffi::opus_get_version_string;
+
 /// libopus through its C interface: an encoder or a decoder, 48 kHz mono.
 pub struct Opus {
-    enc: *mut audiopus_sys::OpusEncoder,
-    dec: *mut audiopus_sys::OpusDecoder,
+    enc: *mut opus_ffi::OpusEncoder,
+    dec: *mut opus_ffi::OpusDecoder,
 }
 
 // SAFETY: the libopus states are used by one owner at a time (&mut self), never shared
@@ -23,26 +69,26 @@ impl Opus {
     fn new() -> Result<Opus, String> {
         let mut err = 0;
         // SAFETY: plain constructors of libopus; the result is checked before use
-        let enc = unsafe { audiopus_sys::opus_encoder_create(RATE as i32, 1, audiopus_sys::OPUS_APPLICATION_VOIP, &mut err) };
+        let enc = unsafe { opus_ffi::opus_encoder_create(RATE as i32, 1, opus_ffi::OPUS_APPLICATION_VOIP, &mut err) };
         if enc.is_null() || err != 0 {
             return Err(format!("opus encoder: {err}"));
         }
         // SAFETY: as above
-        let dec = unsafe { audiopus_sys::opus_decoder_create(RATE as i32, 1, &mut err) };
+        let dec = unsafe { opus_ffi::opus_decoder_create(RATE as i32, 1, &mut err) };
         if dec.is_null() || err != 0 {
             // SAFETY: enc was created above and is not used again
-            unsafe { audiopus_sys::opus_encoder_destroy(enc) };
+            unsafe { opus_ffi::opus_encoder_destroy(enc) };
             return Err(format!("opus decoder: {err}"));
         }
         // SAFETY: a valid encoder; OPUS_SET_BITRATE_REQUEST takes one opus_int32
-        unsafe { audiopus_sys::opus_encoder_ctl(enc, audiopus_sys::OPUS_SET_BITRATE_REQUEST, 32_000i32) };
+        unsafe { opus_ffi::opus_encoder_ctl(enc, opus_ffi::OPUS_SET_BITRATE_REQUEST, 32_000i32) };
         Ok(Opus { enc, dec })
     }
 
     fn encode(&mut self, pcm: &[i16]) -> Vec<u8> {
         let mut out = vec![0u8; 1500];
         // SAFETY: pcm holds a whole frame (2.5-60 ms at 48 kHz), out has room for the largest packet asked for
-        let n = unsafe { audiopus_sys::opus_encode(self.enc, pcm.as_ptr(), pcm.len() as i32, out.as_mut_ptr(), out.len() as i32) };
+        let n = unsafe { opus_ffi::opus_encode(self.enc, pcm.as_ptr(), pcm.len() as i32, out.as_mut_ptr(), out.len() as i32) };
         out.truncate(n.max(0) as usize);
         out
     }
@@ -53,7 +99,7 @@ impl Opus {
         let (data, len) = if packet.is_empty() { (std::ptr::null(), 0) } else { (packet.as_ptr(), packet.len() as i32) };
         let frames = if packet.is_empty() { FRAME_20 as i32 } else { out.len() as i32 };
         // SAFETY: out has room for 120 ms of mono at 48 kHz, the largest frame of Opus
-        let n = unsafe { audiopus_sys::opus_decode(self.dec, data, len, out.as_mut_ptr(), frames, 0) };
+        let n = unsafe { opus_ffi::opus_decode(self.dec, data, len, out.as_mut_ptr(), frames, 0) };
         out.truncate(n.max(0) as usize);
         out
     }
@@ -63,8 +109,8 @@ impl Drop for Opus {
     fn drop(&mut self) {
         // SAFETY: both were created by Opus::new and are destroyed once
         unsafe {
-            audiopus_sys::opus_encoder_destroy(self.enc);
-            audiopus_sys::opus_decoder_destroy(self.dec);
+            opus_ffi::opus_encoder_destroy(self.enc);
+            opus_ffi::opus_decoder_destroy(self.dec);
         }
     }
 }

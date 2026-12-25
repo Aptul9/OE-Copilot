@@ -63,7 +63,19 @@ pub struct Config {
 /// Passed on as they are, when set. PULSE_RUNTIME_PATH: where the image runs PulseAudio, the sound of the desktop and the
 /// microphone Selkies forwards.
 const BROWSER_ENV: [&str; 5] = ["TZ", "LANG", "LANGUAGE", "LC_ALL", "PULSE_RUNTIME_PATH"];
-const AGENT_ENV: [&str; 9] = ["TZ", "VAPID_SUBJECT", "NTFY_ENABLED", "NTFY_URL", "NTFY_TOPIC", "LIGHT_POLL", "NATIVE_CALLS", "CALLS_RUST", "DOMAIN"];
+const AGENT_ENV: [&str; 11] = [
+    "TZ",
+    "VAPID_SUBJECT",
+    "NTFY_ENABLED",
+    "NTFY_URL",
+    "NTFY_TOPIC",
+    "LIGHT_POLL",
+    "NATIVE_CALLS",
+    "CALLS_RUST",
+    "DOMAIN",
+    "CALLING_MEDIA",
+    "CALLING_TURN_PROBE",
+];
 
 /// The variables as given; None for an unset or empty one.
 pub fn load(env: &dyn Fn(&str) -> Option<String>) -> Result<Config, String> {
@@ -223,5 +235,45 @@ pub(crate) mod tests {
         let a = of(&[("TZ", "Europe/Rome"), ("LANG", "en_US.UTF-8"), ("VAPID_SUBJECT", "mailto:me@example.com"), ("NTFY_ENABLED", "")]).expect("c").accounts;
         assert_eq!(a.browser_env.keys().collect::<Vec<_>>(), ["LANG", "TZ"]);
         assert_eq!(a.agent_env.keys().collect::<Vec<_>>(), ["TZ", "VAPID_SUBJECT"]);
+    }
+
+    #[test]
+    fn the_supervisor_passes_the_calling_settings_on() {
+        let c = of(&[("CALLING_MEDIA", "libwebrtc"), ("CALLING_TURN_PROBE", "0")]).expect("config");
+        assert_eq!((c.accounts.agent_env["CALLING_MEDIA"].as_str(), c.accounts.agent_env["CALLING_TURN_PROBE"].as_str()), ("libwebrtc", "0"));
+        assert_eq!(AGENT_ENV.len(), 11);
+    }
+
+    /// The entries under `environment:` of `service` in a compose file written in block style, comments left out.
+    fn environment_of(compose: &str, service: &str) -> Vec<String> {
+        let (mut services, mut chosen, mut environment, mut entries) = (false, false, false, vec![]);
+        for line in compose.lines() {
+            let text = line.trim();
+            if text.is_empty() || text.starts_with('#') {
+                continue;
+            }
+            match line.len() - line.trim_start().len() {
+                0 => (services, chosen, environment) = (text == "services:", false, false),
+                2 if services => (chosen, environment) = (text.strip_suffix(':') == Some(service), false),
+                4 if chosen => environment = text == "environment:",
+                n if n > 4 && chosen && environment => entries.push(text.to_owned()),
+                _ => {}
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn the_compose_file_passes_the_settings_with_empty_and_one_defaults() {
+        let c = include_str!("../../../../docker-compose.yml");
+        let browsers = environment_of(c, "browsers");
+        for want in ["CALLING_MEDIA: ${CALLING_MEDIA:-}", "CALLING_TURN_PROBE: ${CALLING_TURN_PROBE:-1}"] {
+            assert_eq!(browsers.iter().filter(|l| *l == want).count(), 1, "the environment of browsers lacks {want}");
+        }
+        assert!(environment_of(c, "webapp").iter().all(|l| !l.starts_with("CALLING_")), "the web app gets no calling setting");
+        // controls: a comment, another key and another service do not count as the environment of browsers
+        let elsewhere = "services:\n  browsers:\n    environment:\n      A: b\n      # CALLING_MEDIA: ${CALLING_MEDIA:-}\n    labels:\n      CALLING_TURN_PROBE: ${CALLING_TURN_PROBE:-1}\n  webapp:\n    environment:\n      CALLING_MEDIA: ${CALLING_MEDIA:-}\n";
+        assert_eq!(environment_of(elsewhere, "browsers"), ["A: b"]);
+        assert_eq!(environment_of(elsewhere, "webapp"), ["CALLING_MEDIA: ${CALLING_MEDIA:-}"]);
     }
 }

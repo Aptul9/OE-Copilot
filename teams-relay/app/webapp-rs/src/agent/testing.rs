@@ -2,10 +2,11 @@
 //! stubbed fetch of the TypeScript tests), temporary folders, a runtime of one thread.
 
 use super::http::{Http, Request, Response};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::{Notify, oneshot};
 
 /// A request as the fake network saw it.
 #[derive(Clone, Debug)]
@@ -53,6 +54,11 @@ impl Net {
         });
     }
 
+    /// Each answer as the test says: a response, or the text of why there is none.
+    pub fn script(&self, f: impl Fn(&Seen) -> Result<Response, String> + 'static) {
+        *self.answer.borrow_mut() = Rc::new(f);
+    }
+
     /// The whole answer, headers included.
     pub fn respond(&self, f: impl Fn(&Seen) -> Response + 'static) {
         *self.answer.borrow_mut() = Rc::new(move |s| Ok(f(s)));
@@ -85,6 +91,97 @@ impl Net {
 
 pub fn response(status: u16, headers: &[(&str, &str)], body: &str) -> Response {
     Response { status, headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: body.as_bytes().to_vec() }
+}
+
+/// Returned by an injected test `Http` for a synthetic request it leaves to `World`'s fallback routes.
+pub const UNHANDLED: &str = "testing:unhandled";
+
+pub fn pass() -> Http {
+    Rc::new(|_| Box::pin(async { Err(UNHANDLED.to_string()) }))
+}
+
+#[derive(Clone)]
+enum Mode {
+    Park,
+    Pass,
+    Fail(String),
+}
+
+struct Rule {
+    matches: Box<dyn Fn(&Request) -> bool>,
+    state: Rc<State>,
+}
+
+struct State {
+    mode: RefCell<Mode>,
+    waiting: RefCell<Vec<oneshot::Sender<Mode>>>,
+    parked: Cell<usize>,
+    changed: Notify,
+}
+
+/// The requests a test holds back: one that matches a rule waits before it reaches the wrapped network, so the test can
+/// change the world while a call is in flight. These are the rules of one wrapped network.
+pub struct Hold {
+    rules: Rc<RefCell<Vec<Rule>>>,
+}
+
+/// The requests of one rule: parked until released. After `release` the rule lets every later request through.
+pub struct Handle {
+    state: Rc<State>,
+}
+
+impl Hold {
+    /// The wrapped network delegates to `inner`, except a request that matches a rule, which waits first.
+    pub fn wrap(inner: Http) -> (Http, Hold) {
+        let rules: Rc<RefCell<Vec<Rule>>> = Rc::default();
+        let seen = rules.clone();
+        let http: Http = Rc::new(move |r: Request| {
+            let state = seen.borrow().iter().find(|rule| (rule.matches)(&r)).map(|rule| rule.state.clone());
+            let inner = inner.clone();
+            Box::pin(async move {
+                let Some(state) = state else { return inner(r).await };
+                let mode = state.mode.borrow().clone();
+                let mode = match mode {
+                    Mode::Park => {
+                        let (tx, rx) = oneshot::channel();
+                        state.waiting.borrow_mut().push(tx);
+                        state.parked.set(state.parked.get() + 1);
+                        state.changed.notify_one();
+                        rx.await.unwrap_or_else(|_| Mode::Fail("hold dropped".into()))
+                    }
+                    other => other,
+                };
+                match mode {
+                    Mode::Fail(text) => Err(text),
+                    _ => inner(r).await,
+                }
+            })
+        });
+        (http, Hold { rules })
+    }
+
+    pub fn on(&self, matches: impl Fn(&Request) -> bool + 'static) -> Handle {
+        let state = Rc::new(State { mode: RefCell::new(Mode::Park), waiting: RefCell::default(), parked: Cell::new(0), changed: Notify::new() });
+        self.rules.borrow_mut().push(Rule { matches: Box::new(matches), state: state.clone() });
+        Handle { state }
+    }
+}
+
+impl Handle {
+    /// Yields to the runtime until `n` requests wait.
+    pub async fn parked(&self, n: usize) {
+        while self.state.parked.get() < n {
+            self.state.changed.notified().await;
+        }
+    }
+
+    /// Lets the parked requests through to the wrapped network.
+    pub fn release(&self) {
+        *self.state.mode.borrow_mut() = Mode::Pass;
+        for tx in self.state.waiting.take() {
+            let _ = tx.send(Mode::Pass);
+        }
+    }
 }
 
 static DIRS: AtomicUsize = AtomicUsize::new(0);

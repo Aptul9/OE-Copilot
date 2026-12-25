@@ -271,7 +271,7 @@ mod tests {
     /// An API whose token endpoint answers "t".
     fn api(net: &Net, broker: Option<Broker>) -> Api {
         let file = temp_dir().join("light-token.json");
-        super::super::token::StoredToken { refresh_token: "rt".into(), client_id: "c".into(), tenant_id: "t".into(), region: "emea".into(), expires_on: 0 }
+        super::super::token::StoredToken { refresh_token: "rt".into(), client_id: "c".into(), tenant_id: "t".into(), region: "emea".into(), expires_on: 0, capture_id: None }
             .save(&file)
             .expect("token");
         Api::new(Rc::new(Token::new(file, broker, net.http())), net.http())

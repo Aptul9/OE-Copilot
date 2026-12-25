@@ -287,6 +287,30 @@ describe("command handlers", () => {
     expect(fs.readdirSync(uploads)).toEqual(["secret.png"]);
   });
 
+  it("sendfile: failed without touching Teams or logging the chat, the uploads it names deleted and no other", async () => {
+    const a = agent();
+    a.health = { cdp: "ok", ts: 0, teams: "ok", overall: "green" };
+    fs.writeFileSync(path.join(uploads, "0123456789abcdef.bin"), "x");
+    fs.writeFileSync(path.join(uploads, "secret.bin"), "x");
+    const arg2 = JSON.stringify({ files: [{ file: "0123456789abcdef.bin", name: "a.pdf" }, { file: "../secret.bin", name: "b" }], text: "x" });
+    const id = store.enqueue("sendfile", "Anna Rossi", arg2);
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...xs) => void lines.push(xs.join(" ")));
+    try {
+      await runPendingCommands(a);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(store.commandStatus(id)).toBe("failed");
+    expect(actions.sendImage).not.toHaveBeenCalled();
+    expect(fs.readdirSync(uploads)).toEqual(["secret.bin"]);
+    expect(lines.some((l) => l.includes(`CMD: sendfile id=${id}`))).toBe(true);
+    for (const l of lines) {
+      expect(l).not.toContain("Anna Rossi");
+      expect(l).not.toContain("arg=");
+    }
+  });
+
   it("members: saves the people Teams lists for the chat, with the time", async () => {
     expect(await runCommand(agent(), cmd("members", "Cloud team"))).toBe("done");
     expect(mentionActions.readMembers).toHaveBeenCalledWith(expect.anything(), "Cloud team");
@@ -439,6 +463,21 @@ describe("command handlers", () => {
     await runPendingCommands(agent());
     expect(actions.sendText).not.toHaveBeenCalled();
     expect(db().prepare("SELECT status FROM commands").pluck().all()).toEqual(["failed"]);
+  });
+
+  it("deletes the uploads of a sendfile that waited too long, those of the ones that did not, and no other", async () => {
+    const insert = db().prepare("INSERT INTO commands(ts, type, arg1, arg2) VALUES(?, ?, ?, ?)");
+    const args = (file: string, name = "a.pdf") => JSON.stringify({ files: [{ file, name }, { file: "../secret.bin", name: "b" }], text: "late" });
+    for (const f of ["0123456789abcdef.bin", "fedcba9876543210.bin", "0000000000000001.bin", "secret.bin"]) fs.writeFileSync(path.join(uploads, f), "x");
+    fs.writeFileSync(path.join(path.dirname(uploads), "secret.bin"), "x");
+    const old = Math.floor(Date.now() / 1000) - COMMAND_MAX_AGE - 5;
+    insert.run(old, "sendfile", "Anna Rossi", args("0123456789abcdef.bin"));
+    insert.run(old, "sendfile", "Anna Rossi", args("fedcba9876543210.bin", "../bad"));
+    await runPendingCommands(agent());
+    expect(db().prepare("SELECT status FROM commands").pluck().all()).toEqual(["failed", "failed"]);
+    expect(fs.readdirSync(uploads).sort()).toEqual(["0000000000000001.bin", "secret.bin"]);
+    expect(fs.existsSync(path.join(path.dirname(uploads), "secret.bin"))).toBe(true);
+    expect(actions.sendImage).not.toHaveBeenCalled();
   });
 });
 

@@ -1,12 +1,17 @@
 //! The commands of the web app run by a light account (src/agent/light/commands.ts): through chatsvc, without a page.
 //! Call controls (answer, hangup, mute) have their own lane, so a chat-list read or a message never holds one up.
 
+use super::calls::{JoinDispatchError, NativeCalls};
 use super::chatsvc::Part;
+use super::files::{self, FileFail, Limits, Reason};
+use super::hold::{self, SignIn};
 use super::media::image_key;
-use super::run::{Light, in_app, mark_viewing};
+use super::run::{FileTask, Light, in_app, mark_viewing};
 use super::store::{PendingCommand, SavedMessage};
 use super::{Fail, R, info, js_trim, now_ms, now_s, text_of, warn};
-use crate::state::{cmd_result_key, key, members_key};
+use crate::calling::meeting::{MeetingNote, Target, is_live, live_target, parse_link};
+use crate::push::notify::keep_slot;
+use crate::state::{cmd_progress_key, cmd_result_key, key, meeting_key, members_key};
 use serde_json::{Map, Value, json};
 use std::rc::Rc;
 
@@ -16,8 +21,8 @@ pub const COMMAND_MAX_AGE: i64 = 120;
 const CALL_MAX_AGE: i64 = 25;
 
 /// The commands a light account cannot run: they need the Teams page.
-const LIGHT_UNSUPPORTED: [&str; 5] = ["download", "call", "answer", "hangup", "mute"];
-const CALL_LANE: [&str; 3] = ["answer", "hangup", "mute"];
+pub(crate) const LIGHT_UNSUPPORTED: [&str; 6] = ["call", "answer", "hangup", "mute", "join", "joinlink"];
+const CALL_LANE: [&str; 5] = ["answer", "hangup", "mute", "join", "joinlink"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Lane {
@@ -192,6 +197,176 @@ pub async fn people_of(l: &Rc<Light>, chat: &str) -> R<Option<Vec<(String, Strin
     }
     let people = l.people.borrow();
     Ok(Some(mris.iter().filter_map(|m| people.get(m).map(|p| (p.display_name.clone(), m.clone()))).collect()))
+}
+
+/// The target of a join as the worker reads it (`join::target_of`): sent in memory, never stored.
+fn target_json(t: &Target) -> Value {
+    let mut o = Map::new();
+    match t {
+        Target::Code { code, passcode } => {
+            o.insert("code".into(), json!(code));
+            if let Some(p) = passcode {
+                o.insert("passcode".into(), json!(p));
+            }
+        }
+        Target::Ids { thread, tenant, organizer, data } => {
+            o.insert("thread".into(), json!(thread));
+            o.insert("tenant".into(), json!(tenant));
+            o.insert("organizer".into(), json!(organizer));
+            if let Some(d) = data {
+                o.insert("data".into(), d.clone());
+            }
+        }
+    }
+    Value::Object(o)
+}
+
+/// The owner and the epoch of the slot row a command was queued under.
+fn queued_under(a: &Map<String, Value>) -> (String, Option<i64>) {
+    (text(a, "owner"), a.get("epoch").and_then(Value::as_i64))
+}
+
+/// The binding of the current child is the one the command was queued under and the one the held work was made under.
+fn bound(calls: &NativeCalls, (owner, epoch): &(String, Option<i64>), stamp: &SignIn) -> bool {
+    calls.join_binding().is_some_and(|b| b.owner == *owner && Some(b.epoch) == *epoch && b.stamp == *stamp)
+}
+
+/// Why a handle that is not held is refused: `expired` when this host has native calls, else there is nothing to join
+/// with.
+fn gone(l: &Light, calls: Option<&Rc<NativeCalls>>, id: i64) -> &'static str {
+    open_failed(l, id, if calls.is_some() { "expired" } else { "unsupported" })
+}
+
+/// The worker joins, or the reason it did not. Nothing is awaited between the binding that was compared and the send.
+async fn dispatch(l: &Light, calls: &NativeCalls, stamp: &SignIn, args: Map<String, Value>, no_target: &str, id: i64) -> &'static str {
+    match calls.join_with_binding(stamp, args).await {
+        Ok(()) => "done",
+        Err(JoinDispatchError::Rebound) => open_failed(l, id, "rebound"),
+        Err(JoinDispatchError::Worker(e)) => match e.as_str() {
+            "call already active" => open_failed(l, id, "busy"),
+            "bad target" => open_failed(l, id, no_target),
+            _ => "failed",
+        },
+    }
+}
+
+/// The binding of a held observation no longer holds: the observation goes, `call_join` follows the sample and the
+/// command is refused.
+fn rebound(l: &Light, calls: &NativeCalls, chat: &str, id: i64) -> &'static str {
+    hold::forget_observation(l.config.slot, chat);
+    calls.refresh_join();
+    open_failed(l, id, "rebound")
+}
+
+/// Entry A: the observed thread is read again and joined, only if it is the thread the chat list still names.
+async fn join_chat(l: &Rc<Light>, calls: Option<Rc<NativeCalls>>, chat: &str, a: &Map<String, Value>, id: i64) -> R<&'static str> {
+    let slot = l.config.slot;
+    let under = queued_under(a);
+    let obs = text(a, "obs");
+    let held = hold::observation(slot, &obs).filter(|o| o.chat == chat);
+    let (Some(calls), Some(held)) = (calls.clone(), held) else { return Ok(gone(l, calls.as_ref(), id)) };
+    if !bound(&calls, &under, &held.stamp) {
+        return Ok(rebound(l, &calls, chat, id));
+    }
+    if l.list.borrow().ids.get(chat) != Some(&held.thread) {
+        return Ok(open_failed(l, id, "stale-chat"));
+    }
+    let read = async {
+        let auth = l.auth().await?;
+        l.chatsvc.thread_properties(&l.http, &auth, &held.thread).await
+    };
+    // a thread that cannot be read proves nothing about the meeting: only a refused sign-in is an error
+    let properties = match read.await {
+        Ok(p) => p,
+        Err(e @ Fail::SignedOut(_)) => return Err(e),
+        Err(_) => None,
+    };
+    let Some(properties) = properties else { return Ok(open_failed(l, id, "not-live")) };
+    let now = now_s();
+    let Some(target) = live_target(&held.thread, &properties, now) else {
+        return Ok(open_failed(l, id, if is_live(&properties, now) { "no-target" } else { "not-live" }));
+    };
+    // no await from here to the send
+    if hold::observation(slot, &obs).as_ref() != Some(&held) {
+        return Ok(open_failed(l, id, "expired"));
+    }
+    if l.list.borrow().ids.get(chat) != Some(&held.thread) {
+        return Ok(open_failed(l, id, "stale-chat"));
+    }
+    if !bound(&calls, &under, &held.stamp) {
+        return Ok(rebound(l, &calls, chat, id));
+    }
+    let mut args = Map::new();
+    args.insert("via".into(), json!("chat"));
+    args.insert("target".into(), target_json(&target));
+    args.insert("name".into(), json!(chat));
+    args.insert("expect".into(), json!(held.thread));
+    Ok(dispatch(l, &calls, &held.stamp, args, "no-target", id).await)
+}
+
+/// Entry B: the held link is consumed whatever follows, and joined if it is a link and the binding still holds.
+async fn join_link(l: &Rc<Light>, calls: Option<Rc<NativeCalls>>, a: &Map<String, Value>, id: i64) -> &'static str {
+    let under = queued_under(a);
+    let Some((link, stamp)) = hold::take_input(l.config.slot, &text(a, "input")) else { return gone(l, calls.as_ref(), id) };
+    let Some(target) = parse_link(&link) else { return open_failed(l, id, "bad-link") };
+    drop(link);
+    let Some(calls) = calls else { return open_failed(l, id, "rebound") };
+    if !bound(&calls, &under, &stamp) {
+        calls.refresh_join();
+        return open_failed(l, id, "rebound");
+    }
+    let mut args = Map::new();
+    args.insert("via".into(), json!("link"));
+    args.insert("target".into(), target_json(&target));
+    dispatch(l, &calls, &stamp, args, "bad-link", id).await
+}
+
+/// The observation of a meeting chat: whether it is live and can be joined, with the handle a join carries. A binding
+/// that is not the one the read started under clears the note, and a read with no binding at all also fails
+/// `unsupported`; a thread that cannot be read leaves the note as it is.
+async fn observe_meeting(l: &Rc<Light>, calls: Option<Rc<NativeCalls>>, chat: &str, id: i64) -> R<&'static str> {
+    let slot = l.config.slot;
+    if !l.store.chats().iter().any(|c| c.name == chat && c.kind == "meeting") {
+        return Ok("failed");
+    }
+    let write = |live: bool, ok: bool, obs: &str| {
+        let row = MeetingNote { ts: now_s() as f64, live, ok, obs: obs.to_string() }.row();
+        l.store.set_state(&meeting_key(chat), &crate::js::stringify(&row));
+    };
+    let clear = || {
+        hold::forget_observation(slot, chat);
+        write(false, false, "");
+        "failed"
+    };
+    let before = calls.as_ref().and_then(|c| c.join_binding());
+    let (Some(calls), Some(before)) = (calls, before) else {
+        clear();
+        return Ok(open_failed(l, id, "unsupported"));
+    };
+    let Some(thread) = l.list.borrow().ids.get(chat).cloned() else { return Ok(clear()) };
+    let read = async {
+        let auth = l.auth().await?;
+        l.chatsvc.thread_properties(&l.http, &auth, &thread).await
+    };
+    let properties = match read.await {
+        Ok(p) => p,
+        Err(e @ Fail::SignedOut(_)) => return Err(e),
+        Err(_) => None,
+    };
+    if calls.join_binding().as_ref() != Some(&before) || l.list.borrow().ids.get(chat) != Some(&thread) {
+        return Ok(clear());
+    }
+    let Some(properties) = properties else { return Ok("failed") };
+    let now = now_s();
+    let ok = live_target(&thread, &properties, now).is_some();
+    let obs = if ok {
+        hold::observe(slot, chat, &thread, &before.owner, before.epoch, before.stamp.clone())
+    } else {
+        hold::forget_observation(slot, chat);
+        String::new()
+    };
+    write(is_live(&properties, now), ok, &obs);
+    Ok("done")
 }
 
 /// What the loop does, asked now: read the chat list, read the feed.
@@ -399,6 +574,9 @@ async fn handle(l: &Rc<Light>, reads: &Reads, cmd: &PendingCommand) -> R<Option<
             }
             Err(why) => failed_for(l, cmd.id, why),
         },
+        "join" => join_chat(l, calls, chat, &a, cmd.id).await?,
+        "joinlink" => join_link(l, calls, &a, cmd.id).await,
+        "meeting" => observe_meeting(l, calls, chat, cmd.id).await?,
         "activity" => done((reads.activity)().await),
         "resync" => {
             (reads.list)().await;
@@ -426,30 +604,216 @@ async fn handle(l: &Rc<Light>, reads: &Reads, cmd: &PendingCommand) -> R<Option<
     }))
 }
 
-/// Every pending command of the lane, oldest first, as the browser agent runs them.
+/// Clears the file task when the task that owns it ends, on every path.
+struct Release(Rc<Light>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        *self.0.file_task.borrow_mut() = None;
+        let _ = self.0.file_handle.borrow_mut().take();
+    }
+}
+
+/// The uploads of a `sendfile` and its arguments, opened and checked; the uploads are deleted by name as soon as they
+/// are open, whatever the outcome, so no failure leaves one behind and no prune takes the bytes of one going up.
+fn read_files(l: &Light, cmd: &PendingCommand) -> Result<files::Request, FileFail> {
+    let input = || FileFail::new(Reason::Upload, "input");
+    let read = || {
+        let command = files::parse_command(&cmd.arg2).filter(|_| !cmd.arg1.is_empty()).ok_or_else(input)?;
+        let mut items = vec![];
+        for staged in command.files {
+            let file = std::fs::File::open(l.config.uploads_dir.join(&staged.file)).map_err(|_| input())?;
+            let size = file.metadata().map_err(|_| input())?.len() as usize;
+            if size == 0 {
+                return Err(FileFail::new(Reason::Empty, "empty"));
+            }
+            items.push(files::Item { name: staged.name, data: files::Data::Disk(file, size) });
+        }
+        Ok(files::Request { items, caption: command.caption })
+    };
+    let out = read();
+    files::drop_uploads(&l.config.uploads_dir, &cmd.arg2);
+    out
+}
+
+fn failed_with(l: &Light, id: i64, f: &FileFail) -> &'static str {
+    warn("files", "not sent", &[("id", id.into()), ("reason", f.reason.as_str().into())]);
+    l.store.set_state(&cmd_result_key(id), &crate::js::stringify(&f.result()));
+    "failed"
+}
+
+/// How far the file of a command is, 0 to 100, where the web app reads it.
+fn report(l: &Light, id: i64, percent: u8) {
+    l.store.set_state(&cmd_progress_key(id), &percent.to_string());
+}
+
+/// The send of a `sendfile`, as a task of its own: it finishes the command unless the slot stopped meanwhile.
+async fn send_files(l: Rc<Light>, cmd: PendingCommand, req: files::Request) {
+    let chat = cmd.arg1.as_str();
+    let conv = l.list.borrow().ids.get(chat).cloned();
+    let sent = match conv {
+        Some(id) => {
+            let (l2, command) = (l.clone(), cmd.id);
+            files::send_reporting(&l, &id, req, &Limits::default(), move |p| report(&l2, command, p)).await
+        }
+        None => Err(FileFail::new(Reason::Recipients, "chat")),
+    };
+    if l.abort.borrow().aborted() {
+        return;
+    }
+    if let Err(f) = &sent {
+        failed_with(&l, cmd.id, f);
+    }
+    let outcome = after(&l, chat, sent.is_ok(), cmd.ts).await;
+    if !l.abort.borrow().aborted() {
+        l.store.finish_command(cmd.id, outcome);
+    }
+}
+
+/// A `sendfile` the lane lets go: unreadable input ends at once, the rest sends as a task bound to this slot run.
+fn start_files(l: &Rc<Light>, cmd: PendingCommand) {
+    if l.abort.borrow().aborted() {
+        return;
+    }
+    match read_files(l, &cmd) {
+        Err(f) => {
+            let outcome = failed_with(l, cmd.id, &f);
+            l.store.finish_command(cmd.id, outcome);
+        }
+        Ok(req) => {
+            let abort = l.abort.borrow().clone();
+            if abort.aborted() {
+                return;
+            }
+            *l.file_task.borrow_mut() = Some(FileTask { chat: cmd.arg1.clone() });
+            let l_task = l.clone();
+            let handle = tokio::task::spawn_local(keep_slot(async move {
+                let _release = Release(l_task.clone());
+                tokio::select! {
+                    biased;
+                    _ = abort.wait() => {}
+                    _ = send_files(l_task, cmd, req) => {}
+                }
+            }));
+            *l.file_handle.borrow_mut() = Some(handle);
+        }
+    }
+}
+
+/// Clears the download task when the task that owns it ends, on every path.
+struct Downloaded(Rc<Light>);
+
+impl Drop for Downloaded {
+    fn drop(&mut self) {
+        let _ = self.0.download_handle.borrow_mut().take();
+    }
+}
+
+/// The file behind the link of a `download`, fetched into the files folder: its name there, or why not, as the result.
+async fn download(l: Rc<Light>, cmd: PendingCommand) {
+    let name = text(&args(&cmd.arg2), "name");
+    let got = files::download::fetch(&l, &cmd.arg1, &name, &files::download::pace(), |p| report(&l, cmd.id, p)).await;
+    if l.abort.borrow().aborted() {
+        return;
+    }
+    let (result, outcome) = match got {
+        Ok(file) => (json!({ "f": file }), "done"),
+        Err(why) => {
+            warn("files", "not downloaded", &[("id", cmd.id.into()), ("reason", why.into())]);
+            (json!({ "error": why }), "failed")
+        }
+    };
+    l.store.set_state(&cmd_result_key(cmd.id), &crate::js::stringify(&result));
+    l.store.finish_command(cmd.id, outcome);
+}
+
+/// A `download` the lane lets go: it runs as a task bound to this slot run.
+fn start_download(l: &Rc<Light>, cmd: PendingCommand) {
+    let abort = l.abort.borrow().clone();
+    if abort.aborted() {
+        return;
+    }
+    let l_task = l.clone();
+    let handle = tokio::task::spawn_local(keep_slot(async move {
+        let _release = Downloaded(l_task.clone());
+        tokio::select! {
+            biased;
+            _ = abort.wait() => {}
+            _ = download(l_task, cmd) => {}
+        }
+    }));
+    *l.download_handle.borrow_mut() = Some(handle);
+}
+
+/// Every pending command of the lane, oldest first, as the browser agent runs them. A `sendfile` takes a while, so it runs
+/// as a task of its own and the lane goes on: while it runs, another `sendfile` waits, and so does every non-call command
+/// for its chat and for the chat of any command that waits, so the messages of a chat keep their order; call controls and
+/// the rest run. A `download` is a task too, one at a time, and holds no chat. What waits for a file does not expire.
 pub async fn run_light_commands(l: &Rc<Light>, reads: &Reads, lane: Lane) {
-    let interrupted = if lane == Lane::All { l.store.interrupted_commands() } else { 0 };
+    if l.abort.borrow().aborted() {
+        return;
+    }
+    // a command running for a file task is not one an agent that stopped left
+    let idle = l.file_task.borrow().is_none() && l.download_handle.borrow().is_none();
+    let interrupted = if lane == Lane::All && idle { l.store.interrupted_commands() } else { 0 };
     if interrupted > 0 {
         warn("cmd", "stopped while running, not run again: unconfirmed", &[("commands", interrupted.into())]);
     }
+    let mut waiting: Vec<String> = vec![];
+    let mut file_waiting = false;
     for cmd in l.store.pending_commands() {
+        if l.abort.borrow().aborted() {
+            break;
+        }
         let call = CALL_LANE.contains(&cmd.kind.as_str());
         if (lane == Lane::Calls && !call) || (lane == Lane::Other && call) {
             continue;
         }
-        let expired = l.store.expire_pending_commands(COMMAND_MAX_AGE);
-        if expired > 0 {
-            warn("cmd", "waited too long, not run", &[("commands", expired.into())]);
+        let expired = l.store.expire_pending_commands(COMMAND_MAX_AGE, &l.held.borrow());
+        if !expired.is_empty() {
+            files::drop_expired_uploads(&l.config.uploads_dir, &expired);
+            warn("cmd", "waited too long, not run", &[("commands", expired.len().into())]);
         }
         if l.store.command_status(cmd.id).as_deref() != Some("pending") {
             continue;
         }
+        // a relay downloads in its turn, to the computer it runs on (media.rs)
+        let download = cmd.kind == "download" && !l.config.relay;
+        if download {
+            if l.download_handle.borrow().is_some() {
+                l.held.borrow_mut().insert(cmd.id);
+                continue;
+            }
+        } else if !call {
+            let sending = l.file_task.borrow().as_ref().map(|t| t.chat.clone());
+            let behind = !cmd.arg1.is_empty() && (sending.as_deref() == Some(cmd.arg1.as_str()) || waiting.contains(&cmd.arg1));
+            if behind || (cmd.kind == "sendfile" && (sending.is_some() || file_waiting)) {
+                l.held.borrow_mut().insert(cmd.id);
+                if cmd.kind == "sendfile" {
+                    file_waiting = true;
+                    files::keep_uploads(&l.config.uploads_dir, &cmd.arg2);
+                }
+                if !cmd.arg1.is_empty() {
+                    waiting.push(cmd.arg1.clone());
+                }
+                continue;
+            }
+        }
         let mut fields = vec![("id", cmd.id.into())];
-        if cmd.kind != "download" {
+        if cmd.kind != "download" && cmd.kind != "sendfile" {
             fields.push(("arg", cmd.arg1.as_str().into()));
         }
         info("CMD", &cmd.kind, &fields);
+        l.held.borrow_mut().remove(&cmd.id);
         l.store.start_command(cmd.id);
+        if cmd.kind == "sendfile" {
+            start_files(l, cmd);
+            continue;
+        }
+        if download {
+            start_download(l, cmd);
+            continue;
+        }
         let outcome = match handle(l, reads, &cmd).await {
             Ok(Some(o)) => o,
             Ok(None) => {

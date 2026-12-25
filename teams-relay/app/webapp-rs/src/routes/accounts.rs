@@ -27,7 +27,7 @@ pub fn routes() -> Vec<Route> {
 
 async fn list(req: Req) -> Res {
     let u = require_user(&req)?;
-    json(crate::accounts::accounts_of(&u.id)?)
+    json(crate::accounts::phone_accounts(&u.id, crate::accounts::JOIN_LIST_BUDGET).await?)
 }
 
 /// New Teams account; {relay: true}: an account on another computer, with the token of its relay shown this once.

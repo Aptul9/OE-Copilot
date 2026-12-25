@@ -42,14 +42,30 @@ claude mcp add --scope user --transport http teamsrelay https://<DOMAIN>/mcp --h
 | `read_chat` | Saved messages of a chat: id, author, text, quote, reactions, images, files |
 | `refresh_chat` | Opens the chat in Teams, then reads it (marks it read) |
 | `list_activity` | Activity feed |
-| `send_message` | Text, reply with quote (`reply_to`), people tagged (`mentions`), image in base64 with caption |
+| `send_message` | Text, reply with quote (`reply_to`), people tagged (`mentions`), image in base64 with caption, up to 5 files (`files`: name, mime type, base64, 10 MB each; an account with its own light sign-in only, stored in the sender's OneDrive and shared with the members of the chat; waits up to 100 s; a failure answers `files-<reason>: <sentence>`). One PNG, JPEG, GIF or WebP goes inline |
 | `react_message` | `like`, `heart`, `laugh`, `surprised`, `cry`, `angry`, or an emoji already under the message; your own is taken away |
 | `edit_message`, `delete_message`, `undo_delete` | On your own messages |
 | `get_attachment` | Images of a message inline, text files as text, other files up to 8 MB as resources; SharePoint files downloaded with the Teams session |
 
 One MCP for Teams, mail and calendars: the Outlook-MCP remote server (repo `Aptul9/Outlook-MCP`, `ts/compose.yml`) runs on the same host, joins this compose network as `communication-mcp`, forwards these tools as `teams_*`, and answers at `https://<DOMAIN>/communication/mcp` with its own bearer token.
 
-`chat` is the name as `list_chats` gives it, `message_id` the id of `read_chat`, `account` the slot (default: the first). The write tools queue the same command as the app and wait up to 45 s for Teams to show it. Accounts without a browser cannot download SharePoint files.
+`chat` is the name as `list_chats` gives it, `message_id` the id of `read_chat`, `account` the slot (default: the first). The write tools queue the same command as the app and wait up to 45 s for Teams to show it, 100 s for a message with files. Shared accounts cannot download SharePoint files.
+
+## OneDrive for files sent to Teams
+
+Sending a file to a chat from an account without a browser uses the account's own OneDrive, reached with the Teams sign-in the account already has, redeemed for Microsoft Graph as Teams web does. There is nothing to set up or to connect. A tenant that gives that sign-in no file access refuses the send (`no-grant`, or `policy` for a refusal of the drive itself), and the Teams sign-in stays as it is.
+
+Sending a file:
+
+- File send is available for an account with its own light sign-in (no browser, not a shared account).
+- The phone app sends one file at a time, of any size: the server writes it to its disk as it arrives and refuses it only when less than 5 GB would stay free. The app shows a percentage (first half the upload to the server, second half to OneDrive) and follows the command while it moves. The relay MCP sends up to 5 files of 10 MB each and waits 100 s. The phone shows a file name with at most 150 UTF-16 units and keeps its extension.
+- One PNG, JPEG, GIF or WebP stays an inline image through the existing image path and needs no OneDrive. The picker still offers images, and an image refused as inline is not turned into a file send.
+- The account must be identified for the sign-in in use: after another sign-in of the same slot a send is refused with `binding` / `account unknown` until the next read of the chat list identifies the account again.
+- The work before the message has 80 s plus the time of the files at 1 MB/s, the message 15 s and the cleanup after a failure 20 s. A send that fails or reaches its deadline before the message removes only the items it made, within the cleanup budget, and only then reports the result. A command with no verdict 105 s after it last moved is shown as not confirmed: check the chat before sending again, nothing is retried. A message whose answer did not arrive may have been posted and its files stay in OneDrive.
+- A command that waited more than 120 s for the agent ends as failed without running, and the files staged for it are deleted. What waits behind a file going up, a text of the same chat included, does not count as waiting for the agent.
+- A file received downloads on every account but a shared one. An account without a browser fetches it from Microsoft Graph in 8 MB ranges straight to its files folder, one download after another, and the file card shows the percentage.
+- A slot that stops while a command runs leaves it as unconfirmed: it is not run again and its result is never replayed. The same holds for a round of any other command that was running; the round is dropped, not completed later.
+- The automated proof of this feature is offline: the unit tests and an end-to-end run against simulated Entra, Graph and Teams chat services. It does not show the behavior of the real Graph grant or of a real Teams chat.
 
 ## Local relay (one account, no server)
 

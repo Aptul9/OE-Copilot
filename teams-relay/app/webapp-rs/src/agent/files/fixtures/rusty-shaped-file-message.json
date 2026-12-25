@@ -1,0 +1,26 @@
+{
+  "_note": "synthetic, shaped after Rusty Teams chat_send.rs files_property (45151b9); not captured from any account",
+  "file": {
+    "@type": "http://schema.skype.com/File",
+    "version": 2,
+    "id": "11111111-2222-3333-4444-555555555555",
+    "itemid": "11111111-2222-3333-4444-555555555555",
+    "baseUrl": "https://contoso-my.sharepoint.com/personal/ann/",
+    "type": "pdf",
+    "fileType": "pdf",
+    "title": "Quarterly Report.PDF",
+    "fileName": "Quarterly Report.PDF",
+    "state": "active",
+    "objectUrl": "https://contoso-my.sharepoint.com/personal/ann/Documents/Microsoft%20Teams%20Chat%20Files/Quarterly%20Report.PDF",
+    "fileInfo": {
+      "itemId": null,
+      "fileUrl": "https://contoso-my.sharepoint.com/personal/ann/Documents/Microsoft%20Teams%20Chat%20Files/Quarterly%20Report.PDF",
+      "siteUrl": "https://contoso-my.sharepoint.com/personal/ann/",
+      "serverRelativeUrl": "",
+      "shareUrl": null,
+      "shareId": null
+    },
+    "fileChicletState": { "serviceName": "p2p", "state": "active" },
+    "permissionScope": "users"
+  }
+}

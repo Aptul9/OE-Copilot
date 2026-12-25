@@ -10,7 +10,7 @@ use crate::outlook::Outlook;
 use crate::pacing::Pacing;
 use crate::send::{DraftUpdate, InlineFile, SendOptions, SendResult};
 use crate::slack::Slack;
-use crate::teams::{Teams, unpack};
+use crate::teams::{Teams, files_error, unpack};
 use crate::{Error, Result, calendar, mail, send, unsupported};
 use serde_json::{Value, json};
 
@@ -667,8 +667,8 @@ impl Communication {
         if op == "send" && text_empty && !has_files {
             return Err(Error::comm("INVALID_INPUT", "Message text or files required"));
         }
-        if op == "send" && has_files && a.provider == "teams" {
-            return unsupported(&a.provider, "file uploads");
+        if op == "send" && has_files && a.provider == "teams" && (m.is_some() || x.get("mentions").and_then(Value::as_array).is_some_and(|l| !l.is_empty())) {
+            return Err(Error::comm("INVALID_INPUT", "Teams files go alone or with a caption in text: no message_id or mentions with them"));
         }
         match a.provider.as_str() {
             "slack" if self.slack.is_some() => {
@@ -837,7 +837,18 @@ impl Communication {
                 set(&mut args, "reply_to", if op == "send" { m.as_ref().map(|m| json!(m.native)) } else { None });
                 set(&mut args, "reaction", x.get("emoji").cloned());
                 set(&mut args, "index", x.get("index").cloned());
+                if op == "send" && has_files {
+                    let list = x.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                    let files = list.iter().map(|f| json!({"name": f.get("name"), "mime_type": f.get("mime_type"), "data": f.get("data")}));
+                    args.insert("files".into(), Value::Array(files.collect()));
+                }
                 let raw = teams.call(tool, Value::Object(args)).await;
+                if op == "send"
+                    && has_files
+                    && let Some(e) = files_error(&raw)
+                {
+                    return Err(e);
+                }
                 if op == "attachment" {
                     if truthy_opt(raw.get("isError")) {
                         return Err(Error::comm("PROVIDER_ERROR", "Teams attachment request failed"));

@@ -127,7 +127,7 @@ The answer is a receipt: `status` (`confirmed`, `unconfirmed`, `partial` for a b
 
 Outlook files: under 3,000,000 bytes in one POST on `attachments`; from there up to Outlook's 150 MB, through an upload session (`attachments/createUploadSession`, then PUT ranges of 3 MiB to its pre-authenticated `UploadUrl`, no token, until 201). A new message whose files reach 3,000,000 bytes in total is built as a draft, its files attached one by one, then sent (`sendmail` carries them inline in one request; with the approval every mail goes as a draft anyway). A draft this call made is deleted when a later step fails. An Outlook refusal is the tool error `PROVIDER_ERROR` with Outlook's status, error code and message (`Outlook answered 413 on POST me/messages/{id}/attachments: ErrorX: ...`).
 
-Outlook lists follow same-collection pagination links (at most 20 pages) and report `has_more`, `incomplete` and `stop_reason`. Teams reads its saved chat window: no search, no threads, no uploads. Google Chat search scans recent topics.
+Outlook lists follow same-collection pagination links (at most 20 pages) and report `has_more`, `incomplete` and `stop_reason`. Teams reads its saved chat window: no search, no threads. Google Chat search scans recent topics.
 
 ### Download links
 
@@ -143,6 +143,7 @@ Slack: the calls slackcli 0.19.1 made, from the same workspace store (browser se
 - Outlook upload sessions for files of 3 MB or more, a 40 MiB body limit (4 MiB there), and Outlook's status and message in its tool errors exist only here.
 - Download links (`download` on `email_attachment` and `chat_attachment`, `GET /files/*`) exist only here.
 - The 2026-07-28 protocol revision, skills, resources, the approval form, the receipts and scheduled mail exist only here. The descriptions of the sending tools say so; the others match (`NOTES` in `ts/src/communication.ts`).
+- `chat_send` with `files` on a Teams account exists only here (the TypeScript server answers `UNSUPPORTED_CAPABILITY`): the TeamsRelay `send_message` tool gets `files` and the optional caption `text`, and waits for it up to 100 seconds (`CALL_TIMEOUT` is 120 seconds). The relay sends the files through the OneDrive of the account, with its own Teams sign-in and nothing to set up, shared read-only with the people in the chat at the moment of sending (a member added later cannot open the file); one PNG, JPEG, GIF or WebP file with an `image/*` type goes inline instead. `message_id` and `mentions` with files are `INVALID_INPUT`. A relay error `files-<reason>: <sentence>` (13 reasons, the optional ` (<detail>)` kept) is `NOT_SENT` (`files-no-grant`: Microsoft gave the account no file access), except `files-unknown` (the message may have posted), which is `PROVIDER_ERROR`; `status: pending` stays `PENDING`; any other relay error is `Teams request failed`. Nothing is retried and no text is sent in place of a file. The limits (5 files, 6,000,000 base64 characters each) and the typing pace (the caption only) are unchanged.
 
 ## Checks
 

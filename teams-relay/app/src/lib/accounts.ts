@@ -58,6 +58,9 @@ export type AccountSummary = {
   callAudio: boolean;
   // a light account, no browser of its own (src/lib/light.ts); refreshing: its browser runs now to sign it in again
   light: boolean;
+  // the account can join a meeting now, as the web app confirmed it for the list or the event; absent (a server of an
+  // earlier release): it cannot
+  callJoin?: boolean;
   // calls of an account with no browser switched on in Settings; absent: on
   calls?: boolean;
   // where its notifications go, on unless switched off in Settings; absent (a server of an earlier release): on

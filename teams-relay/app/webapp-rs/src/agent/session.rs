@@ -294,7 +294,7 @@ mod tests {
     use crate::agent::testing::{Net, response, run, temp_dir};
 
     fn stored() -> StoredToken {
-        StoredToken { refresh_token: "old".into(), client_id: "client".into(), tenant_id: "tenant".into(), region: "emea".into(), expires_on: 1001 }
+        StoredToken { refresh_token: "old".into(), client_id: "client".into(), tenant_id: "tenant".into(), region: "emea".into(), expires_on: 1001, capture_id: None }
     }
 
     fn cookie() -> Cookie {

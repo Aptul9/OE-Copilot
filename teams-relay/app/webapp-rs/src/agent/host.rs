@@ -4,6 +4,7 @@
 //! the supervisor's processes.
 
 use super::config::Env;
+use super::hold;
 use super::{error_text, info, warn};
 use crate::push::notify::in_slot;
 use futures_util::future::LocalBoxFuture;
@@ -30,6 +31,11 @@ impl Abort {
 
     pub fn aborted(&self) -> bool {
         self.0.0.get()
+    }
+
+    /// Both are the stop of one run.
+    pub fn same(&self, other: &Abort) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
     }
 
     pub async fn wait(&self) {
@@ -131,9 +137,11 @@ impl SlotHost {
     /// One message of the supervisor: {op: "start", slot, env} or {op: "stop", slot}.
     pub async fn handle(&self, m: Value) {
         let Some(slot) = m.get("slot").and_then(Value::as_i64) else { return };
+        let arrived = Instant::now();
         let lock = self.queue.borrow_mut().entry(slot).or_default().clone();
         let _turn = lock.lock().await;
         match m.get("op").and_then(Value::as_str) {
+            Some("input") => self.input(slot, &m, arrived),
             Some("stop") => {
                 self.end(slot).await;
                 (self.send)(json!({ "slot": slot, "event": "stopped" }));
@@ -158,6 +166,65 @@ impl SlotHost {
         }
     }
 
+    /// The op `input` of the supervisor, decided in the order of the slot: put, probe or revoke of the link of a meeting,
+    /// answered upward with `input-ack`. A probe whose own wait (`wait_ms`) ran out in the queue is dropped unanswered.
+    fn input(&self, slot: i64, m: &Value, arrived: Instant) {
+        let text = |k: &str| m.get(k).and_then(Value::as_str);
+        let (id, req) = (text("id").unwrap_or(""), text("req").unwrap_or(""));
+        let probe = m.get("probe").and_then(Value::as_bool) == Some(true);
+        let op = if probe {
+            "probe"
+        } else if m.get("link").is_some() {
+            "put"
+        } else {
+            "revoke"
+        };
+        if probe && m.get("wait_ms").and_then(Value::as_u64).is_some_and(|w| arrived.elapsed() > Duration::from_millis(w)) {
+            return;
+        }
+        let result = match op {
+            "revoke" if hold::valid_id(id) => {
+                hold::revoke_input(slot, id);
+                Ok(())
+            }
+            "revoke" => Err("malformed"),
+            _ => self.hold_input(slot, m, op, id),
+        };
+        let cut = |s: &str| s.chars().take(64).collect::<String>();
+        let mut ack = json!({ "slot": slot, "event": "input-ack", "id": cut(id), "req": cut(req), "op": op, "ok": result.is_ok() });
+        if let Err(reason) = result {
+            ack["reason"] = json!(reason);
+        }
+        (self.send)(ack);
+    }
+
+    fn hold_input(&self, slot: i64, m: &Value, op: &str, id: &str) -> Result<(), &'static str> {
+        if !self.slots.borrow().contains_key(&slot) || !hold::registered(slot) {
+            return Err("inactive");
+        }
+        let link = m.get("link").map(|l| l.as_str().filter(|l| !l.is_empty() && l.len() <= 2048).ok_or("malformed")).transpose()?;
+        let (owner, epoch) = (m.get("owner").and_then(Value::as_str).filter(|o| !o.is_empty()), m.get("epoch").and_then(Value::as_i64));
+        if !hold::valid_id(id) || (op == "probe" && link.is_some()) {
+            return Err("malformed");
+        }
+        let (Some(owner), Some(epoch)) = (owner, epoch) else { return Err("malformed") };
+        let row = hold::app_db(slot).and_then(|a| a.binding());
+        if row.is_some_and(|(o, e)| o != owner || e != epoch) {
+            return Err("rebound");
+        }
+        let binding = hold::light(slot).and_then(|l| l.calls.borrow().clone()).and_then(|c| c.join_binding()).ok_or("unsupported")?;
+        if binding.owner != owner || binding.epoch != epoch {
+            return Err("rebound");
+        }
+        match link {
+            Some(link) => hold::put_input(slot, id, link.to_string(), binding.stamp).map_err(|r| match r {
+                hold::Refusal::Cap => "cap",
+                hold::Refusal::Malformed => "malformed",
+            }),
+            None => Ok(()),
+        }
+    }
+
     pub fn running(&self) -> Vec<i64> {
         let mut s: Vec<i64> = self.slots.borrow().keys().copied().collect();
         s.sort();
@@ -166,7 +233,11 @@ impl SlotHost {
 
     /// Every slot aborted; their runs awaited for the grace time.
     pub async fn shutdown(&self, grace: Duration) {
-        let all: Vec<Rc<Entry>> = self.slots.borrow_mut().drain().map(|(_, e)| e).collect();
+        let all: Vec<(i64, Rc<Entry>)> = self.slots.borrow_mut().drain().collect();
+        for (slot, _) in &all {
+            hold::revoke_slot(*slot);
+        }
+        let all: Vec<Rc<Entry>> = all.into_iter().map(|(_, e)| e).collect();
         for e in &all {
             Self::abort(e);
         }
@@ -186,9 +257,18 @@ impl SlotHost {
 
     async fn end(&self, slot: i64) {
         let Some(e) = self.slots.borrow_mut().remove(&slot) else { return };
+        // the held work and the registration go before anything waits
+        hold::revoke_slot(slot);
         Self::abort(&e);
         let done = e.current.borrow().clone();
-        let _ = tokio::time::timeout(Duration::from_millis(self.timing.stop_grace_ms), done.wait()).await;
+        if tokio::time::timeout(Duration::from_millis(self.timing.stop_grace_ms), done.wait()).await.is_err() {
+            // a run that is still there after the grace is not over: a replacement started now cannot join
+            hold::mark_unfinished(slot);
+            tokio::task::spawn_local(async move {
+                done.wait().await;
+                hold::mark_finished(slot);
+            });
+        }
     }
 
     /// A run that ends while its slot is wanted is reported and started again, like a process of the supervisor.
@@ -208,6 +288,7 @@ impl SlotHost {
             if e.abort.aborted() {
                 return;
             }
+            hold::revoke_run(slot, &e.abort);
             let (failures, delay) = restart_delay(started.elapsed().as_millis() as u64, e.failures.get(), host.timing);
             e.failures.set(failures);
             (host.send)(json!({ "slot": slot, "event": "exited", "how": how }));
@@ -428,6 +509,474 @@ mod tests {
             tokio::task::yield_now().await;
             assert_eq!(*seen.borrow(), [Some(6)]);
             host.shutdown(Duration::from_millis(50)).await;
+        });
+    }
+
+    // ---- the input op: decided by the host in the order of the slot, and the revocation of what it holds
+
+    use crate::agent::calls::fake::{FakeWorker, Started, spawner};
+    use crate::agent::calls::{NativeCalls, Worker};
+    use crate::agent::config::{Broker, load};
+    use crate::agent::devices::AppDb;
+    use crate::agent::hold::{self, Capture};
+    use crate::agent::run::{Light, Notify, Parts};
+    use crate::agent::store::{CaptureId, Store};
+    use crate::agent::testing::{Net, response, temp_dir};
+    use crate::agent::token::{StoredToken, Token};
+    use crate::state::key;
+
+    const OWNER: &str = "user-1";
+    const EPOCH: i64 = 5;
+    const REQ: &str = "fedcba9876543210";
+    const LINK: &str = "https://teams.microsoft.com/meet/123456789012?p=abc";
+    const STATUS: &str = r#"{"at":1,"expiresOn":9999999999,"refused":false,"session":true}"#;
+
+    fn id(n: u32) -> String {
+        format!("{n:032x}")
+    }
+
+    struct Quiet;
+
+    impl Notify for Quiet {
+        fn message<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> LocalBoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn alert<'a>(&'a self, _: &'a str, _: &'a str) -> LocalBoxFuture<'a, usize> {
+            Box::pin(async { 1 })
+        }
+        fn notice<'a>(&'a self, _: &'a str, _: &'a str) -> LocalBoxFuture<'a, usize> {
+            Box::pin(async { 1 })
+        }
+        fn call<'a>(&'a self, _: &'a str, _: &'a str, _: i64, _: i64, _: bool) -> LocalBoxFuture<'a, usize> {
+            Box::pin(async { 1 })
+        }
+        fn device_count(&self) -> usize {
+            1
+        }
+    }
+
+    /// what a test runs when the authorization of a worker is asked
+    type AuthzHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+    /// A light slot of a test: its Light on its own folders, its app.db row, the workers its calls started.
+    struct Lab {
+        light: Rc<Light>,
+        app: Rc<AppDb>,
+        app_file: std::path::PathBuf,
+        started: Started,
+        /// run when the authorization of a worker is asked (between the two samples of its pin)
+        on_authz: AuthzHook,
+        /// how long a run takes to end after its abort (ms)
+        slow_end: std::cell::Cell<u64>,
+        /// a worker of this slot says it can join as soon as its calls started
+        auto_ready: std::cell::Cell<bool>,
+    }
+
+    fn lab(slot: i64, broker: bool) -> Lab {
+        let dir = temp_dir();
+        let mut env: Env = [("ACCOUNT", slot.to_string()), ("DOMAIN", "relay.example".to_string())].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        env.insert("DB_PATH".into(), dir.join("messages.db").display().to_string());
+        env.insert("APP_DB".into(), dir.join("app.db").display().to_string());
+        let config = load(&env).expect("config");
+        let store = Store::open(&config.db_path).expect("store");
+        let capture = CaptureId::parse("capture-1").expect("id");
+        store.begin_meeting_capture(&capture).expect("begin");
+        store.finish_meeting_capture(&capture).expect("finish");
+        store.set_state(key::LIGHT_TOKEN, STATUS);
+        StoredToken {
+            refresh_token: "rt".into(),
+            client_id: "client".into(),
+            tenant_id: "tenant".into(),
+            region: "emea".into(),
+            expires_on: 9_999_999_999,
+            capture_id: Some(json!("capture-1")),
+        }
+        .save(&config.light_token_file)
+        .expect("token");
+        let app_file = config.app_db.clone();
+        let c = crate::appdb::open(app_file.to_str().expect("path")).expect("db");
+        crate::appdb::migrate(&c).expect("schema");
+        c.execute(&format!("INSERT INTO teams_accounts(slot, owner_id, added, light) VALUES({slot}, '{OWNER}', {EPOCH}, 1)"), []).expect("row");
+        let net = Net::new();
+        let on_authz: AuthzHook = Rc::default();
+        let hook = on_authz.clone();
+        net.respond(move |s| {
+            let run = hook.borrow().clone();
+            if let Some(run) = run.filter(|_| s.url.contains("/authsvc/")) {
+                run();
+            }
+            response(200, &[], r#"{"access_token":"t","expires_in":3600,"token":"t","tokens":{"skypeToken":"s"}}"#)
+        });
+        let shared = broker.then(|| Broker { url: "http://agent:8180".into(), key: "k".into(), account: "shared".into(), region: "emea".into() });
+        let token = Rc::new(Token::new(config.light_token_file.clone(), shared, net.http()));
+        let app = Rc::new(AppDb::new(config.app_db.clone(), config.slot));
+        let (spawn, started) = spawner();
+        let light = Light::new(Parts {
+            config,
+            store,
+            notifier: Rc::new(Quiet),
+            token,
+            http: net.http(),
+            calls_wanted: Box::new(|| true),
+            status: None,
+            spawn,
+        });
+        Lab { light, app, app_file, started, on_authz, slow_end: std::cell::Cell::new(0), auto_ready: std::cell::Cell::new(false) }
+    }
+
+    impl Lab {
+        fn calls(&self) -> Rc<NativeCalls> {
+            self.light.calls.borrow().clone().expect("calls")
+        }
+
+        fn worker(&self, n: usize) -> Rc<dyn Worker> {
+            self.started.borrow()[n].2.worker.clone()
+        }
+
+        fn sql(&self, text: &str) {
+            sql_on(&self.app_file, text);
+        }
+    }
+
+    fn sql_on(file: &std::path::Path, text: &str) {
+        crate::appdb::open(file.to_str().expect("path")).expect("db").execute_batch(text).expect("sql");
+    }
+
+    /// The host over the labs of the slots: each run registers its slot and starts its calls, as a slot does; slot 6 has a
+    /// run that never ends.
+    fn lab_host(labs: &[(i64, Rc<Lab>)]) -> (Rc<SlotHost>, Rc<RefCell<Vec<Value>>>) {
+        let labs: HashMap<i64, Rc<Lab>> = labs.iter().cloned().collect();
+        let runner: SlotRunner = Rc::new(move |slot, _env, abort| {
+            let lab = labs.get(&slot).cloned();
+            Box::pin(async move {
+                let Some(lab) = lab else { return futures_util::future::pending().await };
+                // the same function the slot runs through: registered before the loop, revoked after it
+                crate::agent::slot::registered_run(slot, lab.light.clone(), lab.app.clone(), abort.clone(), |l| async move {
+                    assert!(hold::registered(slot), "registered before the run starts");
+                    let calls = NativeCalls::new(&l, l.spawn.clone());
+                    *l.calls.borrow_mut() = Some(calls.clone());
+                    calls.start().await.map_err(|e| e.to_string())?;
+                    if lab.auto_ready.get() {
+                        let worker: Rc<dyn Worker> = lab.started.borrow().last().expect("worker").2.worker.clone();
+                        calls.on_message(&worker, json!({ "stage": "worker-ready", "caps": ["join"] }));
+                    }
+                    abort.wait().await;
+                    tokio::time::sleep(Duration::from_millis(lab.slow_end.get())).await;
+                    calls.stop();
+                    Ok(())
+                })
+                .await
+            })
+        });
+        let sent: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let s = sent.clone();
+        (SlotHost::new(runner, Box::new(move |m| s.borrow_mut().push(m)), FAST), sent)
+    }
+
+    fn start_op(slot: i64) -> Value {
+        json!({ "op": "start", "slot": slot, "env": { "ACCOUNT": slot.to_string() } })
+    }
+
+    fn put_op(slot: i64, id: &str) -> Value {
+        json!({ "op": "input", "slot": slot, "id": id, "req": REQ, "link": LINK, "owner": OWNER, "epoch": EPOCH })
+    }
+
+    fn probe_op(slot: i64, id: &str, wait_ms: u64) -> Value {
+        json!({ "op": "input", "slot": slot, "id": id, "req": REQ, "probe": true, "owner": OWNER, "epoch": EPOCH, "wait_ms": wait_ms })
+    }
+
+    fn revoke_op(slot: i64, id: &str) -> Value {
+        json!({ "op": "input", "slot": slot, "id": id, "req": REQ })
+    }
+
+    fn acks(sent: &Rc<RefCell<Vec<Value>>>) -> Vec<Value> {
+        sent.borrow().iter().filter(|m| m["event"] == "input-ack").cloned().collect()
+    }
+
+    /// The acknowledgement of one op, as `(op, ok, reason)`.
+    async fn ask(host: &SlotHost, sent: &Rc<RefCell<Vec<Value>>>, m: Value) -> (String, bool, String) {
+        let before = acks(sent).len();
+        host.handle(m).await;
+        let all = acks(sent);
+        assert_eq!(all.len(), before + 1, "exactly one acknowledgement");
+        let a = &all[before];
+        (a["op"].as_str().unwrap_or("").into(), a["ok"] == true, a["reason"].as_str().unwrap_or("").into())
+    }
+
+    fn answer(op: &str, ok: bool, reason: &str) -> (String, bool, String) {
+        (op.into(), ok, reason.into())
+    }
+
+    #[test]
+    fn the_input_op_is_decided_and_acknowledged_by_the_host() {
+        run(async {
+            let (l7, l8) = (Rc::new(lab(7, false)), Rc::new(lab(8, true)));
+            let (host, sent) = lab_host(&[(7, l7.clone()), (8, l8.clone())]);
+            host.handle(start_op(7)).await;
+            host.handle(start_op(8)).await;
+            until(|| l7.started.borrow().len() == 1 && l8.started.borrow().len() == 1).await;
+
+            // no worker has said it can join: nothing is held, whatever is asked
+            assert_eq!(ask(&host, &sent, put_op(7, &id(1))).await, answer("put", false, "unsupported"));
+            assert_eq!(ask(&host, &sent, probe_op(7, &id(1), 2000)).await, answer("probe", false, "unsupported"));
+            assert_eq!(hold::count(), 0);
+            assert!(sent.borrow().iter().any(|m| m["slot"] == 7 && m["event"] == "started"));
+
+            // the consumer of the readiness message: no caps, the caps of a child that is not the current one, then the real one
+            let calls = l7.calls();
+            let (current, stale): (Rc<dyn Worker>, Rc<dyn Worker>) =
+                (l7.worker(0), Rc::new(FakeWorker { sent: RefCell::default(), kills: RefCell::default(), exited: std::cell::Cell::new(false) }));
+            for (m, from, joined) in [
+                (json!({ "stage": "worker-ready" }), &current, "0"),
+                (json!({ "stage": "worker-ready", "caps": ["other"] }), &current, "0"),
+                (json!({ "stage": "worker-ready", "caps": ["join"] }), &stale, "0"),
+                (json!({ "stage": "worker-ready", "caps": ["join"] }), &current, "1"),
+            ] {
+                l7.light.store.set_state(key::CALL_AUDIO, "0");
+                calls.on_message(from, m);
+                assert_eq!(l7.light.store.get_state(key::CALL_AUDIO), "1", "call_audio is set as before");
+                assert_eq!(l7.light.store.get_state(key::CALL_JOIN), joined);
+            }
+
+            // a worker of a shared account never advertises Join
+            let calls8 = l8.calls();
+            calls8.on_message(&l8.worker(0), json!({ "stage": "worker-ready", "caps": ["join"] }));
+            assert_eq!(l8.light.store.get_state(key::CALL_JOIN), "0");
+            assert_eq!(ask(&host, &sent, put_op(8, &id(1))).await, answer("put", false, "unsupported"));
+            assert_eq!(ask(&host, &sent, probe_op(8, &id(1), 2000)).await, answer("probe", false, "unsupported"));
+            assert_eq!(hold::count(), 0);
+
+            // a put and a probe of the owner and the epoch of the slot; the stamp stays with the input
+            assert_eq!(ask(&host, &sent, put_op(7, &id(1))).await, answer("put", true, ""));
+            assert_eq!(hold::count(), 1);
+            assert_eq!(ask(&host, &sent, probe_op(7, &id(2), 2000)).await, answer("probe", true, ""));
+            assert_eq!(hold::count(), 1, "a probe changes no hold");
+            let (link, stamp) = hold::take_input(7, &id(1)).expect("held");
+            assert_eq!((link.as_str(), Some(stamp)), (LINK, hold::sign_in(7)));
+            let ack = acks(&sent).pop().expect("ack");
+            assert_eq!((ack["slot"].clone(), ack["id"].clone(), ack["req"].clone()), (json!(7), json!(probe_id()), json!(REQ)));
+
+            // every refusal puts nothing
+            assert_eq!(ask(&host, &sent, put_op(9, &id(1))).await, answer("put", false, "inactive"));
+            assert_eq!(ask(&host, &sent, probe_op(9, &id(1), 2000)).await, answer("probe", false, "inactive"));
+            for (m, reason) in [
+                (json!({ "op": "input", "slot": 7, "id": id(3), "req": REQ, "link": LINK, "owner": "someone-else", "epoch": EPOCH }), "rebound"),
+                (json!({ "op": "input", "slot": 7, "id": id(3), "req": REQ, "link": LINK, "owner": OWNER, "epoch": EPOCH + 1 }), "rebound"),
+                (put_op(7, "not-an-id"), "malformed"),
+                (put_op(7, &id(0xabc).to_uppercase()), "malformed"),
+                (json!({ "op": "input", "slot": 7, "id": id(3), "req": REQ, "link": LINK }), "malformed"),
+                (json!({ "op": "input", "slot": 7, "id": id(3), "req": REQ, "link": LINK, "probe": true, "owner": OWNER, "epoch": EPOCH }), "malformed"),
+            ] {
+                let op = if m["probe"] == true { "probe" } else { "put" };
+                assert_eq!(ask(&host, &sent, m).await, answer(op, false, reason));
+            }
+            assert!(ask(&host, &sent, probe_op(7, &id(3), 2000)).await.1);
+            assert_eq!(hold::count(), 0);
+            for n in 10..14 {
+                assert_eq!(ask(&host, &sent, put_op(7, &id(n))).await, answer("put", true, ""));
+            }
+            assert_eq!(ask(&host, &sent, put_op(7, &id(14))).await, answer("put", false, "cap"));
+            assert_eq!(ask(&host, &sent, probe_op(7, &id(14), 2000)).await, answer("probe", true, ""), "a probe is not an input");
+            assert_eq!(hold::count(), 4);
+
+            // a revoke is acknowledged
+            assert_eq!(ask(&host, &sent, revoke_op(7, &id(10))).await, answer("revoke", true, ""));
+            assert!(hold::take_input(7, &id(10)).is_none());
+            for n in 11..14 {
+                hold::revoke_input(7, &id(n));
+            }
+
+            // the row of the slot while it refreshes: no binding to hold on, and the call sync clears Join and brings it back
+            l7.sql("UPDATE teams_accounts SET refreshing = 1");
+            assert_eq!(ask(&host, &sent, put_op(7, &id(30))).await, answer("put", false, "unsupported"));
+            calls.refresh_join();
+            assert_eq!(l7.light.store.get_state(key::CALL_JOIN), "0");
+            l7.sql("UPDATE teams_accounts SET refreshing = 0");
+            calls.refresh_join();
+            assert_eq!(l7.light.store.get_state(key::CALL_JOIN), "1");
+            assert_eq!(ask(&host, &sent, put_op(7, &id(30))).await, answer("put", true, ""));
+            hold::revoke_input(7, &id(30));
+
+            // a worker started while the row says it is refreshing is pinned all the same: Join follows the flag, not the pin
+            l7.sql("UPDATE teams_accounts SET refreshing = 1");
+            let refreshing = NativeCalls::new(&l7.light, l7.light.spawn.clone());
+            refreshing.start().await.expect("started");
+            l7.sql("UPDATE teams_accounts SET refreshing = 0");
+            *l7.light.calls.borrow_mut() = Some(refreshing.clone());
+            let last = l7.started.borrow().len() - 1;
+            refreshing.on_message(&l7.worker(last), json!({ "stage": "worker-ready", "caps": ["join"] }));
+            assert_eq!(l7.light.store.get_state(key::CALL_JOIN), "1");
+            assert_eq!(ask(&host, &sent, put_op(7, &id(33))).await, answer("put", true, ""));
+            hold::revoke_input(7, &id(33));
+
+            // a row that changes owner between the two samples of the pin gives no pin
+            let file = l7.app_file.clone();
+            *l7.on_authz.borrow_mut() = Some(Rc::new(move || sql_on(&file, "UPDATE teams_accounts SET owner_id = 'intruder'")));
+            let moved = NativeCalls::new(&l7.light, l7.light.spawn.clone());
+            moved.start().await.expect("started");
+            *l7.on_authz.borrow_mut() = None;
+            l7.sql(&format!("UPDATE teams_accounts SET owner_id = '{OWNER}'"));
+            *l7.light.calls.borrow_mut() = Some(moved.clone());
+            let last = l7.started.borrow().len() - 1;
+            moved.on_message(&l7.worker(last), json!({ "stage": "worker-ready", "caps": ["join"] }));
+            assert_eq!(l7.light.store.get_state(key::CALL_JOIN), "0");
+            assert_eq!(ask(&host, &sent, put_op(7, &id(34))).await, answer("put", false, "unsupported"));
+            assert_eq!(hold::count(), 0);
+
+            // a child started while the sign-in was refused has no stamp: it never joins, whatever it announces
+            l7.light.store.set_state(key::LIGHT_TOKEN, r#"{"at":1,"expiresOn":9999999999,"refused":true}"#);
+            let unstamped = NativeCalls::new(&l7.light, l7.light.spawn.clone());
+            unstamped.start().await.expect("started");
+            l7.light.store.set_state(key::LIGHT_TOKEN, STATUS);
+            *l7.light.calls.borrow_mut() = Some(unstamped.clone());
+            unstamped.on_message(&l7.worker(l7.started.borrow().len() - 1), json!({ "stage": "worker-ready", "caps": ["join"] }));
+            assert_eq!(l7.light.store.get_state(key::CALL_JOIN), "0");
+            assert_eq!(ask(&host, &sent, put_op(7, &id(31))).await, answer("put", false, "unsupported"));
+            assert_eq!(ask(&host, &sent, probe_op(7, &id(31), 2000)).await, answer("probe", false, "unsupported"));
+            assert_eq!(hold::count(), 0);
+
+            // ops queued behind a start that holds the slot are decided after it, in the order they came: the events and the
+            // ops, not their results, which depend on how soon the new worker is ready (a revoke that overtook the put would
+            // come first)
+            l7.slow_end.set(150);
+            l7.auto_ready.set(true);
+            let before = sent.borrow().len();
+            let (h1, h2, h3) = (host.clone(), host.clone(), host.clone());
+            let restart = tokio::task::spawn_local(async move { h1.handle(json!({ "op": "start", "slot": 7, "env": { "ACCOUNT": "7", "RUN": "2" } })).await });
+            let first = tokio::task::spawn_local(async move { h2.handle(put_op(7, &id(20))).await });
+            let second = tokio::task::spawn_local(async move { h3.handle(revoke_op(7, &id(20))).await });
+            let _ = (restart.await, first.await, second.await);
+            let seen: Vec<(String, String, bool)> = sent.borrow()[before..]
+                .iter()
+                .map(|m| (m["event"].as_str().unwrap_or("").to_string(), m["op"].as_str().unwrap_or("").to_string(), m["ok"] == true))
+                .collect();
+            let order: Vec<(String, String)> = seen.into_iter().map(|(event, op, _)| (event, op)).collect();
+            let expected = [("started", ""), ("input-ack", "put"), ("input-ack", "revoke")].map(|(a, b)| (a.to_string(), b.to_string()));
+            assert_eq!(order, expected);
+            assert_eq!(hold::count(), 0);
+            // the restarted worker, once it can join, takes a put
+            let restarted = l7.calls();
+            until(|| restarted.join_binding().is_some()).await;
+            assert_eq!(ask(&host, &sent, put_op(7, &id(21))).await, answer("put", true, ""));
+            hold::revoke_input(7, &id(21));
+            l7.slow_end.set(0);
+            l7.auto_ready.set(false);
+
+            // an op queued behind a stop is decided after it
+            let before = sent.borrow().len();
+            let (h1, h2) = (host.clone(), host.clone());
+            let stopping = tokio::task::spawn_local(async move { h1.handle(json!({ "op": "stop", "slot": 7 })).await });
+            let asking = tokio::task::spawn_local(async move { h2.handle(put_op(7, &id(32))).await });
+            let _ = (stopping.await, asking.await);
+            let events: Vec<String> = sent.borrow()[before..].iter().map(|m| m["event"].as_str().unwrap_or("").to_string()).collect();
+            assert_eq!(events, ["stopped", "input-ack"]);
+            assert_eq!(acks(&sent).pop().expect("ack")["reason"], "inactive");
+
+            // a probe that waited in the queue longer than its own wait is dropped, and sends no acknowledgement
+            host.handle(start_op(6)).await;
+            let before = acks(&sent).len();
+            let (h1, h2, h3) = (host.clone(), host.clone(), host.clone());
+            let stop = tokio::task::spawn_local(async move { h1.handle(json!({ "op": "stop", "slot": 6 })).await });
+            let late = tokio::task::spawn_local(async move { h2.handle(probe_op(6, &id(40), 50)).await });
+            let patient = tokio::task::spawn_local(async move { h3.handle(probe_op(6, &id(41), 5000)).await });
+            let _ = (stop.await, late.await, patient.await);
+            let got = acks(&sent)[before..].to_vec();
+            assert_eq!(got.len(), 1);
+            assert_eq!((got[0]["id"].clone(), got[0]["reason"].clone()), (json!(id(41)), json!("inactive")));
+
+            // the same behind a start: a probe whose wait ran out in the queue is dropped, the patient one is answered
+            host.handle(start_op(6)).await;
+            let before = acks(&sent).len();
+            let (h1, h2, h3) = (host.clone(), host.clone(), host.clone());
+            let restart = tokio::task::spawn_local(async move { h1.handle(json!({ "op": "start", "slot": 6, "env": { "ACCOUNT": "6", "RUN": "2" } })).await });
+            let late = tokio::task::spawn_local(async move { h2.handle(probe_op(6, &id(42), 50)).await });
+            let patient = tokio::task::spawn_local(async move { h3.handle(probe_op(6, &id(43), 5000)).await });
+            let _ = (restart.await, late.await, patient.await);
+            let got = acks(&sent)[before..].to_vec();
+            assert_eq!(got.len(), 1);
+            assert_eq!((got[0]["id"].clone(), got[0]["reason"].clone()), (json!(id(43)), json!("inactive")));
+            host.shutdown(Duration::from_millis(50)).await;
+        });
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn probe_id() -> String {
+        id(2)
+    }
+
+    #[test]
+    fn ending_rebinding_or_restarting_a_slot_revokes_its_holds() {
+        run(async {
+            let (host, _calls, sent) = setup(Rc::new(|slot, n, a| {
+                if slot == 5 && n == 1 {
+                    // a run that does not end when it is aborted
+                    hold::register_with(slot, Rc::new(|| Some(Capture::Legacy)), a);
+                    return Box::pin(futures_util::future::pending());
+                }
+                if slot == 4 && n == 1 {
+                    hold::register_with(slot, Rc::new(|| Some(Capture::Legacy)), a);
+                    hold::put_input(slot, &id(1), "link".into(), hold::sign_in(slot).expect("bound")).expect("put");
+                    return Box::pin(async { Err("down".to_string()) });
+                }
+                if slot == 4 {
+                    return until_abort(a);
+                }
+                hold::register_with(slot, Rc::new(|| Some(Capture::Legacy)), a.clone());
+                until_abort(a)
+            }));
+            let put = |slot: i64| hold::put_input(slot, &id(1), "link".into(), hold::sign_in(slot).expect("bound")).expect("put");
+
+            // a stop: the slot's hold goes, another slot's stays
+            for slot in [2, 3] {
+                host.handle(json!({ "op": "start", "slot": slot, "env": env(&[("A", "1")]) })).await;
+            }
+            settle().await;
+            put(2);
+            put(3);
+            hold::observe(2, "chat", "thread", OWNER, EPOCH, hold::sign_in(2).expect("bound"));
+            host.handle(json!({ "op": "stop", "slot": 2 })).await;
+            assert!(hold::take_input(2, &id(1)).is_none() && !hold::registered(2) && hold::count() == 1);
+            assert!(hold::registered(3) && hold::take_input(3, &id(1)).is_some());
+
+            // a start with another environment: the old run's hold goes before the new run registers
+            host.handle(json!({ "op": "start", "slot": 3, "env": env(&[("A", "1")]) })).await;
+            settle().await;
+            put(3);
+            host.handle(json!({ "op": "start", "slot": 3, "env": env(&[("A", "2")]) })).await;
+            assert!(hold::take_input(3, &id(1)).is_none());
+            settle().await;
+            assert!(hold::registered(3) && hold::sign_in(3).is_some());
+            put(3);
+
+            // the restart after an exit: revoked before the delay, and the new run has not registered
+            host.handle(json!({ "op": "start", "slot": 4, "env": env(&[]) })).await;
+            until(|| sent.borrow().iter().any(|m| m["slot"] == 4 && m["event"] == "exited")).await;
+            assert!(hold::take_input(4, &id(1)).is_none() && !hold::registered(4));
+            until(|| sent.borrow().iter().filter(|m| m["slot"] == 4 && m["event"] == "started").count() == 2).await;
+            assert!(!hold::registered(4));
+            assert!(hold::take_input(3, &id(1)).is_some(), "another slot's hold is untouched");
+
+            // a stop that gave up waiting for its run: a replacement started over it cannot join
+            host.handle(json!({ "op": "start", "slot": 5, "env": env(&[]) })).await;
+            settle().await;
+            assert!(hold::sign_in(5).is_some());
+            host.handle(json!({ "op": "stop", "slot": 5 })).await;
+            host.handle(json!({ "op": "start", "slot": 5, "env": env(&[]) })).await;
+            settle().await;
+            assert!(hold::registered(5));
+            assert!(hold::sign_in(5).is_none(), "the replacement started over an unfinished predecessor");
+            // one that ended in time is not in the way
+            host.handle(json!({ "op": "stop", "slot": 3 })).await;
+            host.handle(json!({ "op": "start", "slot": 3, "env": env(&[("A", "3")]) })).await;
+            settle().await;
+            assert!(hold::sign_in(3).is_some());
+            host.shutdown(Duration::from_millis(50)).await;
+            assert!(!hold::registered(3));
         });
     }
 }

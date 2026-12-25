@@ -1,6 +1,6 @@
 // Browser-side helpers of the PWA: API calls, command follow-up, formatting.
 
-import type { CallReason, OpenReason } from "@/shared/slot-db/commands";
+import type { CallReason, JoinReason, OpenReason } from "@/shared/slot-db/commands";
 import { hasTeamsId, IMAGE_TYPES, MAX_UPLOAD, type ActivityItem } from "@/shared/slot-db/rows";
 import { timeLabel } from "./message-times";
 
@@ -11,8 +11,9 @@ export type { ActivityItem, CallLogEntry, Chat, Message } from "@/shared/slot-db
 export type { OpenReason, OpenStatus } from "@/shared/slot-db/commands";
 export { CHECK_INTERVALS } from "@/shared/checks";
 export type { RingingCall, SlotHealth as Health } from "@/shared/slot-db/state";
-// detail: why the web app refused the command, when it did
-type CommandResult = { status: string; result: { f?: string } | null; detail?: string };
+// detail: why the web app refused the command, when it did. progress (0 to 100) and waiting (for the file before it):
+// a command of a file not over yet
+type CommandResult = { status: string; result: { f?: string; error?: string } | null; detail?: string; progress?: number; waiting?: boolean };
 
 class ApiError extends Error {
   constructor(
@@ -67,9 +68,9 @@ export const CALL_CMD_TRIES = 70;
 // the agent may still place it (CALL_MAX_AGE, src/agent/commands/call.ts), so a call never starts after a failure shown
 export const CALL_START_TRIES = 300;
 
-// Why a chat asked from the app did not open, or a call was not placed, as the agent tells it (OpenResult, CallResult);
-// one failed without a reason waited too long for the agent, or was cut by its restart
-const REASONS: Record<OpenReason | CallReason, string> = {
+// Why a chat asked from the app did not open, a call was not placed or a meeting not joined, as the agent tells it
+// (OpenResult, CallResult); one failed without a reason waited too long for the agent, or was cut by its restart
+const REASONS: Record<OpenReason | CallReason | Exclude<JoinReason, "expired">, string> = {
   late: "Teams got to it too late: try again.",
   busy: "A call rings or is on in this account.",
   "signed-out": "Teams is signed out: sign in again, then try again.",
@@ -79,20 +80,38 @@ const REASONS: Record<OpenReason | CallReason, string> = {
   "no-access": "Teams lets only its members read it: a meeting of another organization keeps you in its chat only while you are in the meeting.",
   "not-one": "Only a 1:1 chat can be called.",
   "no-call": "Teams did not start the call: try again, or call from the remote Teams.",
+  "not-live": "The meeting is not live now.",
+  "no-target": "Teams gave no meeting to join from this chat. Paste its link instead.",
+  "stale-chat": "The chat changed: open it again.",
+  "bad-link": "This is not a Teams meeting link.",
+  rebound: "The account changed: select it again.",
+  unsupported: "This account cannot join meetings.",
 };
 
-export function reasonText(result: unknown): string {
+// A join that lost its observation or its link says what to do again, by the entry it used
+const EXPIRED = { chat: "The meeting check expired: open the chat again.", link: "The link was not used in time: paste it again." };
+
+export function reasonText(result: unknown, entry: keyof typeof EXPIRED = "chat"): string {
   const reason = (result as { reason?: unknown } | null)?.reason;
+  if (reason === "expired") return EXPIRED[entry];
   return typeof reason === "string" && Object.hasOwn(REASONS, reason) ? REASONS[reason as CallReason] : "Teams did not get to it in time.";
 }
 
-// Waits until the agent confirms the change on Teams (done) or gives up (failed), polling `tries` times `every` ms apart
-export async function followCmd(id: number, acc: number, tries = 45, every = 700): Promise<CommandResult> {
+// Waits until the agent confirms the change on Teams (done) or gives up (failed), polling `tries` times `every` ms apart.
+// The tries count again from the start when the progress moves, and while the command waits for its turn
+export async function followCmd(id: number, acc: number, tries = 45, every = 700, onProgress?: (percent: number) => void): Promise<CommandResult> {
+  let progress: number | undefined;
   for (let i = 0; i < tries; i++) {
     await sleep(every);
     try {
       const r = await call<CommandResult>(`/api/cmd/${id}`, undefined, acc);
       if (r.status === "done" || r.status === "failed") return r;
+      if (r.waiting) i = -1;
+      if (r.progress !== undefined && r.progress !== progress) {
+        progress = r.progress;
+        onProgress?.(progress);
+        i = -1;
+      }
     } catch {
       // keep trying until the deadline
     }
@@ -100,12 +119,12 @@ export async function followCmd(id: number, acc: number, tries = 45, every = 700
   return { status: "failed", result: null };
 }
 
-export async function runCmd(path: string, body: unknown, acc: number, tries?: number, every?: number): Promise<CommandResult> {
+export async function runCmd(path: string, body: unknown, acc: number, tries?: number, every?: number, onProgress?: (percent: number) => void): Promise<CommandResult> {
   try {
     const { id } = await post<{ id: number }>(path, body, acc);
-    return await followCmd(id, acc, tries, every);
-  } catch {
-    return { status: "failed", result: null };
+    return await followCmd(id, acc, tries, every, onProgress);
+  } catch (e) {
+    return { status: "failed", result: null, detail: e instanceof ApiError && e.status < 500 ? e.message : undefined };
   }
 }
 
@@ -113,7 +132,7 @@ export async function runCmd(path: string, body: unknown, acc: number, tries?: n
 export const IMAGE_ACCEPT = Object.values(IMAGE_TYPES).join(",");
 
 export function imageProblem(f: File): string | null {
-  if (!IMAGE_ACCEPT.split(",").includes(f.type)) return "Only PNG, JPEG, GIF or WebP images can be sent from here: send other files from Teams";
+  if (!IMAGE_ACCEPT.split(",").includes(f.type)) return "Only PNG, JPEG, GIF or WebP images can be sent inline: send other files as files";
   if (!f.size) return "Empty image";
   if (f.size > MAX_UPLOAD) return "Image larger than 10 MB";
   return null;
@@ -130,6 +149,110 @@ export async function sendImage(chat: string, image: File, text: string, acc: nu
     return await followCmd(id, acc, 70);
   } catch (e) {
     return { status: "failed", result: null, detail: e instanceof ApiError ? e.message : undefined };
+  }
+}
+
+// Any other file goes through /api/sendfile, which checks its name and size again; only these four types are images
+export const isImageFile = (f: File) => IMAGE_ACCEPT.split(",").includes(f.type);
+
+// A name that is only a name, as the agent takes it: something in it, 255 UTF-16 units at most, no path, no control character
+const plainName = (n: string) => !["", ".", ".."].includes(n.trim()) && n.length <= 255 && !/[\\/\p{Cc}]/u.test(n);
+
+export function fileProblem(f: File): string | null {
+  if (!plainName(f.name)) return "The file name cannot be used: rename the file";
+  if (!f.size) return "Empty file";
+  return null;
+}
+
+// 1 B, 1.5 kB, 2.5 MB, 4.4 GB
+export function sizeLabel(bytes: number): string {
+  if (bytes < 1000) return `${bytes} B`;
+  const kB = Math.round(bytes / 100) / 10;
+  if (kB < 1000) return `${kB} kB`;
+  const MB = Math.round(bytes / 1e5) / 10;
+  return MB < 1000 ? `${MB} MB` : `${Math.round(bytes / 1e8) / 10} GB`;
+}
+
+// The reasons of a file that did not go, as src/agent/files/mod.rs gives them (Reason::sentence), and the details of the
+// server a person may read, the ones /api/cmd carries as `detail`; any other detail stays unsaid
+const FILE_REASONS: Record<string, string> = {
+  "no-light": "The account has no light sign-in, so it cannot send files.",
+  "shared-account": "A shared account cannot send files.",
+  mcas: "The tenant controls the session with Defender for Cloud Apps, so files cannot be sent.",
+  "no-grant": "Microsoft gave this account no access to its OneDrive.",
+  policy: "A policy of the tenant refuses file access for this account.",
+  "no-drive": "The account has no OneDrive.",
+  binding: "The OneDrive belongs to a different Teams identity than this account.",
+  recipients: "The members of the chat could not be read or granted.",
+  "share-denied": "OneDrive refused to share the file with the chat.",
+  empty: "The file is empty.",
+  upload: "The file could not be uploaded to OneDrive.",
+  rejected: "Teams refused the message.",
+  unknown: "The message may or may not have been sent.",
+};
+const FILE_DETAILS: Record<string, string> = {
+  "account unknown": "The account is not identified yet: wait a minute, then try again.",
+};
+const NOT_CONFIRMED = "Not confirmed: check the chat before sending again.";
+
+export function fileReasonText(result: unknown): string {
+  const of = (table: Record<string, string>, key: unknown) => (typeof key === "string" && Object.hasOwn(table, key) ? table[key] : null);
+  const r = result as { reason?: unknown; detail?: unknown } | null | undefined;
+  const sentence = of(FILE_REASONS, r?.reason) ?? "Teams did not get to it in time.";
+  const detail = of(FILE_DETAILS, r?.detail);
+  return detail ? `${sentence} ${detail}` : sentence;
+}
+
+const NOT_UPLOADED = "The file could not be uploaded.";
+
+// The bytes of a file, the body of a request of their own that answers the name they are staged under. XMLHttpRequest:
+// fetch does not tell how far an upload is
+function upload(file: File, acc: number, onShare: (share: number) => void): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("PUT", `/api/sendfile/file?a=${acc}`);
+    x.setRequestHeader("Content-Type", "application/octet-stream");
+    x.upload.onprogress = (e) => {
+      if (e.lengthComputable) onShare(e.loaded / e.total);
+    };
+    x.onload = () => {
+      let j: { file?: string; detail?: string } = {};
+      try {
+        j = JSON.parse(x.responseText);
+      } catch {
+        // the page of a proxy
+      }
+      if (x.status === 401) toLogin();
+      if (x.status === 200 && j.file) resolve(j.file);
+      else reject(new ApiError(x.status, j.detail || NOT_UPLOADED));
+    };
+    x.onerror = () => reject(new ApiError(0, NOT_UPLOADED));
+    x.send(file);
+  });
+}
+
+// A file with its caption to a chat: its bytes first, then the command, which the agent runs by putting the file in
+// OneDrive, sharing it with the chat and posting it. onProgress: 0 to 50 the bytes to this server, 50 to 100 to OneDrive.
+// A post that got no answer, or no verdict in time, may still have queued or sent it: not confirmed
+export async function sendFile(chat: string, file: File, text: string, acc: number, onProgress?: (percent: number) => void): Promise<CommandResult> {
+  let shown = 0;
+  const tell = (percent: number) => {
+    if (Math.floor(percent) > shown) onProgress?.((shown = Math.floor(percent)));
+  };
+  let staged: string;
+  try {
+    staged = await upload(file, acc, (share) => tell(share * 50));
+  } catch (e) {
+    return { status: "failed", result: null, detail: e instanceof ApiError && e.status < 500 ? e.message : NOT_UPLOADED };
+  }
+  tell(50);
+  try {
+    const { id } = await post<{ id: number }>("/api/sendfile", { name: chat, text, file: staged, filename: file.name }, acc);
+    const r = await followCmd(id, acc, 150, 700, (percent) => tell(50 + percent / 2));
+    return r.status === "failed" && r.result === null ? { ...r, detail: NOT_CONFIRMED } : r;
+  } catch (e) {
+    // a refusal of the server came before anything was queued; a proxy or server failure after the post may have queued it
+    return { status: "failed", result: null, detail: e instanceof ApiError && e.status < 500 ? e.message : NOT_CONFIRMED };
   }
 }
 

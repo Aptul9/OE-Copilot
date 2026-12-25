@@ -1,9 +1,9 @@
 //! data/N/messages.db, created and written by the agent of slot N: the web app reads it and queues commands in it
 //! (src/lib/slotdb.ts). Opening it never creates an empty file; a table the agent has not made yet reads as empty.
 
-use crate::state::{self, CallState, Identity, InCall, RelayLink, key};
+use crate::state::{self, CallEndNote, CallState, Identity, InCall, RelayLink, key};
 use crate::web::{Error, Res, now_ms, now_s, num};
-use rusqlite::{Connection, OpenFlags, params, types::Value as Sql};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params, types::Value as Sql};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -206,6 +206,11 @@ impl SlotReader {
         InCall::parse(self.raw(key::IN_CALL).as_deref())
     }
 
+    /// The end of the last meeting call, as the host wrote it once.
+    pub fn meeting_end(&self) -> Option<CallEndNote> {
+        CallEndNote::parse(self.raw(key::MEETING_END).as_deref())
+    }
+
     pub fn call_log(&self) -> Vec<Map<String, Value>> {
         self.all(&format!("SELECT caller, since, seconds FROM calls ORDER BY since DESC, id DESC LIMIT {CALL_LOG_SIZE}"), [])
     }
@@ -214,11 +219,24 @@ impl SlotReader {
         state::health_of(&self.state(key::HEALTH, json!({})), added, now_ms() as f64 / 1000.0)
     }
 
-    /// pending, done or failed, with the result row of the command; None for an unknown command.
+    /// pending, done or failed, with the result row of the command; None for an unknown command. A command that moves a
+    /// file also says how far it is (`progress`), or that it waits for another one (`waiting`).
     pub fn command_status(&self, id: i64) -> Option<Value> {
-        let r = self.all("SELECT status FROM commands WHERE id=?", [id]);
-        let status = r.first()?.get("status").map(|v| crate::js::string(Some(v)))?;
-        Some(json!({ "status": APP_STATUS(&status), "result": self.state(&state::cmd_result_key(id), Value::Null) }))
+        let r = self.all("SELECT type, status FROM commands WHERE id=?", [id]);
+        let row = r.first()?;
+        let status = row.get("status").map(|v| crate::js::string(Some(v)))?;
+        let mut out = json!({ "status": APP_STATUS(&status), "result": self.state(&state::cmd_result_key(id), Value::Null) });
+        if let Some(progress) = self.state(&state::cmd_progress_key(id), Value::Null).as_u64() {
+            out["progress"] = json!(progress);
+        }
+        let moves_a_file = matches!(crate::js::string(row.get("type")).as_str(), "sendfile" | "download");
+        if status == "pending" && moves_a_file {
+            let ahead = self.all("SELECT id FROM commands WHERE status='running' AND type IN ('sendfile', 'download') AND id<>? LIMIT 1", [id]);
+            if !ahead.is_empty() {
+                out["waiting"] = json!(true);
+            }
+        }
+        Some(out)
     }
 
     /// The last open of the chat as the app follows it.
@@ -242,9 +260,15 @@ impl SlotReader {
         Ok(self.c.last_insert_rowid())
     }
 
+    /// A transaction that reads before it writes. SQLite skips busy_timeout when a read turns into a write, so it takes the
+    /// write lock first.
+    fn write(&self) -> rusqlite::Result<Transaction<'_>> {
+        Transaction::new_unchecked(&self.c, TransactionBehavior::Immediate)
+    }
+
     /// The same command still waiting for the agent, else a new one.
     pub fn enqueue_once(&self, kind: &str, arg1: &str, arg2: &str) -> Res<i64> {
-        let tx = self.c.unchecked_transaction()?;
+        let tx = self.write()?;
         let waiting =
             self.all("SELECT id FROM commands WHERE status='pending' AND type=? AND arg1=? AND arg2=? ORDER BY id LIMIT 1", params![kind, arg1, arg2]);
         let id = match waiting.first().and_then(|r| r.get("id").and_then(Value::as_i64)) {
@@ -265,7 +289,7 @@ impl SlotReader {
     }
 
     pub fn leave_viewing(&self, chat: &str) -> Res<()> {
-        let tx = self.c.unchecked_transaction()?;
+        let tx = self.write()?;
         if state::Viewing::parse(self.raw(key::VIEWING).as_deref()).chat == chat {
             self.put(key::VIEWING, &json!({ "chat": "", "ts": now_s() }))?;
         }
@@ -353,5 +377,64 @@ pub fn with_slot_or<T>(slot: i64, f: impl FnOnce(&SlotReader) -> Res<T>, fallbac
     match SlotReader::try_for_slot(slot)? {
         Some(r) => f(&r),
         None => Ok(fallback),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Runs `f` on a slot database while the agent holds the write lock for a moment.
+    fn while_agent_writes(name: &str, f: impl FnOnce(&SlotReader)) {
+        let dir = std::env::temp_dir().join(format!("slotdb-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("messages.db");
+        let agent = Connection::open(&file).unwrap();
+        agent.pragma_update(None, "journal_mode", "WAL").unwrap();
+        ensure_slot_schema(&agent).unwrap();
+        let reader = SlotReader::open(&file).unwrap();
+        reader.mark_viewing("Ada").unwrap();
+        agent.execute_batch("BEGIN IMMEDIATE; INSERT INTO state(k, v) VALUES('agent', '1')").unwrap();
+        let agent = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            agent.execute_batch("COMMIT").unwrap();
+        });
+        f(&reader);
+        agent.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_command_waits_for_the_agent_writing() {
+        while_agent_writes("command", |r| {
+            let id = r.enqueue_once("call", "Ada", "").unwrap();
+            assert_eq!(r.enqueue_once("call", "Ada", "").unwrap(), id);
+        });
+    }
+
+    #[test]
+    fn leaving_a_chat_waits_for_the_agent_writing() {
+        while_agent_writes("viewing", |r| {
+            r.leave_viewing("Ada").unwrap();
+            assert_eq!(state::Viewing::parse(r.raw(key::VIEWING).as_deref()).chat, "");
+        });
+    }
+
+    #[test]
+    fn a_command_that_moves_a_file_says_how_far_it_is_or_that_it_waits_for_another() {
+        let file = crate::agent::testing::temp_dir().join("messages.db");
+        let store = crate::agent::store::Store::open(&file).expect("store");
+        let first = store.enqueue("download", "https://contoso.sharepoint.com/a", "a");
+        let second = store.enqueue("sendfile", "Anna Rossi", "{}");
+        let text = store.enqueue("send", "Anna Rossi", "hi");
+        let status = |id| SlotReader::open(&file).unwrap().command_status(id).unwrap();
+        assert_eq!(status(second), json!({"status": "pending", "result": null}));
+
+        store.start_command(first);
+        store.set_state(&state::cmd_progress_key(first), "42");
+        assert_eq!(status(first), json!({"status": "pending", "result": null, "progress": 42}));
+        assert_eq!(status(second), json!({"status": "pending", "result": null, "waiting": true}));
+        assert_eq!(status(text), json!({"status": "pending", "result": null}));
     }
 }

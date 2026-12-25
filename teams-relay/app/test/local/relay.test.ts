@@ -68,7 +68,7 @@ const payloads = () => push.received.map((r) => r.payload as { title: string; bo
 
 beforeAll(async () => {
   const dir = tempDir("teamsrelay-relay-");
-  const loaded = loadConfig({ STATE_DIR: dir, HOST_LABEL: "test-pc" });
+  const loaded = loadConfig({ STATE_DIR: dir, HOST_LABEL: "test-pc", RELAY_HEADLESS: "1" });
   config = { ...loaded, alerts: { ...loaded.alerts, signInAfter: 2, signInTryAfter: 1, signInTryWait: 10 } };
   execFileSync(process.execPath, [path.join(APP, "scripts", "gen-vapid.mjs"), path.dirname(config.vapid.privateKeyFile)], { stdio: "pipe" });
   const vapid = loadVapidKeys(config.vapid.privateKeyFile, config.vapid.appKeyFile);
@@ -85,7 +85,7 @@ beforeAll(async () => {
   devices.save(sub.endpoint, JSON.stringify(sub), "test phone");
   const notifier = new Notifier({ store, devices, vapid, subject: "mailto:relay@example.com", ntfy: null, send: push.send });
   keeper = new BrowserKeeper(async () => {
-    const context = await launchBrowser({ profileDir: config.profileDir, channel: "chrome", headless: true });
+    const context = await launchBrowser({ profileDir: config.profileDir, channel: config.channel, headless: config.headless });
     await context.route("https://teams.cloud.microsoft/**", (r) => r.fulfill({ contentType: "text/html", body: FAKE_TEAMS }));
     contexts.push(context);
     return context;
@@ -97,6 +97,7 @@ beforeAll(async () => {
     store,
     devices,
     token: TOKEN,
+    signInHint: config.alerts.signIn,
     vapidKey: vapid?.publicKey ?? "",
     webDir: path.join(APP, "src", "local", "web"),
     publicDir: path.join(APP, "public"),
@@ -156,10 +157,12 @@ describe("relay against a Teams page", () => {
     await teams().evaluate(() => (window as unknown as { fakeTeams: { signOut(): void } }).fakeTeams.signOut());
     await until("the signed-out push", () => payloads().find((x) => x.title === "Teams signed out"));
     expect(payloads().filter((x) => x.title === "Teams signed out")).toEqual([
-      { title: "Teams signed out", body: "Sign in again in the relay window on test-pc: no messages until then.", chat: "" },
+      { title: "Teams signed out", body: "Run npm run relay:login on test-pc: no messages until then.", chat: "" },
     ]);
     const refused = await api("/api/cmd", { type: "send", chat: "Anna Rossi", text: "lost" });
     expect(refused.status).toBe(409);
+    expect(refused.json.detail).toBe("Teams is signed out: Run npm run relay:login on test-pc");
+    expect((await api("/api/state")).json.signInHint).toBe("Run npm run relay:login on test-pc");
     await teams().evaluate(() => (window as unknown as { fakeTeams: { signIn(): void } }).fakeTeams.signIn());
     await until("the back push", () => payloads().find((x) => x.title === "Teams back"));
   }, 60_000);
@@ -180,7 +183,7 @@ describe("relay against a Teams page", () => {
   it("pushed exactly the new message and the two sign-in alerts: nothing for its own sends, nothing for a restart", () => {
     expect(payloads().map((p) => `${p.title}: ${p.body}`)).toEqual([
       "Luca Bianchi: can you check the deploy?",
-      "Teams signed out: Sign in again in the relay window on test-pc: no messages until then.",
+      "Teams signed out: Run npm run relay:login on test-pc: no messages until then.",
       "Teams back: Signed in again: messages are relayed.",
     ]);
   });

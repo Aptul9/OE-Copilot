@@ -1,5 +1,5 @@
 // TeamsRelay local: one Teams account in a local browser, relayed to the phone. Built into dist/relay.cjs (esbuild).
-// RELAY_ENGINE=rust: the Rust engine reads Teams instead of the browser (engine.ts), which then only signs in, headless.
+// RELAY_ENGINE=node or rust: Teams API polling with a temporary browser for sign-in and renewal.
 //   node dist/relay.cjs          runs the relay: browser, agent, push, API (environment: src/local/config.ts, relay.env)
 //   node dist/relay.cjs login    opens the browser on its profile for the sign-in, closes it once Teams shows the chats
 //   node dist/relay.cjs --check  loads the runtime dependencies, the page scripts and the app files, then exits
@@ -8,6 +8,9 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { chromium, type BrowserContext } from "playwright-core";
 import { ConfigError } from "@/shared/env";
+import { loadConfig as loadAgentConfig } from "@/agent/config";
+import { createLight } from "@/agent/light/slot";
+import { runLight } from "@/agent/light/loop";
 import { isTeamsUrl, pickTeamsPage } from "@/agent/logic/hosts";
 import { NewMessageDetector } from "@/agent/logic/new-messages";
 import { errorText, log } from "@/agent/log";
@@ -89,7 +92,7 @@ function check() {
 
 // The profile for the relay. While the sign-in holds it the relay waits (pm2 would otherwise restart it until it gave
 // up, and the relay would stay down after the sign-in); another relay on it stops this one.
-async function relayLock(file: string): Promise<() => void> {
+async function relayLock(file: string, signal?: AbortSignal): Promise<() => void> {
   let waiting = false;
   for (;;) {
     try {
@@ -99,19 +102,17 @@ async function relayLock(file: string): Promise<() => void> {
       if (!waiting) log.info("relay", "waiting for the sign-in to finish");
       waiting = true;
       await sleep(5000);
+      if (signal?.aborted) return () => {};
     }
   }
 }
 
-// The Rust engine and its sign-in until `signal` aborts. A sign-in that waits for the profile (relay:login) gets the
-// lock: nothing here runs meanwhile, and what it left on the profile is used at once.
-async function runRust(config: Config, engine: Engine, signIn: SignIn, lock: { release: () => void }, signal: AbortSignal) {
+// Give interactive login exclusive access to the profile, then restart the engine on that same profile.
+async function withLogin(config: Config, lock: { release: () => void }, signal: AbortSignal, runEngine: (signal: AbortSignal) => Promise<void>, signIn?: SignIn) {
   while (!signal.aborted) {
     const turn = new AbortController();
     const both = AbortSignal.any([signal, turn.signal]);
-    // without a sign-in yet, the engine starts on the one the browser gives
-    const start = signIn.until() ? Promise.resolve() : signIn.look(both);
-    const ended = start.then(() => Promise.all([engine.run(both), signIn.run(both)]));
+    const ended = runEngine(both);
     while (!signal.aborted && !loginAsked(config.lockFile)) await sleep(500);
     turn.abort();
     await ended;
@@ -119,8 +120,9 @@ async function runRust(config: Config, engine: Engine, signIn: SignIn, lock: { r
     log.info("relay", "sign-in asked: engine stopped, profile free");
     lock.release();
     while (!signal.aborted && loginAsked(config.lockFile)) await sleep(200);
-    lock.release = await relayLock(config.lockFile);
-    signIn.again();
+    if (signal.aborted) return;
+    lock.release = await relayLock(config.lockFile, signal);
+    signIn?.again();
   }
 }
 
@@ -132,14 +134,14 @@ async function run(config: Config) {
   const startedAt = Date.now();
   const lock = { release: await relayLock(config.lockFile) };
   process.on("exit", () => lock.release());
-  const { rust } = config.engine;
+  const { kind } = config.engine;
   const token = readToken(config.tokenFile);
   const store = SlotStore.open(config.dbPath);
   const devices = RelayDevices.open(config.dbPath);
   const vapid = loadVapidKeys(config.vapid.privateKeyFile, config.vapid.appKeyFile);
   if (!vapid) log.warn("push", `no VAPID private key: push notifications off${process.env.RELAY_TRAY ? "" : ", run npm run relay:setup"}`, { file: config.vapid.privateKeyFile });
   // joined to a server, the sound of a call answered or placed from its app goes to that app (call-bridge.ts)
-  const bridge = config.server && !rust ? new CallBridge(config.server) : null;
+  const bridge = config.server && kind === "browser" ? new CallBridge(config.server) : null;
   // the Rust engine says so itself, once the worker of its calls is ready
   if (config.server) store.setState(STATE.callAudio, bridge ? "1" : "0");
   // joined to a server, the account shows in its web app, which sends the notifications to the devices of its owner
@@ -158,42 +160,63 @@ async function run(config: Config) {
   const notifier = link ? new ServerNotifier(link, store) : new Notifier({ store, devices, vapid, subject: config.vapid.subject, ntfy: config.ntfy });
   // the hook of the bridge goes in before Teams loads, and before the microphone hook of the agent
   const launch = async () => {
-    const context = await launchBrowser({ profileDir: config.profileDir, channel: config.channel, extraArgs: config.browserArgs });
+    const context = await launchBrowser({ profileDir: config.profileDir, channel: config.channel, headless: config.headless, extraArgs: config.browserArgs });
     await bridge?.attach(context).catch((e: unknown) => log.warn("bridge", `call sound hook: ${errorText(e)}`));
     return context;
   };
-  const keeper = new BrowserKeeper(launch, config.teamsUrl);
-  const server = await startServer({ ...config.api, store, devices, token, vapidKey: vapid?.publicKey ?? "", webDir: WEB_DIR, publicDir: PUBLIC_DIR, mediaDir: config.mediaDir });
-  log.info("relay", "start", { engine: rust ? "rust" : "browser", browser: config.channel, api: server.url, push: !!vapid, ntfy: !!config.ntfy, devices: devices.count(), server: config.server?.url, mcpBrowser: !!config.browser });
+  const signInHint = kind !== "browser" || config.headless ? config.alerts.signIn : undefined;
+  const server = await startServer({ ...config.api, store, devices, token, signInHint, vapidKey: vapid?.publicKey ?? "", webDir: WEB_DIR, publicDir: PUBLIC_DIR, mediaDir: config.mediaDir });
+  log.info("relay", "start", { engine: kind, browser: config.channel, api: server.url, push: !!vapid, ntfy: !!config.ntfy, devices: devices.count(), server: config.server?.url, mcpBrowser: !!config.browser });
   const stopped = new AbortController();
   // files/: the attachments a server joined asks for (the app of the relay sends no download command)
   const media = new Media(config.mediaDir, config.filesDir);
   const health = () => parseState<AgentHealth | null>(AgentHealth, store.getState(STATE.health), null);
   const account = () => parseState(Identity, store.getState(STATE.me)).email;
-  const engine = rust ? new Engine({ command: config.engine.bin, env: engineEnv(process.env), slot: engineSlot(config, process.env), notifier }) : null;
+  const engine = kind === "rust" ? new Engine({ command: config.engine.bin, env: engineEnv(process.env), slot: engineSlot(config, process.env), notifier }) : null;
   // the mailbox of the account for the server joined, whatever Teams does
   const mail = config.mail ? new MailSignIn({ file: mailTokenFile(config.stateDir) }) : undefined;
   const mailLink = mail && config.server ? new MailLink({ ...config.server, mail }) : null;
-  const signIn = rust
+  const signIn = kind !== "browser"
     ? new SignIn({ file: lightTokenFile(config.stateDir), account, mail, refusedByTeams: () => health()?.teams === "login", launch: headlessBrowser(config) })
     : null;
-  const loop =
-    engine && signIn
-      ? runRust(config, engine, signIn, lock, stopped.signal)
-      : runAgent({ config, store, notifier, media, detector: new NewMessageDetector() }, keeper, stopped.signal);
-  const mailing = rust ? undefined : mail?.run(stopped.signal, () => health()?.teams === "ok", () => keeper.context(), account);
+  const detector = new NewMessageDetector();
+  const runBrowser = async (signal: AbortSignal) => {
+    const keeper = new BrowserKeeper(launch, config.teamsUrl);
+    let closing: Promise<void> | undefined;
+    signal.addEventListener("abort", () => { closing = keeper.close(); }, { once: true });
+    await Promise.all([
+      runAgent({ config, store, notifier, media, detector }, keeper, signal),
+      mail?.run(signal, () => health()?.teams === "ok", () => keeper.context(), account),
+    ]);
+    await closing;
+  };
+  const runNode = (signal: AbortSignal) => {
+    const agent = loadAgentConfig(engineSlot(config, process.env));
+    agent.alerts = config.alerts;
+    agent.answerCalls = false;
+    store.interruptedCommands();
+    return runLight(createLight(agent, store, notifier), signal);
+  };
+  const loop = signIn
+    ? withLogin(config, lock, stopped.signal, async (signal) => {
+        if (!signIn.until()) await signIn.look(signal);
+        if (signal.aborted) return;
+        await Promise.all([engine ? engine.run(signal) : runNode(signal), signIn.run(signal)]);
+      }, signIn)
+    : config.headless ? withLogin(config, lock, stopped.signal, runBrowser) : runBrowser(stopped.signal);
   mailLink?.start();
-  const status = new StatusFile(config.statusFile, { engine: rust ? "rust" : "browser" });
+  const status = new StatusFile(config.statusFile, { engine: kind });
   const iso = (ms: number) => (ms > 0 ? new Date(ms).toISOString() : null);
   const look = () => {
     const tokenUntil = signIn?.until() ?? 0;
     const state = stateOf({
       now: Date.now(),
       startedAt,
-      engine: rust ? "rust" : "browser",
+      engine: kind,
       health: health(),
       server: link && { problem: link.problem },
       signInRefused: signIn?.refused ?? "",
+      signInHint,
       signInFailing: signIn?.failing ?? false,
       tokenUntil,
       engineDown: engine?.down ? engine.problem : "",
@@ -216,9 +239,7 @@ async function run(config: Config) {
     bridge?.stop();
     await browserLink?.stop();
     await mailLink?.stop();
-    await keeper.close();
     await loop;
-    await mailing;
     await linked;
     await server.close();
     devices.close();
@@ -230,7 +251,7 @@ async function run(config: Config) {
 // The one-time sign-in: the browser of the relay on its profile, for a person to sign in to Teams (MFA included).
 // Done once Teams shows the chat list and the account; the browser then closes and keeps the session on disk.
 async function login(config: Config): Promise<number> {
-  const release = await acquireLoginLock(config.lockFile, config.engine.rust);
+  const release = await acquireLoginLock(config.lockFile, config.engine.kind !== "browser" || config.headless);
   process.on("exit", release);
   let context: BrowserContext | null = await launchBrowser({ profileDir: config.profileDir, channel: config.channel, extraArgs: config.browserArgs });
   context.on("close", () => (context = null));

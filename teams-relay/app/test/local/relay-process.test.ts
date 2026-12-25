@@ -1,5 +1,5 @@
-// The bundle of the relay as pm2 runs it (IPC channel, shutdown message), kept before its browser: a sign-in lock held
-// by this test process makes it wait, and STATE_DIR has no API token, so it never reaches the browser launch.
+// The bundle of the relay as pm2 runs it (IPC channel, shutdown message).
+import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -47,6 +47,34 @@ async function until(check: () => boolean, ms: number, what: string) {
 }
 
 describe("relay process under pm2", () => {
+  it("uses a saved sign-in to read Teams via Node with no browser or Rust executable", async () => {
+    const state = tempDir();
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing port");
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.writeFileSync(path.join(state, "token"), "t".repeat(32));
+    fs.writeFileSync(path.join(state, "light-token.json"), JSON.stringify({ clientId: "fixture", refreshToken: "fixture", tenantId: "example", expiresOn: Date.now() / 1000 + 86400 }));
+    const preload = path.join(state, "teams.cjs");
+    fs.writeFileSync(preload, `
+      const access_token = 'x.' + Buffer.from(JSON.stringify({oid:'fixture',upn:'test@example.com'})).toString('base64url') + '.x';
+      global.fetch = async url => Response.json(String(url).endsWith('/token') ? {access_token,expires_in:3600} : {chats:[],value:[]});
+    `);
+    const p = child = spawn(process.execPath, ["--require", preload, bundle], {
+      cwd: state, stdio: ["ignore", "pipe", "pipe", "ipc"],
+      env: { ...process.env, NODE_PATH: path.join(APP, "node_modules"), RELAY_APP_DIR: APP, STATE_DIR: state, RELAY_PORT: String(address.port), RELAY_ENGINE: "node", BROWSER_CHANNEL: "chromium", PLAYWRIGHT_BROWSERS_PATH: state },
+    });
+    const status = path.join(state, "status.json");
+    await until(() => p.exitCode !== null || (fs.existsSync(status) && JSON.parse(fs.readFileSync(status, "utf8")).state === "connected"), 15000, "Node API scan");
+    expect(p.exitCode).toBeNull();
+    expect(JSON.parse(fs.readFileSync(status, "utf8"))).toMatchObject({ engine: "node", account: "test@example.com", state: "connected" });
+    expect(fs.existsSync(path.join(state, "profile"))).toBe(false);
+    p.send("shutdown");
+    await until(() => p.exitCode !== null, 5000, "shutdown");
+    expect(p.exitCode).toBe(0);
+  }, 30000);
+
   it("stops at once on the shutdown message of pm2 while it waits for the sign-in", async () => {
     const r = waitingRelay();
     await until(() => r.lines.some((l) => l.includes("waiting for the sign-in to finish")), 15_000, "the waiting line");

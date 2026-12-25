@@ -11,7 +11,7 @@ import { launchBrowser } from "./browser";
 import type { Config } from "./config";
 import type { MailSignIn } from "./mail-sign-in";
 
-// The sign-in of the Rust engine (engine.ts): the browser of the relay, headless on the profile relay:login signed in,
+// Sign-in for the Node and Rust API engines: the browser of the relay, headless on the profile relay:login signed in,
 // asks Microsoft for a code of Teams web, and the code gives the refresh token the engine runs on. A page of the browser
 // and not a request with its cookies: on a computer of an organization the browser adds the Windows sign-in to it, and
 // the cookies alone are refused there (AADSTS50058). The refresh token holds 24 h and its rolls do not extend it.

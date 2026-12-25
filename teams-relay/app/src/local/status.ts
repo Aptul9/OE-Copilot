@@ -16,7 +16,7 @@ export type RelayStatus = {
   account: string;
   // a call rings or is in progress: not the moment to restart the relay
   busy: boolean;
-  engine: "rust" | "browser";
+  engine: "rust" | "browser" | "node";
   pid: number;
   build: string;
   at: string;
@@ -43,7 +43,7 @@ const HEALTH_FRESH_S = 60;
 export type StatusInputs = {
   now: number;
   startedAt: number;
-  engine: "rust" | "browser";
+  engine: RelayStatus["engine"];
   // the health row of relay.db, null when there is none
   health: AgentHealth | null;
   // null without a server joined
@@ -51,6 +51,7 @@ export type StatusInputs = {
   // Rust engine: why Microsoft refused a new sign-in, when the one in use ends (Unix s, 0 without one), why the engine
   // does not stay up
   signInRefused: string;
+  signInHint?: string;
   tokenUntil: number;
   // the network failed the last tries of a new sign-in
   signInFailing: boolean;
@@ -71,7 +72,7 @@ export function stateOf(i: StatusInputs): { state: RelayState; detail: string } 
   }
   if (i.signInFailing && i.tokenUntil <= now) return { state: "offline", detail: "Microsoft sign-in is not reachable" };
   // the Rust engine without a token, or refused one: its relay is signing in again by itself
-  if (h?.teams === "login") return i.engine === "browser" ? { state: "signin", detail: "Teams asks to sign in, in the relay window" } : { state: "connecting", detail: "Signing in to Teams" };
+  if (h?.teams === "login") return i.engine === "browser" ? { state: "signin", detail: i.signInHint ?? "Teams asks to sign in, in the relay window" } : { state: "connecting", detail: "Signing in to Teams" };
   const p = i.server?.problem;
   if (p && i.now - p.since > SERVER_GRACE_MS) return { state: "offline", detail: "The site is not reachable" };
   if (h?.teams === "ok") return { state: "connected", detail: "Teams is connected" };

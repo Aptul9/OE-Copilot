@@ -227,7 +227,7 @@ async function writeHealth(l: Light) {
   l.store.setState(STATE.loginWatch, JSON.stringify(next));
   if (push === "problem") {
     log.warn("SESSION", "light account signed out: alert pushed");
-    await l.notifier.alert("Teams signed out", "Microsoft requires sign-in: open this account's remote desktop and sign in again.");
+    await l.notifier.alert("Teams signed out", l.config.env?.LOCAL_RELAY === "1" ? l.config.alerts.signIn : "Microsoft requires sign-in: open this account's remote desktop and sign in again.");
   } else if (push === "fine") {
     await l.notifier.alert("Teams back", "Signed in again: messages are relayed.");
   }
@@ -316,7 +316,8 @@ export async function runLight(l: Light, signal?: AbortSignal): Promise<void> {
         callsAt = now + 5_000;
         await syncNativeCalls(l, callsWanted());
       }
-      if (now >= renewalAt) {
+      // Local SignIn owns session renewal and closes Chromium after the token exchange.
+      if (now >= renewalAt && l.config.env?.LOCAL_RELAY !== "1") {
         renewalAt = now + 60_000;
         await renewSignIn(l, renewed);
       }

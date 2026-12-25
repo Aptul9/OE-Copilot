@@ -3,9 +3,10 @@
 
 use super::now_s;
 use crate::slotdb::{CALL_LOG_SIZE, HAS_TEAMS_ID, insert_row, open_store, parse_extra};
+use crate::state::key;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// The chats the list keeps (CHAT_LIMIT).
@@ -103,6 +104,35 @@ pub fn merge_chats(visible: &[ChatEntry], stored: &[ChatEntry], replace: bool) -
     rows.into_iter().chain(others).take(CHAT_LIMIT).collect()
 }
 
+/// The id of one browser capture of the light sign-in: opaque, carried by the saved token and by the `meeting_capture` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureId(String);
+
+impl CaptureId {
+    pub fn fresh() -> CaptureId {
+        CaptureId(super::random_uuid())
+    }
+
+    pub fn parse(s: &str) -> Option<CaptureId> {
+        (!s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then(|| CaptureId(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The `meeting_capture` row: a capture that began and has not ended, or one whose token and status were both saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureState {
+    Pending(CaptureId),
+    Ready(CaptureId),
+}
+
+fn capture_row(state: &str, id: &CaptureId) -> String {
+    format!(r#"{{"state":"{state}","id":"{}"}}"#, id.as_str())
+}
+
 pub struct Store {
     c: Connection,
 }
@@ -122,6 +152,47 @@ impl Store {
 
     pub fn set_state(&self, k: &str, v: &str) {
         let _ = self.c.execute("INSERT OR REPLACE INTO state(k, v) VALUES(?, ?)", params![k, v]);
+    }
+
+    /// The capture row: None when there is none, an error when it cannot be read or is not of the shape written here.
+    pub fn meeting_capture(&self) -> crate::web::Res<Option<CaptureState>> {
+        let bad = || crate::web::Error::Internal("meeting capture row unreadable".into());
+        let raw = self.c.query_row("SELECT v FROM state WHERE k=?", [key::MEETING_CAPTURE], |r| r.get::<_, Option<String>>(0)).optional()?;
+        let Some(raw) = raw else { return Ok(None) };
+        let Some(Value::Object(row)) = raw.and_then(|r| serde_json::from_str(&r).ok()) else { return Err(bad()) };
+        let id = row.get("id").and_then(Value::as_str).and_then(CaptureId::parse).ok_or_else(bad)?;
+        match (row.len(), row.get("state").and_then(Value::as_str)) {
+            (2, Some("pending")) => Ok(Some(CaptureState::Pending(id))),
+            (2, Some("ready")) => Ok(Some(CaptureState::Ready(id))),
+            _ => Err(bad()),
+        }
+    }
+
+    /// The capture `id` takes the row, pending, over whatever it held.
+    pub fn begin_meeting_capture(&self, id: &CaptureId) -> crate::web::Res<()> {
+        self.c.execute("INSERT OR REPLACE INTO state(k, v) VALUES(?, ?)", params![key::MEETING_CAPTURE, capture_row("pending", id)])?;
+        Ok(())
+    }
+
+    /// The status row of the capture `id`, written only while the capture row is still its own pending row, in one statement.
+    pub fn set_light_token_status(&self, id: &CaptureId, status: &str) -> crate::web::Res<()> {
+        let n = self.c.execute(
+            "INSERT OR REPLACE INTO state(k, v) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM state WHERE k = ?3 AND v = ?4)",
+            params![key::LIGHT_TOKEN, status, key::MEETING_CAPTURE, capture_row("pending", id)],
+        )?;
+        if n == 1 { Ok(()) } else { Err(crate::web::Error::Internal("meeting capture is not pending".into())) }
+    }
+
+    /// The pending row of `id` becomes ready; no other row is touched.
+    pub fn finish_meeting_capture(&self, id: &CaptureId) -> crate::web::Res<()> {
+        let n = self
+            .c
+            .execute("UPDATE state SET v = ?1 WHERE k = ?2 AND v = ?3", params![capture_row("ready", id), key::MEETING_CAPTURE, capture_row("pending", id)])?;
+        if n == 1 { Ok(()) } else { Err(crate::web::Error::Internal("meeting capture is not pending".into())) }
+    }
+
+    pub fn remove_state(&self, k: &str) {
+        let _ = self.c.execute("DELETE FROM state WHERE k=?", [k]);
     }
 
     pub fn last_notification_ts(&self) -> i64 {
@@ -272,18 +343,44 @@ impl Store {
         self.c.execute("UPDATE commands SET status='unconfirmed' WHERE status='running'", []).unwrap_or(0)
     }
 
-    /// Commands still waiting after `max_age` seconds end as failed.
-    pub fn expire_pending_commands(&self, max_age: i64) -> usize {
-        self.c.execute("UPDATE commands SET status='failed' WHERE status='pending' AND ts < ?", [now_s() - max_age]).unwrap_or(0)
+    /// Commands still waiting after `max_age` seconds end as failed, but for the ones in `held`, which wait for a
+    /// file the agent is moving; the ones this call ended are returned.
+    pub fn expire_pending_commands(&self, max_age: i64, held: &HashSet<i64>) -> Vec<PendingCommand> {
+        let cutoff = now_s() - max_age;
+        let run = || -> rusqlite::Result<Vec<PendingCommand>> {
+            let tx = self.c.unchecked_transaction()?;
+            let mut late: Vec<PendingCommand> = {
+                let mut st = tx.prepare(
+                    "SELECT id, type, COALESCE(arg1, ''), COALESCE(arg2, ''), COALESCE(ts, 0) FROM commands WHERE status='pending' AND ts < ? ORDER BY id",
+                )?;
+                let rows = st.query_map([cutoff], |r| {
+                    Ok(PendingCommand {
+                        id: r.get(0)?,
+                        kind: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        arg1: r.get(2)?,
+                        arg2: r.get(3)?,
+                        ts: r.get(4)?,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            late.retain(|c| {
+                !held.contains(&c.id) && tx.execute("UPDATE commands SET status='failed' WHERE id=? AND status='pending'", [c.id]).unwrap_or(0) == 1
+            });
+            tx.commit()?;
+            Ok(late)
+        };
+        run().unwrap_or_default()
     }
 
     #[cfg(test)]
     pub fn enqueue(&self, kind: &str, arg1: &str, arg2: &str) -> i64 {
-        self.enqueue_at(kind, arg1, arg2, now_s())
+        self.enqueue_at(now_s(), kind, arg1, arg2)
     }
 
+    /// A command queued `ts` seconds after the epoch: one the agent finds waiting for longer than it may.
     #[cfg(test)]
-    pub fn enqueue_at(&self, kind: &str, arg1: &str, arg2: &str, ts: i64) -> i64 {
+    pub fn enqueue_at(&self, ts: i64, kind: &str, arg1: &str, arg2: &str) -> i64 {
         self.c.execute("INSERT INTO commands(ts, type, arg1, arg2, key) VALUES(?,?,?,?,NULL)", params![ts, kind, arg1, arg2]).expect("queued");
         self.c.last_insert_rowid()
     }
@@ -427,6 +524,41 @@ mod tests {
 
     fn chat(name: &str, av: &str, kind: &str) -> ChatEntry {
         ChatEntry { name: name.into(), av: av.into(), kind: kind.into(), presence: "busy".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn reads_the_capture_row_it_wrote_and_refuses_every_other_shape() {
+        let store = Store::open(&temp_dir().join("messages.db")).expect("store");
+        assert_eq!(store.meeting_capture().expect("no row"), None);
+        let id = CaptureId::parse("capture-1").expect("id");
+        store.begin_meeting_capture(&id).expect("begin");
+        assert_eq!(store.meeting_capture().expect("pending"), Some(CaptureState::Pending(id.clone())));
+        store.finish_meeting_capture(&id).expect("finish");
+        assert_eq!(store.meeting_capture().expect("ready"), Some(CaptureState::Ready(id.clone())));
+        let put = |raw: Option<&str>| {
+            store.c.execute("INSERT OR REPLACE INTO state(k, v) VALUES(?, ?)", params![key::MEETING_CAPTURE, raw]).expect("row");
+        };
+        put(Some(r#"{"id":"capture-1","state":"pending"}"#));
+        assert_eq!(store.meeting_capture().expect("any key order"), Some(CaptureState::Pending(id)));
+        for raw in [
+            None,
+            Some(""),
+            Some("not json"),
+            Some("[]"),
+            Some("\"ready\""),
+            Some(r#"{"state":"ready"}"#),
+            Some(r#"{"id":"capture-1"}"#),
+            Some(r#"{"state":"ready","id":"capture-1","extra":1}"#),
+            Some(r#"{"state":"ready","id":"bad id"}"#),
+            Some(r#"{"state":"ready","id":""}"#),
+            Some(r#"{"state":"ready","id":5}"#),
+            Some(r#"{"state":"ready","id":null}"#),
+            Some(r#"{"state":"done","id":"capture-1"}"#),
+            Some(r#"{"state":5,"id":"capture-1"}"#),
+        ] {
+            put(raw);
+            assert!(store.meeting_capture().is_err(), "{raw:?}");
+        }
     }
 
     #[test]

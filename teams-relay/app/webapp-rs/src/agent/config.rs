@@ -199,6 +199,12 @@ mod tests {
     }
 
     #[test]
+    fn the_light_host_config_keeps_the_calling_settings() {
+        let c = load(&env(&[("CALLING_MEDIA", "libwebrtc"), ("CALLING_TURN_PROBE", "0")])).expect("config");
+        assert_eq!((c.env["CALLING_MEDIA"].as_str(), c.env["CALLING_TURN_PROBE"].as_str()), ("libwebrtc", "0"));
+    }
+
+    #[test]
     fn the_files_of_the_slot_and_its_defaults() {
         let c = load(&env(&[
             ("ACCOUNT", "4"),

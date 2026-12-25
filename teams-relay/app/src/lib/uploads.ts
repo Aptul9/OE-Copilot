@@ -32,7 +32,7 @@ export function saveImage(slot: number, data: Buffer): string {
   if (!data.length) throw new HttpError(400, "Missing image");
   if (data.length > MAX_UPLOAD) throw new HttpError(413, "Image larger than 10 MB");
   const ext = imageExt(data);
-  if (!ext) throw new HttpError(415, "Only PNG, JPEG, GIF or WebP images can be sent from here: send other files from Teams");
+  if (!ext) throw new HttpError(415, "Only PNG, JPEG, GIF or WebP images can be sent inline: send other files as files");
   const dir = uploadsDir(slot);
   fs.mkdirSync(dir, { recursive: true });
   const now = Date.now();

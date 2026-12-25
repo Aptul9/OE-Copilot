@@ -3,7 +3,8 @@
 //!                                     test-call service, or to that person
 //!   teamsrelay-calling --mode=serve   the calls of the account of HOST_STATE/discovery.json, on the IPC channel of
 //!                                     the light host (NODE_CHANNEL_FD), until SIGTERM or 45 idle minutes
-//!   teamsrelay-calling --check                                       the codecs load, then exits
+//!   teamsrelay-calling --check [--panic-probe]                       the codecs load, CALLING_MEDIA resolves and, with
+//!                                     the probe, a caught panic shows the binary unwinds; then exits (2: bad setting)
 
 use teamsrelay_web::calling;
 
@@ -13,9 +14,9 @@ fn arg(name: &str) -> Option<String> {
 
 fn main() {
     if std::env::args().any(|a| a == "--check") {
-        let ok = calling::codec::OpusCodec::new().is_ok() && calling::codec::Codec::of("G722").is_some();
-        println!("{}", serde_json::json!({ "calling": "check", "ok": ok }));
-        std::process::exit(if ok { 0 } else { 1 });
+        let (report, code) = calling::check(std::env::args().any(|a| a == "--panic-probe"));
+        println!("{report}");
+        std::process::exit(code);
     }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
     let code = rt.block_on(async {

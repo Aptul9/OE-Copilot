@@ -34,6 +34,9 @@ pub mod uploads;
 pub mod web;
 pub mod zod;
 
+#[cfg(test)]
+mod e2e;
+
 /// The tests that set the process environment (APP_DB, TZ, UI_DIR) take this, one at a time: the tests of one binary
 /// run on parallel threads of one process.
 #[cfg(test)]

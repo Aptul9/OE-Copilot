@@ -2,13 +2,14 @@
 //! codec the far end prefers among those it answered with, through the media relays of Teams. The microphone is pulled
 //! every 20 ms, what comes back is decoded to 48 kHz mono for the speaker.
 
-use super::codec::{Codec, FRAME_20};
-use super::sdp;
-use super::{Fail, R};
+use super::{Counters, IceServer, LinkState, Microphone};
+use crate::calling::codec::{Codec, FRAME_20};
+use crate::calling::sdp;
+use crate::calling::{Fail, R};
 use async_trait::async_trait;
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 use webrtc::api::APIBuilder;
@@ -108,25 +109,12 @@ impl TrackLocal for AnyAudioTrack {
     }
 }
 
-/// 20 ms of the microphone, 48 kHz mono, asked for each frame sent.
-pub type Microphone = Box<dyn FnMut() -> Vec<i16> + Send>;
-
-/// Statistics of the audio of a call.
-#[derive(Debug, Default)]
-pub struct Counters {
-    pub sent: AtomicU64,
-    pub received: AtomicU64,
-    /// received with a payload type the far end did not name
-    pub undecoded: AtomicU64,
-    pub decoded_samples: AtomicU64,
-}
-
 pub struct Media {
     pc: Arc<RTCPeerConnection>,
     track: Arc<AnyAudioTrack>,
     ssrc: u32,
-    pub muted: Arc<AtomicBool>,
-    pub counters: Arc<Counters>,
+    muted: Arc<AtomicBool>,
+    counters: Arc<Counters>,
     state: Arc<std::sync::Mutex<RTCPeerConnectionState>>,
     speaker: mpsc::UnboundedSender<Vec<i16>>,
     names: Arc<Mutex<std::collections::HashMap<u8, String>>>,
@@ -134,7 +122,8 @@ pub struct Media {
 
 impl Media {
     /// A peer connection through the relays of `ice` (TURN of Teams); what is decoded goes to `speaker`.
-    pub async fn new(ice: Vec<RTCIceServer>, speaker: mpsc::UnboundedSender<Vec<i16>>) -> R<Media> {
+    pub async fn new(ice: Vec<IceServer>, speaker: mpsc::UnboundedSender<Vec<i16>>, muted: Arc<AtomicBool>, counters: Arc<Counters>) -> R<Media> {
+        let ice = ice.into_iter().map(|s| RTCIceServer { urls: s.urls, username: s.username, credential: s.credential }).collect();
         let mut m = MediaEngine::default();
         for (pt, name, clock, channels, fmtp) in OFFERED {
             let p = RTCRtpCodecParameters { capability: capability(name, clock, channels, fmtp), payload_type: pt, ..Default::default() };
@@ -180,7 +169,6 @@ impl Media {
             }
             Box::pin(async {})
         }));
-        let counters = Arc::new(Counters::default());
         let names: Arc<Mutex<std::collections::HashMap<u8, String>>> = Arc::default();
         let (c, sp, nm) = (counters.clone(), speaker.clone(), names.clone());
         pc.on_track(Box::new(move |remote, _, _| {
@@ -213,11 +201,18 @@ impl Media {
                 });
             })
         }));
-        Ok(Media { pc, track, ssrc, muted: Arc::default(), counters, state, speaker, names })
+        Ok(Media { pc, track, ssrc, muted, counters, state, speaker, names })
     }
 
-    pub fn state(&self) -> RTCPeerConnectionState {
-        self.state.lock().map(|s| *s).unwrap_or(RTCPeerConnectionState::Unspecified)
+    pub fn state(&self) -> LinkState {
+        match self.state.lock().map(|s| *s).unwrap_or(RTCPeerConnectionState::Unspecified) {
+            RTCPeerConnectionState::Connecting => LinkState::Connecting,
+            RTCPeerConnectionState::Connected => LinkState::Connected,
+            RTCPeerConnectionState::Disconnected => LinkState::Disconnected,
+            RTCPeerConnectionState::Failed => LinkState::Failed,
+            RTCPeerConnectionState::Closed => LinkState::Closed,
+            RTCPeerConnectionState::New | RTCPeerConnectionState::Unspecified => LinkState::New,
+        }
     }
 
     /// The candidate pair ICE carries the call on, once it has one.
@@ -382,14 +377,4 @@ fn rand_u32() -> u32 {
 
 fn rand_u16() -> u16 {
     rand_u32() as u16
-}
-
-/// The ICE servers of Teams: its TURN relay (over UDP the server the gateway sends allocations to, over TCP the fqdn
-/// of the ECS settings) with the credentials of the relay token service.
-pub fn relay_servers(r: &super::signaling::Relay) -> Vec<RTCIceServer> {
-    vec![RTCIceServer {
-        urls: vec![format!("turn:{}:{}?transport=udp", r.udp_host, r.udp), format!("turn:{}:{}?transport=tcp", r.fqdn, r.tcp)],
-        username: r.username.clone(),
-        credential: r.credential.clone(),
-    }]
 }

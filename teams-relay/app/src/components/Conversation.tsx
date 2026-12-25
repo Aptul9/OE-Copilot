@@ -8,9 +8,10 @@ import {
   CopyIcon,
   DownloadIcon,
   FileTextIcon,
-  ImagePlusIcon,
+  FileUpIcon,
   MessageSquareDashedIcon,
   MoreHorizontalIcon,
+  PaperclipIcon,
   PencilIcon,
   PhoneIcon,
   RefreshCwIcon,
@@ -48,7 +49,26 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { Kbd } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { capped, errorText, followCmd, IMAGE_ACCEPT, imageProblem, mediaUrl, omit, post, reasonText, runCmd, sendImage, type Chat, type Message, type OpenStatus } from "@/lib/client";
+import {
+  capped,
+  errorText,
+  fileProblem,
+  fileReasonText,
+  followCmd,
+  imageProblem,
+  isImageFile,
+  mediaUrl,
+  omit,
+  post,
+  reasonText,
+  runCmd,
+  sendFile,
+  sendImage,
+  sizeLabel,
+  type Chat,
+  type Message,
+  type OpenStatus,
+} from "@/lib/client";
 import { REACTION_EMOJI } from "@/shared/slot-db/rows";
 import { useInUse } from "@/lib/in-use";
 import { insertMention, matchPeople, mentionQuery, shownText } from "@/lib/mentions";
@@ -99,6 +119,14 @@ const onHoverChange = (cb: () => void) => {
   return () => mq.removeEventListener("change", cb);
 };
 
+function FileProgress({ percent }: { percent: number }) {
+  return (
+    <span role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100} className="mt-1 block h-1 w-full min-w-32 overflow-hidden rounded-full bg-current/25">
+      <span className="block h-full rounded-full bg-current transition-[width] motion-reduce:transition-none" style={{ width: `${percent}%` }} />
+    </span>
+  );
+}
+
 export function Conversation({
   acc,
   chat,
@@ -113,6 +141,7 @@ export function Conversation({
   onBack,
   onCall,
   callHost,
+  headerJoin,
 }: {
   acc: number;
   chat: string;
@@ -135,6 +164,8 @@ export function Conversation({
   onCall?: () => void;
   // the computer whose Teams window carries the sound of a call from this account, when it is not this app
   callHost?: string;
+  // the button that joins the meeting of this chat, with its confirmation, given only while the app can join it
+  headerJoin?: React.ReactNode;
 }) {
   const [text, setText] = useState("");
   const [askCall, setAskCall] = useState(false);
@@ -147,7 +178,7 @@ export function Conversation({
   const [sheetFor, setSheetFor] = useState<string | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const touch = useSyncExternalStore(onHoverChange, () => window.matchMedia(NO_HOVER).matches, () => false);
-  const [downloads, setDownloads] = useState<Record<string, "busy" | "failed">>({});
+  const [downloads, setDownloads] = useState<Record<string, { percent?: number; failed?: string }>>({});
   const [restoring, setRestoring] = useState<Record<string, boolean>>({});
   const { refreshing, refresh } = useResync(acc);
   const [now, setNow] = useState(() => Date.now());
@@ -158,6 +189,11 @@ export function Conversation({
   // image pasted or attached for the next message, shown above the box; images on their way to Teams
   const [image, setImage] = useState<{ file: File; url: string } | null>(null);
   const [imagesPending, setImagesPending] = useState<{ url: string; text: string; ts: number }[]>([]);
+  // any other file picked for the next message, with the chat and account it was picked in; files on their way to Teams
+  const [attached, setAttached] = useState<{ file: File; chat: string; acc: number } | null>(null);
+  const [dropping, setDropping] = useState(false);
+  const [filesPending, setFilesPending] = useState<{ id: number; name: string; size: number; percent: number }[]>([]);
+  const filesSent = useRef(0);
   // @: people of the chat (null until the first @), those tagged in the text, the @ being typed and the entry
   // highlighted in its list
   const [members, setMembers] = useState<string[] | null>(null);
@@ -170,6 +206,7 @@ export function Conversation({
   const messages = rows ?? [];
   const realMine = messages.filter((m) => m.mine).map((m) => (m.text || "").trim());
   const shownPending = pending.filter((p) => !realMine.includes(p.text.trim()));
+  const staged = attached?.chat === chat && attached.acc === acc ? attached.file : null;
 
   const copy = useCallback((rows: Message[]) => {
     void copyMessages(chat, rows, acc, ownName).then(() => toast.success("Copied"), (error: unknown) => {
@@ -280,7 +317,7 @@ export function Conversation({
   useLayoutEffect(() => {
     const box = boxRef.current;
     if (box && atBottom.current) box.scrollTop = box.scrollHeight;
-  }, [rows, pending, imagesPending]);
+  }, [rows, pending, imagesPending, filesPending]);
 
   // the preview address lives as long as the image stays in the box
   useEffect(() => () => void (image && URL.revokeObjectURL(image.url)), [image]);
@@ -356,11 +393,11 @@ export function Conversation({
 
   // attachments live on SharePoint: the agent downloads them with the Teams session, then the browser saves them
   async function getFile(url: string, name: string) {
-    if (downloads[url] === "busy") return;
-    setDownloads((s) => ({ ...s, [url]: "busy" }));
-    const r = await runCmd("/api/download", { url, name }, acc);
+    if (downloads[url] && !downloads[url].failed) return;
+    setDownloads((s) => ({ ...s, [url]: {} }));
+    const r = await runCmd("/api/download", { url, name }, acc, undefined, undefined, (percent) => setDownloads((s) => ({ ...s, [url]: { percent } })));
     if (r.status !== "done" || !r.result?.f) {
-      setDownloads((s) => ({ ...s, [url]: "failed" }));
+      setDownloads((s) => ({ ...s, [url]: { failed: r.result?.error || r.detail || "Cannot be downloaded here: open it in Teams" } }));
       return;
     }
     setDownloads((s) => omit(s, url));
@@ -383,8 +420,39 @@ export function Conversation({
       toast.error("Images go in a new message, not in a reply or an edit");
       return;
     }
+    setAttached(null);
     setImage({ file: f, url: URL.createObjectURL(f) });
     requestAnimationFrame(() => taRef.current?.focus());
+  }
+
+  // an image keeps the image flow, anything else waits above the box as a file; one thing at a time
+  function pickFile(f: File | undefined) {
+    if (!f) return;
+    if (isImageFile(f)) {
+      pickImage(f);
+      return;
+    }
+    const problem = fileProblem(f);
+    if (problem) {
+      toast.error(problem);
+      return;
+    }
+    if (reply || editMid) {
+      toast.error("Files go in a new message, not in a reply or an edit");
+      return;
+    }
+    setImage(null);
+    setAttached({ file: f, chat, acc });
+    requestAnimationFrame(() => taRef.current?.focus());
+  }
+
+  // the text of the box goes with the file as its caption; the chat and account are the ones it was picked in
+  async function sendPickedFile(f: File, t: string) {
+    const id = ++filesSent.current;
+    setFilesPending((p) => [...p, { id, name: f.name, size: f.size, percent: 0 }]);
+    const r = await sendFile(chat, f, t, acc, (percent) => setFilesPending((p) => p.map((x) => (x.id === id ? { ...x, percent } : x))));
+    setFilesPending((p) => p.filter((x) => x.id !== id));
+    if (r.status !== "done") toast.error(r.detail || fileReasonText(r.result));
   }
 
   // the text of the box goes with the image as its caption
@@ -450,7 +518,8 @@ export function Conversation({
   async function send() {
     const t = text.trim();
     const img = !reply && !editMid ? image : null;
-    if (!t && !img) return;
+    const doc = !reply && !editMid ? staged : null;
+    if (!t && !img && !doc) return;
     setText("");
     const tagged = mentions.filter((n) => t.includes(`@${n}`));
     setMentions([]);
@@ -460,6 +529,11 @@ export function Conversation({
     if (img) {
       setImage(null);
       await sendPicked(img.file, t);
+      return;
+    }
+    if (doc) {
+      setAttached(null);
+      await sendPickedFile(doc, t);
       return;
     }
     if (reply) {
@@ -488,7 +562,7 @@ export function Conversation({
   }
 
   const people = picker && members ? matchPeople(members, picker.query) : [];
-  const nothing = !messages.length && !shownPending.length && !imagesPending.length;
+  const nothing = !messages.length && !shownPending.length && !imagesPending.length && !filesPending.length;
   const loading = (rows === null && openState !== "failed") || (openState === "opening" && nothing);
   // Teams shows author, picture and time only on the first of consecutive messages of the same person, and again after
   // a pause or on another day, under the divider of that day
@@ -601,14 +675,33 @@ export function Conversation({
                     );
                   })}
                   {pe ? <span className="opacity-70">{pe}</span> : m.html ? <div className="msg-html" dangerouslySetInnerHTML={{ __html: safeHtml(m.html) }} /> : m.text}
-                  {files.map((f) => {
+                  {files.map((f, i) => {
+                    // a file just sent shows its name before Teams gives its link: nothing to download yet
+                    if (!f.url) {
+                      return (
+                        <div
+                          key={`${i}:${f.name}`}
+                          className={cn(
+                            "my-1 flex w-full min-w-56 items-center gap-3 rounded-xl border px-3 py-2 text-left whitespace-normal",
+                            mine ? "border-white/25 bg-white/10" : "bg-background/60",
+                          )}
+                        >
+                          <FileTextIcon className="size-5 shrink-0 opacity-80" />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-sm font-medium">{f.name}</span>
+                            <span className="block text-xs opacity-75">Open it in Teams to download</span>
+                          </span>
+                        </div>
+                      );
+                    }
                     const st = downloads[f.url];
+                    const busy = !!st && !st.failed;
                     return (
                       <button
                         key={f.url}
                         type="button"
                         onClick={() => void getFile(f.url, f.name)}
-                        disabled={st === "busy"}
+                        disabled={busy}
                         className={cn(
                           "my-1 flex w-full min-w-56 items-center gap-3 rounded-xl border px-3 py-2 text-left whitespace-normal transition-colors",
                           mine ? "border-white/25 bg-white/10 hover:bg-white/20" : "bg-background/60 hover:bg-accent",
@@ -617,11 +710,12 @@ export function Conversation({
                         <FileTextIcon className="size-5 shrink-0 opacity-80" />
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-sm font-medium">{f.name}</span>
-                          <span className={cn("block text-xs opacity-75", st === "failed" && "text-destructive opacity-100")}>
-                            {st === "busy" ? "Downloading…" : st === "failed" ? "Cannot be downloaded here: open it in Teams" : "Download"}
+                          <span className={cn("block text-xs opacity-75", st?.failed && "text-destructive opacity-100")}>
+                            {st?.failed ?? (!busy ? "Download" : st.percent === undefined ? "Downloading…" : `Downloading ${st.percent}%`)}
                           </span>
+                          {st?.percent !== undefined && <FileProgress percent={st.percent} />}
                         </span>
-                        {st === "busy" ? <Spinner className="shrink-0" /> : <DownloadIcon className="size-4 shrink-0 opacity-80" />}
+                        {busy ? <Spinner className="shrink-0" /> : <DownloadIcon className="size-4 shrink-0 opacity-80" />}
                       </button>
                     );
                   })}
@@ -744,21 +838,37 @@ export function Conversation({
   });
 
   return (
-    // a file dropped on the chat: an image goes above the box, anything else gets the reason it cannot go (without
-    // this the browser would open the file in place of the app)
+    // a file dropped on the chat goes above the box, one at a time (without this the browser would open the file in
+    // place of the app)
     <div
-      className="flex h-full min-h-0 flex-1 flex-col bg-background"
+      className="relative flex h-full min-h-0 flex-1 flex-col bg-background"
       onDragOver={(e) => {
-        if (e.dataTransfer.types.includes("Files")) e.preventDefault();
+        if (!e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        setDropping(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
       }}
       onDrop={(e) => {
-        const f = e.dataTransfer.files[0];
-        if (!f) return;
+        setDropping(false);
+        const dropped = e.dataTransfer.files;
+        if (!dropped[0]) return;
         e.preventDefault();
         if (locked) toast.error(lockedText);
-        else pickImage(f);
+        else if (dropped.length > 1) toast.error("One file at a time: drop each file on its own");
+        else pickFile(dropped[0]);
       }}
     >
+      {dropping && (
+        <div className="pointer-events-none absolute inset-0 z-30 bg-background/85 p-4 backdrop-blur-sm">
+          <div className="flex h-full flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed border-primary text-center text-primary">
+            <FileUpIcon className="size-12" />
+            <span className="text-lg font-medium">{locked ? lockedText : "Drop the file here"}</span>
+            {!locked && <span className="max-w-[80%] truncate text-sm text-muted-foreground">to send it to {chat}</span>}
+          </div>
+        </div>
+      )}
       <header className="flex h-14 shrink-0 items-center gap-2 border-b bg-background/95 px-2 backdrop-blur md:px-4 max-md:h-[calc(3.5rem+env(safe-area-inset-top))] max-md:pt-[env(safe-area-inset-top)]">
         <Button
           variant="ghost"
@@ -780,6 +890,7 @@ export function Conversation({
           <h2 className="truncate text-[0.9375rem] font-semibold">{chat}</h2>
           {entry?.muted ? <p className="text-xs text-muted-foreground">Muted in Teams</p> : null}
         </div>
+        {headerJoin}
         {onCall && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -908,6 +1019,22 @@ export function Conversation({
                   </div>
                 </div>
               ))}
+              {filesPending.map((p) => (
+                <div key={p.id} className="mt-1 flex flex-col items-end">
+                  <div className="flex max-w-[min(36rem,82%)] min-w-0 items-center gap-3 rounded-2xl rounded-r-md bg-bubble-mine px-3.5 py-2 text-bubble-mine-foreground opacity-70">
+                    <FileTextIcon className="size-5 shrink-0" />
+                    <span className="min-w-0">
+                      <span className="block truncate text-sm font-medium">{p.name}</span>
+                      <span className="block text-xs">{sizeLabel(p.size)}</span>
+                      <FileProgress percent={p.percent} />
+                    </span>
+                  </div>
+                  <div className="mt-1 mr-1 flex items-center gap-1.5 text-[0.6875rem] text-muted-foreground">
+                    <Spinner className="size-3" />
+                    Sending… {p.percent}%
+                  </div>
+                </div>
+              ))}
             </>
           )}
         </div>
@@ -967,6 +1094,29 @@ export function Conversation({
               </Button>
             </div>
           )}
+          {staged && (
+            <div role="group" aria-label="File to send" className="mb-2 flex w-fit max-w-full items-center gap-2 rounded-xl border bg-muted/60 py-1 pr-1 pl-3 md:max-w-sm">
+              <FileTextIcon className="size-5 shrink-0 text-muted-foreground" />
+              <div className="min-w-0">
+                <div className="truncate text-sm font-medium" title={staged.name}>
+                  {staged.name}
+                </div>
+                <div className="text-xs text-muted-foreground">{sizeLabel(staged.size)}</div>
+              </div>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="shrink-0"
+                onClick={() => {
+                  setAttached(null);
+                  taRef.current?.focus();
+                }}
+                aria-label="Remove file"
+              >
+                <XIcon />
+              </Button>
+            </div>
+          )}
           <div className="flex items-end gap-1 rounded-2xl border bg-card py-1.5 pr-1.5 pl-1.5 shadow-xs transition-shadow focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30">
             <Tooltip>
               <TooltipTrigger asChild>
@@ -976,20 +1126,19 @@ export function Conversation({
                   className="size-9 shrink-0 rounded-xl text-muted-foreground"
                   onClick={() => fileRef.current?.click()}
                   disabled={locked || !!reply || !!editMid}
-                  aria-label="Attach an image"
+                  aria-label="Attach a file"
                 >
-                  <ImagePlusIcon />
+                  <PaperclipIcon />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Attach an image, or paste one in the box</TooltipContent>
+              <TooltipContent>Attach a file, or paste or drop one</TooltipContent>
             </Tooltip>
             <input
               ref={fileRef}
               type="file"
-              accept={IMAGE_ACCEPT}
               hidden
               onChange={(e) => {
-                pickImage(e.target.files?.[0]);
+                pickFile(e.target.files?.[0]);
                 e.target.value = "";
               }}
             />
@@ -1030,11 +1179,11 @@ export function Conversation({
                 if (e.key === "Escape" && (reply || editMid)) cancelCompose();
               }}
               onPaste={(e) => {
-                // a pasted file: an image goes above the box, anything else gets the reason it cannot go
+                // a pasted file goes above the box, the one in the first place when there are several
                 const f = e.clipboardData.files[0];
                 if (!f) return;
                 e.preventDefault();
-                pickImage(f);
+                pickFile(f);
               }}
               className="max-h-40 min-h-9 flex-1 resize-none bg-transparent py-1.5 text-base leading-6 outline-none placeholder:text-muted-foreground md:text-sm"
             />
@@ -1042,7 +1191,7 @@ export function Conversation({
               size="icon"
               className="size-9 shrink-0 rounded-xl"
               onClick={() => void send()}
-              disabled={locked || (!text.trim() && !(image && !reply && !editMid))}
+              disabled={locked || (!text.trim() && !((image || staged) && !reply && !editMid))}
               aria-label={editMid ? "Save edit" : "Send"}
             >
               {editMid ? <CheckIcon /> : <SendHorizontalIcon />}

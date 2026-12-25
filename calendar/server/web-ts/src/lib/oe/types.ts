@@ -135,6 +135,8 @@ export type Personalizzazione = {
     sigle?: Record<string, string>;
     calendari_secondari?: string[];
     calendari_senza_teams?: string[];
+    /** L'indirizzo di TeamsRelay, per "Partecipa da TeamsRelay"; senza, il pulsante non c'è. */
+    teamsrelay?: string;
   };
   estensioni?: string[];
 };

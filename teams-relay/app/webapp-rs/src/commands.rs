@@ -1,6 +1,7 @@
 //! Commands for the agent of an account (src/lib/commands.ts, src/shared/command-input.ts, src/lib/mentions.ts):
 //! rows in data/N/messages.db, refused while nothing would run them.
 
+use crate::agent::files::Reason;
 use crate::appdb;
 use crate::slotdb::with_slot;
 use crate::state::key;
@@ -8,8 +9,16 @@ use crate::web::{Res, err};
 use serde_json::{Map, Value, json};
 
 pub const REACTIONS: [&str; 6] = ["like", "heart", "laugh", "surprised", "cry", "angry"];
-/// Commands a light account cannot run: they need the Teams page or its calls.
-const LIGHT_UNSUPPORTED: [&str; 5] = ["download", "call", "answer", "hangup", "mute"];
+
+/// Commands that need the Teams page or its calls: on a light account they run only while its worker is up.
+pub fn needs_worker(kind: &str) -> bool {
+    matches!(kind, "call" | "answer" | "hangup" | "mute" | "join" | "joinlink")
+}
+
+/// A join has no page to run in: the browser run of a light account (refreshing) is no exemption for it.
+fn is_join(kind: &str) -> bool {
+    matches!(kind, "join" | "joinlink")
+}
 
 /// Why the account takes no command, None when it takes them.
 pub fn idle_reason(slot: i64) -> Res<Option<String>> {
@@ -30,18 +39,38 @@ pub fn idle_reason(slot: i64) -> Res<Option<String>> {
     Ok(None)
 }
 
+/// Why the account cannot send files, None when it can: files go out of the light agent of an account with a sign-in of
+/// its own.
+pub fn files_refusal(slot: &appdb::Slot) -> Option<Reason> {
+    if !slot.shared_account.is_empty() {
+        Some(Reason::SharedAccount)
+    } else if slot.light == 0 || slot.relay != 0 {
+        Some(Reason::NoLight)
+    } else {
+        None
+    }
+}
+
 fn takes_commands(slot: i64, kind: &str) -> Res<()> {
+    let s = appdb::slot_row(slot)?;
+    if kind == "sendfile"
+        && let Some(why) = s.as_ref().map_or(Some(Reason::NoLight), files_refusal)
+    {
+        return Err(err(409, why.sentence()));
+    }
     if let Some(why) = idle_reason(slot)? {
         return Err(err(409, why));
     }
-    let s = appdb::slot_row(slot)?;
     if let Some(s) = s
-        && s.light != 0
-        && s.refreshing == 0
-        && LIGHT_UNSUPPORTED.contains(&kind)
-        && (kind == "download" || !with_slot(slot, |r| Ok(r.state(key::CALL_AUDIO, json!(0)) == json!(1)))?)
     {
-        return Err(err(409, "This Teams account runs without a browser: calls and downloads need Always on in Settings"));
+        let light = s.light != 0 && s.refreshing == 0;
+        // a light account downloads with its own sign-in, which a shared one has not
+        if light && kind == "download" && !s.shared_account.is_empty() {
+            return Err(err(409, "A shared account cannot download files."));
+        }
+        if needs_worker(kind) && (is_join(kind) || light) && (s.light == 0 || !with_slot(slot, |r| Ok(r.state(key::CALL_AUDIO, json!(0)) == json!(1)))?) {
+            return Err(err(409, if is_join(kind) { "This account cannot join meetings." } else { "This Teams account runs without a browser: calls need Always on in Settings" }));
+        }
     }
     Ok(())
 }
@@ -208,6 +237,144 @@ mod tests {
         assert_eq!(mention_parts("mail anna@Anna.it", &names), vec![json!({"text": "mail anna@Anna.it"})]);
         assert_eq!(mention_parts("@Annabel", &names), vec![json!({"text": "@Annabel"})]);
         assert_eq!(mention_parts("x", &[]), vec![json!({"text": "x"})]);
+    }
+
+    /// The status and text of a refused command.
+    fn refused(r: Res<i64>) -> Option<(u16, String)> {
+        match r {
+            Err(crate::web::Error::Http(status, text, _)) => Some((status, text)),
+            Err(e) => panic!("not a refusal: {e}"),
+            Ok(_) => None,
+        }
+    }
+
+    fn slot(light: i64, relay: i64, shared: &str) -> appdb::Slot {
+        appdb::Slot {
+            slot: 3,
+            owner_id: "u1".into(),
+            added: 0,
+            stopped: 0,
+            started: 0,
+            check_every: 0,
+            check_due: 0,
+            checked: 0,
+            check_result: String::new(),
+            checking: 0,
+            relay,
+            browser_off: 0,
+            light,
+            refreshing: 0,
+            refreshed: 0,
+            refresh_result: String::new(),
+            calls: 1,
+            notify_mobile: 1,
+            notify_desktop: 1,
+            shared_account: shared.into(),
+            shared_region: String::new(),
+            refresh_failures: 0,
+        }
+    }
+
+    #[test]
+    fn a_join_is_a_call_command_a_light_account_runs_only_while_its_worker_is_up_with_no_refreshing_exemption_and_the_read_is_not() {
+        use crate::accounts::tests::{joinable_slot, sql, state, world};
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let w = world("commands");
+        use crate::agent::commands::LIGHT_UNSUPPORTED;
+        // the agent refuses the same kinds on a light account that the web app queues only for a worker
+        assert!(LIGHT_UNSUPPORTED.iter().all(|k| needs_worker(k)));
+        for kind in ["join", "joinlink", "call", "answer", "hangup", "mute"] {
+            assert!(needs_worker(kind), "{kind}");
+            assert!(LIGHT_UNSUPPORTED.contains(&kind), "{kind}");
+        }
+        for kind in ["meeting", "open", "send", "reply", "edit", "delete", "undodelete", "react", "resync", "recheck", "sendimage", "download"] {
+            assert!(!needs_worker(kind), "{kind}");
+        }
+        let n = joinable_slot(&w.user);
+        let cannot = Some((409, "This account cannot join meetings.".to_string()));
+        let no_browser = Some((409, "This Teams account runs without a browser: calls need Always on in Settings".to_string()));
+
+        // the worker is up: the joins and the read are taken
+        for kind in ["join", "joinlink", "meeting", "call"] {
+            assert_eq!(refused(queue(n, kind, "Weekly sync", "")), None, "{kind}");
+        }
+        // the worker is down: a join is refused like a call, the read is not a call command
+        state(n, key::CALL_AUDIO, "0");
+        for kind in ["join", "joinlink"] {
+            assert_eq!(refused(queue(n, kind, "Weekly sync", "")), cannot, "{kind}");
+        }
+        assert_eq!(refused(queue(n, "call", "Anna", "")), no_browser);
+        assert_eq!(refused(queue(n, "download", "Anna", "")), None, "a light account downloads by itself");
+        assert_eq!(refused(queue(n, "meeting", "Weekly sync", "")), None);
+        assert_eq!(refused(queue_once(n, "meeting", "Weekly sync", "")), None);
+
+        // a browser run on a light account (refreshing) is the exemption of the old kinds, and no join has it
+        sql(&format!("UPDATE teams_accounts SET refreshing = 1 WHERE slot = {n}"));
+        for kind in ["call", "answer", "hangup", "mute"] {
+            assert_eq!(refused(queue(n, kind, "Anna", "")), None, "{kind} keeps its exemption");
+        }
+        for kind in ["join", "joinlink"] {
+            assert_eq!(refused(queue(n, kind, "Weekly sync", "")), cannot, "{kind} has none");
+        }
+        assert_eq!(refused(queue(n, "meeting", "Weekly sync", "")), None);
+        state(n, key::CALL_AUDIO, "1");
+        assert_eq!(refused(queue(n, "join", "Weekly sync", "")), None, "the worker is up");
+
+        // an account with a browser has no worker to join with
+        sql(&format!("UPDATE teams_accounts SET light = 0, refreshing = 0 WHERE slot = {n}"));
+        for kind in ["join", "joinlink"] {
+            assert_eq!(refused(queue(n, kind, "Weekly sync", "")), cannot, "{kind}");
+        }
+        assert_eq!(refused(queue(n, "call", "Anna", "")), None, "the browser runs calls itself");
+
+        // an account that takes no command at all says why, before anything else
+        sql(&format!("UPDATE teams_accounts SET light = 1, stopped = 1 WHERE slot = {n}"));
+        assert_eq!(refused(queue(n, "join", "Weekly sync", "")), Some((409, "This Teams account is stopped: start it from its page or from Settings".to_string())));
+    }
+
+    #[test]
+    fn files_are_refused_to_what_has_no_light_sign_in_of_its_own() {
+        assert_eq!(files_refusal(&slot(0, 0, "")), Some(Reason::NoLight));
+        assert_eq!(files_refusal(&slot(1, 1, "")), Some(Reason::NoLight));
+        assert_eq!(files_refusal(&slot(0, 1, "")), Some(Reason::NoLight));
+        assert_eq!(files_refusal(&slot(1, 0, "calendar@contoso.example")), Some(Reason::SharedAccount));
+        assert_eq!(files_refusal(&slot(1, 0, "")), None);
+    }
+
+    #[test]
+    fn sendfile_is_taken_by_a_light_slot_only_and_refused_with_the_sentence_of_its_reason() {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let saved = std::env::var_os("APP_DB");
+        let dir = crate::agent::testing::temp_dir();
+        // SAFETY: the tests that set the environment hold TEST_ENV
+        unsafe { std::env::set_var("APP_DB", dir.join("app.db")) };
+        appdb::with(appdb::migrate).expect("migrated");
+        appdb::with(crate::auth::rows::migrate).expect("auth tables");
+        let owner = crate::auth::rows::create_user("owner@contoso.example", "Test User", "user", 1).expect("user").id;
+        let claim = || appdb::claim_slot(&owner, None).expect("slot");
+        let (browser, relay, shared, light) = (claim(), claim(), claim(), claim());
+        appdb::set_relay_token(relay, "digest").expect("relay");
+        appdb::bind_shared(shared, "calendar@contoso.example", "emea").expect("shared");
+        appdb::set_light(light, true).expect("light");
+        let refusal = |slot: i64| takes_commands(slot, "sendfile").expect_err("refused").to_string();
+        assert_eq!(refusal(browser), format!("409 {}", Reason::NoLight.sentence()));
+        assert_eq!(refusal(relay), format!("409 {}", Reason::NoLight.sentence()));
+        assert_eq!(refusal(shared), format!("409 {}", Reason::SharedAccount.sentence()));
+        assert!(takes_commands(light, "sendfile").is_ok());
+        assert_eq!(refusal(999), format!("409 {}", Reason::NoLight.sentence()));
+        // the other commands keep their own rules
+        assert!(takes_commands(browser, "send").is_ok());
+        // a download goes to the browser or, without one, to the light agent: never to a shared account
+        appdb::set_light(shared, true).expect("light");
+        assert!(takes_commands(light, "download").is_ok());
+        assert!(takes_commands(browser, "download").is_ok());
+        assert_eq!(takes_commands(shared, "download").expect_err("refused").to_string(), "409 A shared account cannot download files.");
+        match saved {
+            // SAFETY: as above
+            Some(v) => unsafe { std::env::set_var("APP_DB", v) },
+            // SAFETY: as above
+            None => unsafe { std::env::remove_var("APP_DB") },
+        }
     }
 
     #[test]

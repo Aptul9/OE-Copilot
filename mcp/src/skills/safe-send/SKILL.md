@@ -52,5 +52,6 @@ The server checks the sent message itself. **`confirmed` is final: do not list S
 Body and files:
 - Text that looks like HTML is sent as HTML, anything else as plain text.
 - `files` takes up to five `{name, mime_type, data}` with `data` in base64. Gmail and Slack refuse more than 5 MB. The bytes pass through the conversation, so attach only small files.
+- A Teams file goes through the OneDrive of the account, with nothing to set up, and is shared read-only only with the people in the chat at that moment: a member added later cannot open it. A single PNG, JPEG, GIF or WebP image goes inline instead. `NOT_SENT` is a refusal and says what to fix (`no-grant`: Microsoft gave the account no file access).
 
 `email_manage` with `action: "delete"` moves a message to Deleted Items or Trash; nothing here erases mail for good.

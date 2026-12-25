@@ -3,13 +3,15 @@
 //! remembers between calls (the last message of each chat, the messages just sent) is in ChatSvc, one per slot.
 
 use super::api::TeamsAuth;
-use super::http::{Http, json, json_or_empty, send, text};
+use super::files::drive::Uploaded;
+use super::http::{Http, Response, json, json_or_empty, send, text};
 use super::store::SavedMessage;
 use super::{Fail, R, cut, js_trim, now_ms, warn};
 use regex::{Captures, Regex};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0";
 const AMS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SkypeSpaces/1410/0.0.0.0";
@@ -167,6 +169,18 @@ pub fn extra_of(m: &Map<String, Value>) -> Option<Map<String, Value>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The two places of a conversation that hold properties, as one object: the thread properties win over the
+/// properties. Nothing else of the body is kept.
+pub fn merge_thread_properties(body: &Value) -> Value {
+    let mut merged = Map::new();
+    for place in ["properties", "threadProperties"] {
+        if let Some(o) = body.get(place).and_then(Value::as_object) {
+            merged.extend(o.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
 #[derive(Default)]
 struct Patch {
     added: Vec<(String, SavedMessage, i64)>,
@@ -211,6 +225,123 @@ fn sent_id(j: &Value) -> String {
     match j.get("OriginalArrivalTime").filter(|v| crate::js::truthy(v)) {
         Some(v) => crate::js::string(Some(v)),
         None => now_ms().to_string(),
+    }
+}
+
+const FILE_ITEMTYPE: &str = "http://schema.skype.com/File";
+
+/// The one POST of a message with files ends by this, a connection that never answers included.
+const FILES_POST: Duration = Duration::from_secs(15);
+
+/// A OneDrive file as a message names it: the GUID of the item's eTag, its name and the URL the message opens.
+#[derive(Clone, PartialEq)]
+pub struct FileRef {
+    pub id: String,
+    pub name: String,
+    pub content_url: String,
+}
+
+impl std::fmt::Debug for FileRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileRef").field("id", &self.id).field("name", &self.name).field("content_url", &"<url>").finish()
+    }
+}
+
+impl FileRef {
+    /// The URL is the `users` link when there is one, else the WebDAV URL of the item, else its web URL.
+    pub fn of(item: &Uploaded, link: Option<&str>) -> FileRef {
+        let url = [link, item.web_dav_url.as_deref(), Some(item.web_url.as_str())].into_iter().flatten().find(|u| !u.is_empty()).unwrap_or_default();
+        FileRef { id: item.etag_guid.clone(), name: item.name.clone(), content_url: url.to_string() }
+    }
+}
+
+/// How the one POST of a message with files ended. `Unknown` holds a fixed word (`status N`, `timeout`, `network`),
+/// never text of the answer or of the failure.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Posted {
+    Sent(String),
+    Rejected(u16),
+    Unknown(String),
+}
+
+/// `https://tenant-my.sharepoint.com/personal/ann/` for a URL under that site, also a sharing link that has a path in
+/// front of it; empty when the URL names none.
+fn site_url(url: &str) -> String {
+    let Ok(u) = url::Url::parse(url) else { return String::new() };
+    if u.scheme() != "https" {
+        return String::new();
+    }
+    for segment in ["/personal/", "/sites/"] {
+        if let Some(at) = u.path().find(segment)
+            && let rest = &u.path()[at + segment.len()..]
+            && let Some(end) = rest.find('/')
+            && end > 0
+        {
+            return format!("{}{segment}{}/", u.origin().ascii_serialization(), &rest[..end]);
+        }
+    }
+    String::new()
+}
+
+/// The `files` property Teams writes for a shared OneDrive file, as an array, in the order given.
+pub fn files_property(files: &[FileRef]) -> Value {
+    Value::Array(
+        files
+            .iter()
+            .map(|f| {
+                let ext = f.name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+                let site = site_url(&f.content_url);
+                json!({
+                    "@type": FILE_ITEMTYPE,
+                    "version": 2,
+                    "id": f.id,
+                    "itemid": f.id,
+                    "baseUrl": site,
+                    "type": ext,
+                    "fileType": ext,
+                    "title": f.name,
+                    "fileName": f.name,
+                    "state": "active",
+                    "objectUrl": f.content_url,
+                    "fileInfo": {
+                        "itemId": null,
+                        "fileUrl": f.content_url,
+                        "siteUrl": site,
+                        "serverRelativeUrl": "",
+                        "shareUrl": null,
+                        "shareId": null,
+                    },
+                    "fileChicletState": { "serviceName": "p2p", "state": "active" },
+                    "permissionScope": "users",
+                })
+            })
+            .collect(),
+    )
+}
+
+fn caption_html(caption: &str) -> String {
+    if js_trim(caption).is_empty() { String::new() } else { to_paragraphs(caption) }
+}
+
+/// The message body: the caption as paragraphs (none when empty) and `properties.files` as a string.
+pub fn files_body(files: &[FileRef], caption: &str, client_message_id: &str) -> Value {
+    json!({
+        "content": caption_html(caption),
+        "messagetype": "RichText/Html",
+        "contenttype": "Text",
+        "clientmessageid": client_message_id,
+        "properties": { "files": crate::js::stringify(&files_property(files)) },
+    })
+}
+
+/// 2xx is sent; a 4xx but 408 is a refusal, so nothing exists; anything else (408, 5xx, a redirect, a status outside
+/// those) may have been posted.
+fn posted(r: &Response) -> Posted {
+    match r.status {
+        200..=299 => Posted::Sent(sent_id(&json_or_empty(r))),
+        408 => Posted::Unknown("status 408".into()),
+        400..=499 => Posted::Rejected(r.status),
+        s => Posted::Unknown(format!("status {s}")),
     }
 }
 
@@ -680,6 +811,40 @@ impl ChatSvc {
         Ok(r.ok())
     }
 
+    /// One message that references the files, with the caption as its only text. A single POST, never repeated: a refusal
+    /// and a lost answer alike end the call. Only a sent message is shown at once, with the names of its files.
+    pub async fn send_files(&self, http: &Http, auth: &TeamsAuth, conv: &str, files: &[FileRef], caption: &str) -> Posted {
+        self.send_files_within(http, auth, conv, files, caption, FILES_POST).await
+    }
+
+    async fn send_files_within(&self, http: &Http, auth: &TeamsAuth, conv: &str, files: &[FileRef], caption: &str, limit: Duration) -> Posted {
+        if files.is_empty() {
+            return Posted::Rejected(0);
+        }
+        let body = crate::js::stringify(&files_body(files, caption, &client_message_id())).into_bytes();
+        let url = messages_url(auth, conv);
+        let post = self.call(http, auth, "POST", &url, true, body, limit.as_millis() as u64);
+        let r = match tokio::time::timeout(limit, post).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                let word = if e.to_string().to_lowercase().contains("timeout") { "timeout" } else { "network" };
+                return Posted::Unknown(word.into());
+            }
+            Err(_) => return Posted::Unknown("timeout".into()),
+        };
+        let out = posted(&r);
+        if let Posted::Sent(id) = &out {
+            let shown: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "url": "" })).collect();
+            let mut extra = Map::new();
+            extra.insert("files".into(), Value::Array(shown));
+            extra.insert("status".into(), json!("Sent"));
+            extra.insert("html".into(), json!(caption_html(caption)));
+            let msg = SavedMessage { mid: id.clone(), author: String::new(), text: caption.into(), mine: true, reacts: String::new(), extra: extra_of(&extra) };
+            self.added(conv, id, msg);
+        }
+        out
+    }
+
     /// The read mark of a conversation (consumption horizon) at its last message; of a conversation the account is no
     /// longer in, at now: its newest messages (the account's own removal among them) cannot be read, the mark still
     /// can.
@@ -724,6 +889,17 @@ impl ChatSvc {
                 false
             }
         }
+    }
+
+    /// What Teams knows of a conversation, its properties and its thread properties together; None when the service
+    /// did not give it.
+    pub async fn thread_properties(&self, http: &Http, auth: &TeamsAuth, conv: &str) -> R<Option<Value>> {
+        let url = format!("{SERVER}/api/chatsvc/{}/v1/users/ME/conversations/{}?view=msnp24Equivalent", auth.region, crate::js::encode_uri_component(conv));
+        let r = self.call(http, auth, "GET", &url, false, vec![], 10_000).await?;
+        if !r.ok() {
+            return Ok(None);
+        }
+        Ok(Some(merge_thread_properties(&json(&r)?)))
     }
 
     /// A message read on its own, as Teams marks an item of the Activity feed (48:notifications) read.
@@ -868,5 +1044,283 @@ mod tests {
             extra_of(&json!({"status": "", "images": [], "edited": false, "html": "x"}).as_object().cloned().expect("o")),
             Some(json!({"html": "x"}).as_object().cloned().expect("o"))
         );
+    }
+
+    use crate::agent::http::Request;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    const FIXTURE: &str = include_str!("files/fixtures/rusty-shaped-file-message.json");
+    const GUID: &str = "11111111-2222-3333-4444-555555555555";
+    const DAV: &str = "https://contoso-my.sharepoint.com/personal/ann/Documents/Microsoft%20Teams%20Chat%20Files/Quarterly%20Report.PDF";
+    const LINK: &str = "https://contoso-my.sharepoint.com/:b:/g/personal/ann/EXAMPLElink?e=SECRETQUERY7";
+    const MESSAGES: &str = "https://teams.microsoft.com/api/chatsvc/emea/v1/users/ME/conversations/19%3Atest_chat/messages";
+
+    type Posting = (Duration, Option<&'static str>, &'static str);
+
+    fn item(name: &str, guid: &str, dav: Option<&str>, web: &str) -> Uploaded {
+        Uploaded {
+            drive_id: "b!drive".into(),
+            item_id: "01ITEMID".into(),
+            name: name.into(),
+            web_url: web.into(),
+            web_dav_url: dav.map(Into::into),
+            etag_guid: guid.into(),
+            size: 3,
+        }
+    }
+
+    fn file(name: &str, id: &str, url: &str) -> FileRef {
+        FileRef { id: id.into(), name: name.into(), content_url: url.into() }
+    }
+
+    fn pdf() -> FileRef {
+        file("Quarterly Report.PDF", GUID, DAV)
+    }
+
+    fn post(net: &Net, svc: &ChatSvc, files: &[FileRef], caption: &str) -> Posted {
+        run(svc.send_files(&net.http(), &auth(), "19:test_chat", files, caption))
+    }
+
+    fn stall() -> futures_util::future::LocalBoxFuture<'static, Result<Response, String>> {
+        Box::pin(std::future::pending())
+    }
+
+    #[test]
+    fn the_property_has_the_rusty_shape() {
+        let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture");
+        assert!(fixture["_note"].as_str().is_some_and(|n| n.starts_with("synthetic, shaped after Rusty Teams chat_send.rs files_property (45151b9)")));
+        assert_eq!(files_property(&[pdf()]), json!([fixture["file"].clone()]));
+        let with = |name: &str, url: &str| files_property(&[file(name, GUID, url)])[0].clone();
+        let bare = with("README", "https://contoso-my.sharepoint.com/personal/ann/Documents/README");
+        assert_eq!((bare["type"].clone(), bare["fileType"].clone()), (json!(""), json!("")));
+        let elsewhere = with("a.txt", "https://contoso-my.sharepoint.com/Documents/a.txt");
+        assert_eq!((elsewhere["baseUrl"].clone(), elsewhere["fileInfo"]["siteUrl"].clone()), (json!(""), json!("")));
+        assert_eq!(elsewhere["objectUrl"], json!("https://contoso-my.sharepoint.com/Documents/a.txt"));
+        let team = with("b.DOCX", "https://contoso.sharepoint.com/sites/team/Shared%20Documents/b.DOCX");
+        assert_eq!((team["baseUrl"].clone(), team["type"].clone()), (json!("https://contoso.sharepoint.com/sites/team/"), json!("docx")));
+        let shared = with("c.png", LINK);
+        assert_eq!(shared["baseUrl"], json!("https://contoso-my.sharepoint.com/personal/ann/"));
+        assert_eq!(shared["fileInfo"]["siteUrl"], json!("https://contoso-my.sharepoint.com/personal/ann/"));
+        assert_eq!(with("d.png", "http://contoso-my.sharepoint.com/personal/ann/d.png")["baseUrl"], json!(""));
+        assert_eq!(with("e.png", "not a url")["baseUrl"], json!(""));
+        assert_eq!(with("f.png", "https://contoso-my.sharepoint.com/personal/ann")["baseUrl"], json!(""));
+        assert_eq!(files_property(&[]), json!([]));
+    }
+
+    #[test]
+    fn the_body_stringifies_the_array_and_keeps_the_caption() {
+        let files = [
+            file("b \"q\" \\x.pdf", "id-b", "https://h.example/b"),
+            file("a.PDF", "id-a", "https://h.example/a"),
+            file("c.txt", "id-c", "https://h.example/c"),
+        ];
+        let body = files_body(&files, "Look <here> & \"there\"\nsecond", "1793300000000123");
+        assert_eq!(body["content"], json!("<p>Look &lt;here&gt; &amp; &quot;there&quot;</p><p>second</p>"));
+        assert_eq!(
+            (body["messagetype"].clone(), body["contenttype"].clone(), body["clientmessageid"].clone()),
+            (json!("RichText/Html"), json!("Text"), json!("1793300000000123"))
+        );
+        let raw = body["properties"]["files"].as_str().expect("a string");
+        assert!(raw.starts_with("[{") && raw.contains(r#""fileName":"b \"q\" \\x.pdf""#), "{raw}");
+        let parsed: Value = serde_json::from_str(raw).expect("array");
+        assert_eq!(parsed, files_property(&files));
+        let names: Vec<&str> = parsed.as_array().expect("array").iter().map(|f| f["fileName"].as_str().expect("name")).collect();
+        assert_eq!(names, ["b \"q\" \\x.pdf", "a.PDF", "c.txt"]);
+        assert_eq!(parsed[1]["type"], json!("pdf"));
+        for empty in ["", "  \n\t ", "\u{feff}"] {
+            assert_eq!(files_body(&files, empty, "1")["content"], json!(""), "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn file_ref_prefers_the_link_then_webdav_then_web_url() {
+        let web = "https://contoso-my.sharepoint.com/personal/ann/_layouts/15/doc.aspx?sourcedoc=web";
+        let it = item("Quarterly Report.PDF", GUID, Some(DAV), web);
+        let r = FileRef::of(&it, Some(LINK));
+        assert_eq!((r.id.as_str(), r.name.as_str(), r.content_url.as_str()), (GUID, "Quarterly Report.PDF", LINK));
+        assert_eq!(FileRef::of(&it, None).content_url, DAV);
+        assert_eq!(FileRef::of(&it, Some("")).content_url, DAV);
+        assert_eq!(FileRef::of(&item("x.pdf", GUID, None, web), None).content_url, web);
+        assert_eq!(FileRef::of(&item("x.pdf", GUID, Some(""), web), Some("")).content_url, web);
+        assert_ne!(FileRef::of(&it, None).id, it.item_id);
+        assert!(!format!("{r:?}").contains("sharepoint") && !format!("{r:?}").contains("SECRETQUERY7"));
+    }
+
+    #[test]
+    fn statuses_are_classified() {
+        let status = |code: u16| {
+            let net = Net::new();
+            net.answer(move |_| (code, r#"{"OriginalArrivalTime":1793300000000,"secret":"RAWBODY9"}"#.into()));
+            post(&net, &ChatSvc::default(), &[pdf()], "")
+        };
+        assert_eq!(status(201), Posted::Sent("1793300000000".into()));
+        for code in [200, 202, 299] {
+            assert!(matches!(status(code), Posted::Sent(_)), "{code}");
+        }
+        for code in [400, 401, 403, 404, 409, 413, 429, 499] {
+            assert_eq!(status(code), Posted::Rejected(code), "{code}");
+        }
+        for code in [408, 500, 502, 503, 504, 599] {
+            assert_eq!(status(code), Posted::Unknown(format!("status {code}")), "{code}");
+        }
+        for code in [100, 199, 300, 301, 302, 307, 308, 399, 600, 0] {
+            assert_eq!(status(code), Posted::Unknown(format!("status {code}")), "{code}");
+        }
+        assert!(!format!("{:?}", status(500)).contains("RAWBODY9") && !format!("{:?}", status(403)).contains("RAWBODY9"));
+        let lost = |text: &'static str| {
+            let net = Net::new();
+            net.fail(text);
+            post(&net, &ChatSvc::default(), &[pdf()], "")
+        };
+        let transport = lost("error sending request for url (https://contoso-my.sharepoint.com/x?sig=SECRETQUERY7): connection reset");
+        assert_eq!(transport, Posted::Unknown("network".into()));
+        assert_eq!(lost("The operation was aborted due to timeout"), Posted::Unknown("timeout".into()));
+        assert!(!format!("{transport:?}").contains("SECRETQUERY7"));
+    }
+
+    #[test]
+    fn a_refusal_posts_nothing_else() {
+        let net = Net::new();
+        net.answer(|_| (403, r#"{"error":"forbidden"}"#.into()));
+        assert_eq!(post(&net, &ChatSvc::default(), &[pdf()], "caption"), Posted::Rejected(403));
+        let seen = net.requests();
+        assert_eq!(seen.len(), 1);
+        assert_eq!((seen[0].method.as_str(), seen[0].url.as_str()), ("POST", MESSAGES));
+    }
+
+    #[test]
+    fn no_failure_is_posted_again_and_no_text_goes_instead() {
+        for name in ["408", "429", "500", "503", "302", "lost", "timeout", "sent"] {
+            let net = Net::new();
+            match name {
+                "lost" => net.fail("connection reset"),
+                "timeout" => net.fail("The operation was aborted due to timeout"),
+                code => {
+                    let status = if code == "sent" { 201 } else { code.parse().expect("status") };
+                    net.answer(move |_| (status, "{}".into()));
+                }
+            }
+            post(&net, &ChatSvc::default(), &[pdf()], "caption");
+            let seen = net.requests();
+            assert_eq!(seen.len(), 1, "{name}");
+            assert_eq!((seen[0].method.as_str(), seen[0].url.as_str()), ("POST", MESSAGES), "{name}");
+            assert!(seen[0].json()["properties"]["files"].is_string(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_stalled_transport_ends_the_post_at_its_limit() {
+        let net = Net::new();
+        let inner = net.http();
+        let http: Http = Rc::new(move |r: Request| {
+            drop(inner(r));
+            stall()
+        });
+        let started = Instant::now();
+        let out = run(ChatSvc::default().send_files_within(&http, &auth(), "19:test_chat", &[pdf()], "", Duration::from_millis(150)));
+        assert_eq!(out, Posted::Unknown("timeout".into()));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(net.requests().len(), 1);
+    }
+
+    #[test]
+    fn the_post_is_one_unlabeled_request_of_15_seconds() {
+        let net = Net::new();
+        net.answer(|_| (201, "{}".into()));
+        let seen: Rc<RefCell<Vec<Posting>>> = Rc::default();
+        let (log, inner) = (seen.clone(), net.http());
+        let http: Http = Rc::new(move |r: Request| {
+            log.borrow_mut().push((r.timeout, r.label, r.method));
+            inner(r)
+        });
+        run(ChatSvc::default().send_files(&http, &auth(), "19:test_chat", &[pdf()], ""));
+        assert_eq!(*seen.borrow(), [(Duration::from_secs(15), None, "POST")]);
+    }
+
+    #[test]
+    fn the_posted_request_carries_the_files_as_a_string_in_order() {
+        let net = Net::new();
+        net.answer(|_| (201, r#"{"OriginalArrivalTime":1793300000000}"#.into()));
+        let svc = ChatSvc::default();
+        let files = [file("b.pdf", "id-b", "https://contoso-my.sharepoint.com/personal/ann/b"), file("a \"q\".pdf", "id-a", LINK)];
+        assert_eq!(post(&net, &svc, &files, "Hello & <you>"), Posted::Sent("1793300000000".into()));
+        let seen = net.requests();
+        let s = &seen[0];
+        assert_eq!(s.header("Authorization"), Some("Bearer fake_token_123"));
+        assert_eq!(s.header("Content-Type"), Some("application/json"));
+        let body = s.json();
+        assert_eq!(body["content"], json!("<p>Hello &amp; &lt;you&gt;</p>"));
+        assert_eq!((body["messagetype"].clone(), body["contenttype"].clone()), (json!("RichText/Html"), json!("Text")));
+        let cmid = body["clientmessageid"].as_str().expect("id");
+        assert!(cmid.len() >= 16 && cmid.chars().all(|c| c.is_ascii_digit()), "{cmid}");
+        let raw = body["properties"]["files"].as_str().expect("a string");
+        let list: Vec<Value> = serde_json::from_str(raw).expect("array");
+        assert_eq!(list, files_property(&files).as_array().cloned().expect("array"));
+        assert_eq!((list[0]["fileName"].clone(), list[1]["fileName"].clone()), (json!("b.pdf"), json!("a \"q\".pdf")));
+        assert!(!s.text().contains("<attachment"));
+    }
+
+    #[test]
+    fn a_files_only_message_is_one_message_without_a_caption_paragraph() {
+        let net = Net::new();
+        net.answer(|_| (201, "{}".into()));
+        post(&net, &ChatSvc::default(), &[pdf()], "");
+        post(&net, &ChatSvc::default(), &[pdf()], "   ");
+        let seen = net.requests();
+        assert_eq!(seen.len(), 2);
+        for s in &seen {
+            assert_eq!(s.json()["content"], json!(""));
+            assert!(!s.text().contains("<p>") && !s.text().contains("<attachment"));
+        }
+        net.clear();
+        assert_eq!(post(&net, &ChatSvc::default(), &[], "caption"), Posted::Rejected(0));
+        assert!(net.requests().is_empty());
+    }
+
+    #[test]
+    fn the_users_link_is_referenced_and_the_own_item_for_the_chat_with_oneself() {
+        let web = "https://contoso-my.sharepoint.com/personal/ann/_layouts/15/doc.aspx?sourcedoc=web";
+        let it = item("Quarterly Report.PDF", GUID, Some(DAV), web);
+        for (link, url) in [(Some(LINK), LINK), (None, DAV)] {
+            let net = Net::new();
+            net.answer(|_| (201, "{}".into()));
+            post(&net, &ChatSvc::default(), &[FileRef::of(&it, link)], "");
+            let raw = net.requests()[0].json()["properties"]["files"].as_str().expect("string").to_string();
+            let f = &serde_json::from_str::<Value>(&raw).expect("array")[0];
+            assert_eq!((f["id"].clone(), f["itemid"].clone()), (json!(GUID), json!(GUID)));
+            assert_eq!((f["objectUrl"].clone(), f["fileInfo"]["fileUrl"].clone()), (json!(url), json!(url)));
+            assert_eq!(f["fileInfo"]["siteUrl"], json!("https://contoso-my.sharepoint.com/personal/ann/"));
+        }
+    }
+
+    #[test]
+    fn a_sent_message_is_shown_at_once_with_its_file_names() {
+        let net = Net::new();
+        let svc = ChatSvc::default();
+        let a = TeamsAuth { oid: Some("my-oid".into()), ..auth() };
+        let files = [file("b.pdf", "id-b", LINK), file("a.pdf", "id-a", DAV)];
+        net.answer(|s| if s.method == "POST" { (201, r#"{"OriginalArrivalTime":1793300000000}"#.into()) } else { (200, r#"{"messages":[]}"#.into()) });
+        assert_eq!(run(svc.send_files(&net.http(), &a, "19:test_chat", &files, "Caption")), Posted::Sent("1793300000000".into()));
+        let shown = run(svc.fetch_chat_messages(&net.http(), &a, "19:test_chat", &none)).expect("messages");
+        assert_eq!(shown.len(), 1);
+        let m = &shown[0];
+        assert_eq!((m.mid.as_str(), m.text.as_str(), m.mine), ("1793300000000", "Caption", true));
+        let extra = m.extra.clone().expect("extra");
+        assert_eq!(extra["files"], json!([{ "name": "b.pdf", "url": "" }, { "name": "a.pdf", "url": "" }]));
+        assert_eq!((extra["status"].clone(), extra["html"].clone()), (json!("Sent"), json!("<p>Caption</p>")));
+        assert!(!format!("{extra:?}").contains("sharepoint") && !format!("{extra:?}").contains("SECRETQUERY7"));
+    }
+
+    #[test]
+    fn nothing_is_shown_for_a_message_that_was_refused_or_may_not_exist() {
+        for code in [403, 500, 302] {
+            let net = Net::new();
+            let svc = ChatSvc::default();
+            net.answer(move |s| if s.method == "POST" { (code, String::new()) } else { (200, r#"{"messages":[]}"#.into()) });
+            post(&net, &svc, &[pdf()], "Caption");
+            let shown = run(svc.fetch_chat_messages(&net.http(), &auth(), "19:test_chat", &none)).expect("messages");
+            assert!(shown.is_empty(), "{code}");
+        }
     }
 }

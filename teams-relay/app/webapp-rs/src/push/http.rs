@@ -11,11 +11,13 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub timeout: Duration,
+    /// A fixed name for logs and errors when the URL holds a secret or the name of a user's file.
+    pub label: Option<&'static str>,
 }
 
 impl Request {
     pub fn post(url: &str, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: u64) -> Self {
-        Request { method: "POST", url: url.to_string(), headers, body, timeout: Duration::from_millis(timeout_ms) }
+        Request { method: "POST", url: url.to_string(), headers, body, timeout: Duration::from_millis(timeout_ms), label: None }
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {

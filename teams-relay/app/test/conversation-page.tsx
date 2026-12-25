@@ -2,13 +2,15 @@
 // messages and the last open of the chat as the event stream sends them; its requests to /api/open go to the routes of
 // the test. ?stopped: the account is stopped from the start. callable: the app offers to call the person of the chat,
 // each call asked counted in window.called. presence: the presence the chat list shows for the person of the chat.
+// chat and acc: the chat of another account or person, which the app opens as a new view (the key of App.tsx).
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Conversation } from "@/components/Conversation";
+import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Message, OpenStatus } from "@/lib/client";
 
-type View = { rows: Message[] | null; open: OpenStatus | null; stopped?: boolean; callable?: boolean; presence?: string };
+type View = { rows: Message[] | null; open: OpenStatus | null; stopped?: boolean; callable?: boolean; presence?: string; chat?: string; acc?: number };
 type TestWindow = Window & { setView?: (v: View) => void; called?: number };
 const w = window as TestWindow;
 
@@ -19,13 +21,15 @@ function Page() {
   }, []);
   return (
     <TooltipProvider>
+      <Toaster position="top-center" />
       <div style={{ height: "100vh", display: "flex" }}>
         <Conversation
-          acc={2}
-          chat="Anna Rossi"
+          key={`${view.acc ?? 2}:${view.chat ?? "Anna Rossi"}`}
+          acc={view.acc ?? 2}
+          chat={view.chat ?? "Anna Rossi"}
           rows={view.rows}
           open={view.open}
-          entry={view.presence ? { name: "Anna Rossi", preview: "", tm: "", unread: 0, mention: 0, muted: 0, av: "", presence: view.presence, kind: "one" } : undefined}
+          entry={view.presence ? { name: view.chat ?? "Anna Rossi", preview: "", tm: "", unread: 0, mention: 0, muted: 0, av: "", presence: view.presence, kind: "one" } : undefined}
           stopped={!!view.stopped}
           others={0}
           onBack={() => undefined}

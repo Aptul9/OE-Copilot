@@ -15,11 +15,13 @@ pub const IC3: &str = "https://ic3.teams.office.com/.default";
 pub const CHATSVCAGG: &str = "https://chatsvcagg.teams.microsoft.com/.default";
 pub const SPACES: &str = "https://api.spaces.skype.com/.default";
 pub const PRESENCE: &str = "https://presence.teams.microsoft.com/.default";
+pub const GRAPH: &str = "https://graph.microsoft.com/.default";
 
 /// A token renewed this long before it expires (ms).
 const MARGIN_MS: i64 = 5 * 60_000;
 
-/// region: of the chat service, as the cookies of the browser said it; expires_on: Unix seconds the refresh token ends.
+/// region: of the chat service, as the cookies of the browser said it; expires_on: Unix seconds the refresh token ends;
+/// capture_id: the capture that saved it, as the file holds it (a null or a malformed value stays as read, never absent).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredToken {
     pub refresh_token: String,
@@ -27,11 +29,17 @@ pub struct StoredToken {
     pub tenant_id: String,
     pub region: String,
     pub expires_on: i64,
+    pub capture_id: Option<Value>,
 }
 
 impl StoredToken {
     pub fn json(&self) -> Value {
-        json!({ "refreshToken": self.refresh_token, "clientId": self.client_id, "tenantId": self.tenant_id, "region": self.region, "expiresOn": self.expires_on })
+        let mut v =
+            json!({ "refreshToken": self.refresh_token, "clientId": self.client_id, "tenantId": self.tenant_id, "region": self.region, "expiresOn": self.expires_on });
+        if let Some(id) = &self.capture_id {
+            v["captureId"] = id.clone();
+        }
+        v
     }
 
     /// A credential: readable by its owner only.
@@ -52,6 +60,7 @@ impl StoredToken {
             tenant_id: s("tenantId")?.to_string(),
             region: region.to_string(),
             expires_on: if expires.is_finite() && expires != 0.0 { expires as i64 } else { 0 },
+            capture_id: v.get("captureId").cloned(),
         })
     }
 }
@@ -68,16 +77,17 @@ pub struct Token {
     broker: Option<Broker>,
     http: Http,
     cache: RefCell<HashMap<String, (String, i64)>>,
+    tenant: RefCell<String>,
 }
 
 impl Token {
     pub fn new(file: PathBuf, broker: Option<Broker>, http: Http) -> Self {
-        Token { file, now: Rc::new(now_ms), broker, http, cache: RefCell::new(HashMap::new()) }
+        Token { file, now: Rc::new(now_ms), broker, http, cache: RefCell::new(HashMap::new()), tenant: RefCell::default() }
     }
 
     #[cfg(test)]
     pub fn with_clock(file: PathBuf, broker: Option<Broker>, http: Http, now: Rc<dyn Fn() -> i64>) -> Self {
-        Token { file, now, broker, http, cache: RefCell::new(HashMap::new()) }
+        Token { file, now, broker, http, cache: RefCell::new(HashMap::new()), tenant: RefCell::default() }
     }
 
     pub fn broker_backed(&self) -> bool {
@@ -101,6 +111,12 @@ impl Token {
             return None;
         }
         StoredToken::load(&self.file)
+    }
+
+    /// The tenant the last redeem used, from memory: no file is read and nothing else of the sign-in is exposed. Empty
+    /// (none) before the first redeem, for a shared account and once a redeem found no sign-in.
+    pub fn tenant_id(&self) -> Option<String> {
+        Some(self.tenant.borrow().clone()).filter(|t| !t.is_empty())
     }
 
     /// The next access tokens are redeemed again.
@@ -157,7 +173,11 @@ impl Token {
         {
             return Ok(t.clone());
         }
-        let Some(stored) = self.stored() else { return Err(Fail::SignedOut("no refresh token stored".into())) };
+        let Some(stored) = self.stored() else {
+            self.tenant.borrow_mut().clear();
+            return Err(Fail::SignedOut("no refresh token stored".into()));
+        };
+        *self.tenant.borrow_mut() = stored.tenant_id.clone();
         let body = crate::js::search_params(&[
             ("client_id", &stored.client_id),
             ("grant_type", "refresh_token"),
@@ -199,7 +219,7 @@ mod tests {
     use std::cell::Cell;
 
     fn stored() -> StoredToken {
-        StoredToken { refresh_token: "rt-1".into(), client_id: "client-1".into(), tenant_id: "tenant-1".into(), region: "emea".into(), expires_on: 2_000 }
+        StoredToken { refresh_token: "rt-1".into(), client_id: "client-1".into(), tenant_id: "tenant-1".into(), region: "emea".into(), expires_on: 2_000, capture_id: None }
     }
 
     fn granted(net: &Net, access: &'static str, rolled: &'static str) {
@@ -247,6 +267,32 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_capture_id_as_the_file_holds_it() {
+        let file = temp_dir().join("light-token.json");
+        let base = json!({ "refreshToken": "rt-1", "clientId": "client-1", "tenantId": "tenant-1", "region": "emea", "expiresOn": 2_000 });
+        let read = |capture: Option<Value>| {
+            let mut v = base.clone();
+            if let Some(c) = capture {
+                v["captureId"] = c;
+            }
+            std::fs::write(&file, v.to_string()).expect("file");
+            StoredToken::load(&file).expect("loaded").capture_id
+        };
+        assert_eq!(read(None), None);
+        assert_eq!(read(Some(Value::Null)), Some(Value::Null));
+        assert_eq!(read(Some(json!(7))), Some(json!(7)));
+        assert_eq!(read(Some(json!(["capture-1"]))), Some(json!(["capture-1"])));
+        assert_eq!(read(Some(json!("capture-1"))), Some(json!("capture-1")));
+        // what is saved is what is read: the id, a null, or nothing
+        for capture in [None, Some(Value::Null), Some(json!("capture-1"))] {
+            let token = StoredToken { capture_id: capture, ..stored() };
+            token.save(&file).expect("saved");
+            assert_eq!(std::fs::read_to_string(&file).expect("file").contains("captureId"), token.capture_id.is_some(), "an absent id is not written");
+            assert_eq!(StoredToken::load(&file), Some(token));
+        }
+    }
+
+    #[test]
     fn keeps_the_rolled_refresh_token_with_the_expiry_of_the_first_readable_by_its_owner_only() {
         let net = Net::new();
         granted(&net, "at-1", "rt-rolled");
@@ -281,6 +327,35 @@ mod tests {
         let (_, token) = setup(&net, Rc::new(Cell::new(1_000_000)));
         let e = run(token.access_token(IC3)).unwrap_err();
         assert_eq!(e.to_string(), "token endpoint 500 server_error");
+    }
+
+    #[test]
+    fn the_tenant_latch_comes_from_the_existing_redeem_only() {
+        let net = Net::new();
+        granted(&net, "at-1", "rt-2");
+        let (file, token) = setup(&net, Rc::new(Cell::new(1_000_000)));
+        assert_eq!(token.tenant_id(), None);
+        run(token.access_token(IC3)).expect("token");
+        assert_eq!(token.tenant_id().as_deref(), Some("tenant-1"));
+        assert_eq!(net.requests().len(), 1);
+
+        StoredToken { tenant_id: "tenant-2".into(), ..StoredToken::load(&file).expect("stored") }.save(&file).expect("saved");
+        assert_eq!(token.tenant_id().as_deref(), Some("tenant-1"), "the file alone changes nothing");
+        token.renew_all();
+        run(token.access_token(CHATSVCAGG)).expect("token");
+        assert_eq!(token.tenant_id().as_deref(), Some("tenant-2"));
+
+        std::fs::remove_file(&file).expect("removed");
+        assert_eq!(token.tenant_id().as_deref(), Some("tenant-2"), "no file is read");
+        token.renew_all();
+        assert!(matches!(run(token.access_token(IC3)), Err(Fail::SignedOut(_))));
+        assert_eq!(token.tenant_id(), None, "a redeem that found no sign-in leaves no tenant");
+
+        let net = Net::new();
+        net.answer(|_| (200, r#"{"token":"resource-token"}"#.into()));
+        let shared = Token::new("tenant-file-that-is-never-read".into(), Some(broker()), net.http());
+        run(shared.access_token(IC3)).expect("token");
+        assert_eq!(shared.tenant_id(), None);
     }
 
     fn broker() -> Broker {

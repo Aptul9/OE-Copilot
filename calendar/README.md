@@ -226,7 +226,7 @@ Nomi delle aziende, ordine dei calendari, sigle, loghi e schede del Timesheet st
 | `account_nascosti` | Caselle da non mostrare mai |
 | `mostra_tutto_il_giorno` | `true` mostra gli eventi di un giorno intero delle caselle |
 | `aziende_inoltrate` | Aziende le cui riunioni arrivano copiate in un'altra casella (sotto) |
-| `interfaccia` | Sigle, loghi, calendari secondari, calendari senza "Apri in Teams", schede Timesheet (`schede_timesheet`: un clic apre `url`) |
+| `interfaccia` | Sigle, loghi, calendari secondari, calendari senza "Apri in Teams", schede Timesheet (`schede_timesheet`: un clic apre `url`), indirizzo di TeamsRelay (`teamsrelay`: mette "Partecipa da TeamsRelay" nelle riunioni Teams) |
 
 **Aziende inoltrate.** Un flusso (per esempio Power Automate) può copiare le riunioni di un account aperto solo nel browser nel calendario di un'altra casella, con un prefisso nel titolo come `Copia: Riunione`. In `aziende_inoltrate` vanno la casella che le riceve (`via`), il prefisso (`prefisso`, espressione regolare) e, facoltativo, il `colore`. Le copie si mostrano come l'azienda d'origine, senza prefisso. Il pallino segue la casella che le ospita: un flusso fermo non si vede.
 

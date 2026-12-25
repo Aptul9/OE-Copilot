@@ -7,6 +7,9 @@
     <!-- a ringing call full screen over the lock screen (CallActivity): Android 14 and later grant it to calling and
          alarm apps only, the user allows it for the others (PushPlugin asks once) -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- a call goes on with the phone locked or another app on screen (CallService) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <application>
         <activity
             android:name="io.github.aptul9.teamsrelay.push.CallActivity"
@@ -18,6 +21,10 @@
         <receiver
             android:name="io.github.aptul9.teamsrelay.push.DeclineReceiver"
             android:exported="false" />
+        <service
+            android:name="io.github.aptul9.teamsrelay.push.CallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
         <!-- Firebase starts it for each message of the relay, the app open or not -->
         <service
             android:name="io.github.aptul9.teamsrelay.push.PushService"

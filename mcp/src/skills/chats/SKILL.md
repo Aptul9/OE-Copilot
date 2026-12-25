@@ -22,7 +22,9 @@ description: Find, read and answer Teams, Slack and Google Chat conversations, i
 
 - `chat_send` with `text`. `message_id` replies to that message; `thread_id` posts in a thread (Slack, Google Chat).
 - Teams tags: write `@Name` in `text` and list each `Name` in `mentions`, written exactly as the chat member is called. Not together with `message_id`. In a chat with yourself the tag shows as plain text; in a real chat it notifies the person.
-- Files go in `files` as base64 on Slack and Google Chat, at most 5 MB. Teams cannot send files.
+- Files go in `files` (up to 5 of `{name, mime_type, data}`, `data` base64) on every provider; `text` is an optional caption. Slack and Google Chat take at most 5 MB.
+- Teams files need no setup: the account's own Teams sign-in is used. The file is stored in the OneDrive of the account (folder `Microsoft Teams Chat Files`) and shared read-only with the people who are in the chat at the moment of sending; a member added later cannot open it through that share. No link is ever sent as text, and a failed file send never posts text instead. `message_id` and `mentions` are refused with files. One PNG, JPEG, GIF or WebP file with an `image/*` type is the exception: it goes inline as an image, without OneDrive. A file send can take up to 100 seconds.
+- Teams file errors. `NOT_SENT`: refused before anything reached the chat, the message is `files-<reason>: <sentence>` and sometimes ends with a detail in parentheses; fix the cause and send again. `files-no-grant` and `files-policy` mean Microsoft gave the account no file access: there is nothing to connect, tell the owner. `PROVIDER_ERROR` (`files-unknown`, or the plain `Teams request failed`) and `PENDING`: the file may still arrive, so `chat_read` with `refresh: true` before sending it again.
 - `chat_edit` and `chat_delete` work on your own messages only.
 - `chat_react` with `emoji`; `remove: true` takes it off on Slack and Google Chat. Teams toggles: the same reaction again removes it.
 

@@ -4,6 +4,7 @@
 use super::calls::fork_worker;
 use super::config::{Env, load};
 use super::devices::AppDb;
+use super::hold;
 use super::host::Abort;
 use super::run::{Light, Notify, Parts, run_light};
 use super::status::StatusCollector;
@@ -90,6 +91,7 @@ pub async fn start_slot(slot: i64, env: Env, abort: Abort, parent: Option<ToPare
     let token = Rc::new(Token::new(config.light_token_file.clone(), config.shared_broker.clone(), http.clone()));
     let app = Rc::new(AppDb::new(config.app_db.clone(), config.slot));
     let pages = app.clone();
+    let held = app.clone();
     let status = StatusCollector::new(Box::new(move || pages.status_pages()), config.status_db.clone(), config.slot, 3 * config.light_poll);
     info(
         "light",
@@ -102,10 +104,27 @@ pub async fn start_slot(slot: i64, env: Env, abort: Abort, parent: Option<ToPare
             ("signIn", token.stored().is_some().into()),
         ],
     );
-    let light =
-        Light::new(Parts { config, store, notifier, token, http, calls_wanted: Box::new(move || app.calls_on()), status: Some(status), spawn: fork_worker() });
-    run_light(light, abort).await;
+    let light = Light::new(Parts {
+        config,
+        store,
+        notifier,
+        token,
+        http,
+        calls_wanted: Box::new(move || app.calls_on()),
+        status: Some(status),
+        spawn: fork_worker(),
+    });
+    registered_run(slot, light, held, abort.clone(), |l| run_light(l, abort)).await;
     Ok(())
+}
+
+/// The run of a slot: registered before its loop, so that its sign-in and capture are pinned first, and revoked, its own
+/// registration only, when the loop returns.
+pub async fn registered_run<F: std::future::Future>(slot: i64, light: Rc<Light>, held: Rc<AppDb>, abort: Abort, run: impl FnOnce(Rc<Light>) -> F) -> F::Output {
+    hold::register_slot(slot, Rc::downgrade(&light), held, abort.clone());
+    let out = run(light).await;
+    hold::revoke_run(slot, &abort);
+    out
 }
 
 #[cfg(test)]

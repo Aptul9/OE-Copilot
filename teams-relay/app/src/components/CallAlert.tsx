@@ -1,6 +1,6 @@
 "use client";
 
-import { MicIcon, MicOffIcon, PhoneIcon, PhoneIncomingIcon, PhoneOffIcon, SlidersHorizontalIcon, Volume2Icon, VolumeXIcon } from "lucide-react";
+import { LogOutIcon, MicIcon, MicOffIcon, PhoneIcon, PhoneIncomingIcon, PhoneOffIcon, SlidersHorizontalIcon, UsersIcon, Volume2Icon, VolumeXIcon } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -8,7 +8,9 @@ import { useAppStart } from "@/lib/android-app";
 import type { CallAudioState } from "@/lib/call-audio/call-audio";
 import { type MuteView, shownMuted } from "@/lib/call-audio/mute";
 import { noSubscribe, omit, type Account, type RingingCall } from "@/lib/client";
+import { callTitle, phaseLine, type Placing } from "@/lib/meeting";
 import type { Ringer } from "@/lib/ring";
+import type { MeetingPerson } from "@/shared/slot-db/state";
 import { relayHost } from "./RelayToken";
 
 // The sound of a call in progress and its mute, in words. Muted with Teams not muted (nor a press on its way to it):
@@ -46,6 +48,34 @@ function useRingAllowed(ringer: Ringer | null) {
   return useSyncExternalStore(ringer?.subscribe ?? noSubscribe, () => ringer?.allowed() ?? true, () => true);
 }
 
+// The people of a meeting call: the ones in it, with a mark on the muted ones, and the ones waiting in the lobby apart
+export function MeetingPeople({ people }: { people: MeetingPerson[] }) {
+  const row = (p: MeetingPerson, i: number) => (
+    <li key={`${i}:${p.name}`} className="flex items-center gap-2 text-sm">
+      <span className="min-w-0 flex-1 truncate">{p.name}</span>
+      {p.muted && (
+        <span title="Muted" className="shrink-0 text-muted-foreground">
+          <MicOffIcon className="size-3.5" />
+          <span className="sr-only">Muted</span>
+        </span>
+      )}
+    </li>
+  );
+  const inside = people.filter((p) => !p.lobby);
+  const waiting = people.filter((p) => p.lobby);
+  return (
+    <div className="space-y-2">
+      {inside.length > 0 && <ul className="space-y-1">{inside.map(row)}</ul>}
+      {waiting.length > 0 && (
+        <div>
+          <p className="text-xs font-medium text-muted-foreground">Waiting to be let in</p>
+          <ul className="mt-1 space-y-1">{waiting.map(row)}</ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // The calls ringing now in every account of the user, on top of the app, with the ring while one of them is not muted.
 // A tap on a call opens its account; Mute silences that call only, and the next one rings again. Answer takes the call
 // in Teams; on an account of the browsers container its sound comes to the app (audio), or goes through the remote
@@ -54,7 +84,8 @@ function useRingAllowed(ringer: Ringer | null) {
 // another computer) and Hang up, and Mute: Teams' own mute where its state is known (mutes), wherever the sound is,
 // and the microphone of this device while it carries the sound. A tap on Answer silences the ring and says
 // the call is being answered, one on Hang up says it is ending, at once: until the call moves on (in progress, over),
-// or until onAnswer or onHangUp settle with false (not done), which offers the button again.
+// or until onAnswer or onHangUp settle with false (not done), which offers the button again. The call in progress of a
+// meeting shows its phase and its people (People) and has Leave in place of Hang up.
 export function CallBanner({
   calls,
   placing = null,
@@ -70,8 +101,9 @@ export function CallBanner({
   devicesPanel,
 }: {
   calls: RingingCall[];
-  // a call placed from the app, from the tap on Call until the account shows a call in progress: no ring, no button
-  placing?: { acc: number; name: string } | null;
+  // a call placed from the app, or a meeting joined from it (join), from the tap until the account shows a call in
+  // progress: no ring, no button
+  placing?: Placing | null;
   accounts: Account[] | null;
   ringer: Ringer | null;
   onSelect: (acc: number) => void;
@@ -86,6 +118,8 @@ export function CallBanner({
   const [muted, setMuted] = useState<string[]>([]);
   // the call whose microphone and speaker panel is open
   const [devicesOf, setDevicesOf] = useState<string | null>(null);
+  // the meeting call whose people are listed
+  const [peopleOf, setPeopleOf] = useState<string | null>(null);
   const [busy, setBusy] = useState<Busy>({});
   const allowed = useRingAllowed(ringer);
   // inside the Android app the phone rings the call itself, with the ringtone of the app's Calls channel until it ends
@@ -123,7 +157,7 @@ export function CallBanner({
         <div role="status" className="pointer-events-auto flex w-full max-w-md items-center gap-2 rounded-xl border bg-card px-3 py-2.5 text-card-foreground shadow-lg">
           <Spinner className="size-5 shrink-0 text-primary" />
           <button type="button" onClick={() => onSelect(calling.acc)} className="min-w-0 flex-1 text-left outline-none focus-visible:underline">
-            <span className="block truncate text-sm font-semibold">Calling {calling.name}</span>
+            <span className="block truncate text-sm font-semibold">{`${calling.join ? "Joining" : "Calling"} ${calling.name}`}</span>
             <span className="block truncate text-xs text-muted-foreground">({accountLabel(accounts?.find((a) => a.slot === calling.acc), calling.acc)})</span>
           </button>
         </div>
@@ -139,8 +173,12 @@ export function CallBanner({
           const sourceLive = sound?.link === "live";
           const muted = mute ? shownMuted(mute, sourceLive) : !!sound?.muted;
           const ending = busyOf(key) === "hangup";
-          const line = ending ? "Ending the call" : other ? relayCallLine(relayHost(other), sound, mute, muted) : callLine(sound, mute, muted);
+          const m = c.meeting;
+          const line = ending ? (m ? "Leaving the meeting" : "Ending the call") : other ? relayCallLine(relayHost(other), sound, mute, muted) : callLine(sound, mute, muted);
+          // a meeting says where it is before the state of the sound
+          const shown = m && !ending ? [phaseLine(m), line].filter(Boolean).join(" · ") : line;
           const devicesOpen = devicesOf === key && !!devicesPanel;
+          const peopleOpen = peopleOf === key && !!m?.people?.length;
           // the buttons go under the caller where both do not fit in a row (a phone), Mute and Desktop without their words
           // where the card is narrower than 21rem
           return (
@@ -149,8 +187,8 @@ export function CallBanner({
                 <PhoneIcon className="size-5 shrink-0 text-success" />
                 <div className="min-w-0 flex-1 basis-40">
                   <button type="button" onClick={() => onSelect(c.acc)} className="block w-full min-w-0 text-left outline-none focus-visible:underline">
-                    <span className="block truncate text-sm font-semibold">{c.caller ? `In call with ${c.caller}` : "Call in progress"}</span>
-                    {!sound?.needsTap && <span className="block truncate text-xs text-muted-foreground">{line ? `${line} (${label})` : `(${label})`}</span>}
+                    <span className="block truncate text-sm font-semibold">{m ? callTitle(c.caller, m) : c.caller ? `In call with ${c.caller}` : "Call in progress"}</span>
+                    {!sound?.needsTap && <span className="block truncate text-xs text-muted-foreground">{shown ? `${shown} (${label})` : `(${label})`}</span>}
                   </button>
                   {sound?.needsTap && onTapToHear && (
                     <button type="button" onClick={() => onTapToHear(c.acc)} className="flex items-center gap-1 text-xs font-medium text-primary outline-none focus-visible:underline">
@@ -164,6 +202,12 @@ export function CallBanner({
                     <Button size="sm" variant="secondary" className={button} onClick={() => onMute(c.acc, !muted)}>
                       {muted ? <MicOffIcon /> : <MicIcon />}
                       <span className="@max-[21rem]:sr-only">{muted ? "Unmute" : "Mute"}</span>
+                    </Button>
+                  )}
+                  {!!m?.people?.length && (
+                    <Button size="sm" variant={peopleOpen ? "secondary" : "ghost"} className={button} aria-expanded={peopleOpen} onClick={() => setPeopleOf(peopleOpen ? null : key)}>
+                      <UsersIcon />
+                      <span className="@max-[21rem]:sr-only">People</span>
                     </Button>
                   )}
                   {sound && devicesPanel && (
@@ -181,13 +225,14 @@ export function CallBanner({
                   )}
                   {onHangUp && (
                     <Button size="sm" variant="destructive" className={button} disabled={ending} onClick={() => act(c, "hangup", onHangUp)}>
-                      {ending ? <Spinner /> : <PhoneOffIcon />}
-                      Hang up
+                      {ending ? <Spinner /> : m ? <LogOutIcon /> : <PhoneOffIcon />}
+                      {m ? "Leave" : "Hang up"}
                     </Button>
                   )}
                 </div>
               </div>
               {devicesOpen && <div className="mt-2.5 border-t pt-2.5">{devicesPanel(c.acc)}</div>}
+              {peopleOpen && m && <div className="mt-2.5 border-t pt-2.5"><MeetingPeople people={m.people} /></div>}
             </div>
           );
         }

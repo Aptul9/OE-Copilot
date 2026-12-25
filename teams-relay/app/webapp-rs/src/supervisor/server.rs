@@ -4,6 +4,7 @@
 
 use super::accounts::{AccountError, Accounts};
 use super::broker::{Directory, binding_of};
+use super::light_host::{InputAck, InputOp};
 use super::process::Lines;
 use bytes::Bytes;
 use futures_util::future::LocalBoxFuture;
@@ -16,8 +17,10 @@ use std::sync::LazyLock;
 
 /// The body of a directory request: an account and its capabilities, or the report of the slots.
 const MAX_BODY: usize = 64 * 1024;
+/// The body of a link handoff: a link of at most 2048 characters and a few short fields.
+const MAX_JOIN_BODY: usize = 8 * 1024;
 
-static ACTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new("^/accounts/([^/]+)/(start|signin|light|stop|wipe|show)$").expect("fixed"));
+static ACTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new("^/accounts/([^/]+)/(start|signin|light|stop|wipe|show|join-input)$").expect("fixed"));
 
 pub struct Control {
     pub accounts: Rc<Accounts>,
@@ -34,8 +37,8 @@ fn not_allowed() -> Result<Reply, AccountError> {
     Ok((405, Some(json!({ "detail": "Method not allowed" }))))
 }
 
-async fn read_json(body: hyper::body::Incoming) -> Result<Value, AccountError> {
-    let bytes = match Limited::new(body, MAX_BODY).collect().await {
+async fn read_json(body: hyper::body::Incoming, limit: usize) -> Result<Value, AccountError> {
+    let bytes = match Limited::new(body, limit).collect().await {
         Ok(b) => b.to_bytes(),
         Err(e) if e.is::<http_body_util::LengthLimitError>() => return Err(AccountError::new(413, "Request body too large")),
         Err(e) => return Err(AccountError::new(400, &e.to_string())),
@@ -44,6 +47,48 @@ async fn read_json(body: hyper::body::Incoming) -> Result<Value, AccountError> {
         return Ok(json!({}));
     }
     serde_json::from_slice(&bytes).map_err(|_| AccountError::new(400, "Request body is not JSON"))
+}
+
+/// The op of a handoff body: a put (link, owner, epoch), a probe (probe, owner, epoch) or a revoke (the id and the request
+/// alone). Anything else, a mixed form included, is refused with a text that holds nothing of the body.
+fn join_op(b: &Value) -> Result<InputOp, AccountError> {
+    let bad = || AccountError::new(400, "Invalid join input");
+    let o = b.as_object().ok_or_else(bad)?;
+    let hex = |k: &str, n: usize| o.get(k).and_then(Value::as_str).filter(|s| s.len() == n && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+    let (Some(id), Some(req)) = (hex("id", 32), hex("req", 16)) else { return Err(bad()) };
+    let link = match o.get("link") {
+        None => None,
+        Some(Value::String(s)) => {
+            let text = s.trim_matches([' ', '\t', '\n', '\x0c', '\r']);
+            crate::calling::meeting::parse_link(text).ok_or_else(bad)?;
+            Some(text.to_string())
+        }
+        Some(_) => return Err(bad()),
+    };
+    let owner = match o.get("owner") {
+        None => None,
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 200 => Some(s.clone()),
+        Some(_) => return Err(bad()),
+    };
+    let epoch = match o.get("epoch") {
+        None => None,
+        Some(v) => Some(v.as_i64().ok_or_else(bad)?),
+    };
+    let probe = match o.get("probe") {
+        None => false,
+        Some(Value::Bool(p)) => *p,
+        Some(_) => return Err(bad()),
+    };
+    let identity = owner.is_some() && epoch.is_some();
+    let form = match (link.is_some(), probe, owner.is_some() || epoch.is_some()) {
+        (true, false, _) | (false, true, _) => identity,
+        (false, false, has) => !has,
+        (true, true, _) => false,
+    };
+    if !form {
+        return Err(bad());
+    }
+    Ok(InputOp { id: id.to_string(), req: req.to_string(), link, owner, epoch, probe })
 }
 
 impl Control {
@@ -67,7 +112,7 @@ impl Control {
             if !post {
                 return not_allowed();
             }
-            let b = read_json(body).await?;
+            let b = read_json(body, MAX_BODY).await?;
             let answer = match path {
                 "/directory/connect" => d.connect(&b).await?,
                 "/directory" => d.set(&b).await?,
@@ -96,6 +141,15 @@ impl Control {
             "light" => {
                 a.light(n, binding_of(query)?).await?;
                 Ok((204, None))
+            }
+            "join-input" => {
+                let op = join_op(&read_json(body, MAX_JOIN_BODY).await?)?;
+                Ok(match a.join_input(n, &op).await? {
+                    InputAck::Accepted => (204, None),
+                    InputAck::Refused(reason) => (409, Some(json!({ "reason": reason }))),
+                    InputAck::Timeout => (409, Some(json!({ "reason": "timeout" }))),
+                    InputAck::Gone => (409, Some(json!({ "reason": "gone" }))),
+                })
             }
             "stop" => {
                 a.stop(n).await?;
@@ -268,6 +322,191 @@ mod tests {
             let (s, _) = crate::control::call(&sock, "POST", "/directory/teams", Some("{nope".into()), Duration::from_secs(10)).await.expect("answer");
             assert_eq!(s, 400);
             assert_eq!(net.requests().len(), 2);
+        });
+    }
+
+    // ---- the handoff of a pasted meeting link
+
+    use crate::supervisor::accounts::tests::ScriptedHost;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const REQ: &str = "fedcba9876543210";
+    const MARKER: &str = "LeakMarker77Zq";
+    const LINK: &str = "https://teams.microsoft.com/meet/123456789012?p=LeakMarker77Zq";
+
+    /// A server whose slot 2 runs on a scripted light host; the lines of the control and of the accounts are kept.
+    struct Joined {
+        accounts: Rc<Accounts>,
+        sock: String,
+        host: Rc<ScriptedHost>,
+        lines: Rc<RefCell<Vec<String>>>,
+        accounts_lines: Rc<RefCell<Vec<String>>>,
+    }
+
+    async fn serve_joined() -> Joined {
+        let sock = temp_dir().join("control.sock").display().to_string();
+        let host = ScriptedHost::new(Rc::default(), Rc::default());
+        let (accounts, w) = accounts_with(cfg(), 0, Some(host.clone()));
+        accounts.light(Some(2), None).await.expect("light");
+        let lines: Rc<RefCell<Vec<String>>> = Rc::default();
+        let l = lines.clone();
+        let control = Rc::new(Control {
+            accounts: accounts.clone(),
+            desktop: Rc::new(|| Box::pin(async { Ok::<(), String>(()) })),
+            log: Rc::new(move |s: &str| l.borrow_mut().push(s.into())),
+            directory: None,
+        });
+        tokio::task::spawn_local(serve(listen(&sock).expect("listen"), control, futures_util::future::pending()));
+        Joined { accounts, sock, host, lines, accounts_lines: w.lines }
+    }
+
+    async fn post(sock: &str, path: &str, body: &str) -> (u16, Value) {
+        let (s, text) = crate::control::call(sock, "POST", path, Some(body.into()), Duration::from_secs(10)).await.expect("answer");
+        (s, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    fn put() -> String {
+        json!({ "id": ID, "req": REQ, "link": LINK, "owner": "user-1", "epoch": 5 }).to_string()
+    }
+
+    fn probe() -> String {
+        json!({ "id": ID, "req": REQ, "probe": true, "owner": "user-1", "epoch": 5 }).to_string()
+    }
+
+    fn ops(j: &Joined) -> Vec<(i64, &'static str)> {
+        j.host.inputs.borrow().iter().map(|(n, m)| (*n, m.op())).collect()
+    }
+
+    #[test]
+    fn the_control_route_answers_204_only_after_an_accepted_ack_and_409_with_the_reason_otherwise() {
+        run(async {
+            use crate::supervisor::light_host::InputAck;
+            let j = serve_joined().await;
+            let path = "/accounts/2/join-input";
+
+            // accepted: 204, and the host got the put with the link, the owner and the epoch
+            assert_eq!(post(&j.sock, path, &put()).await, (204, Value::String(String::new())));
+            {
+                let sent = j.host.inputs.borrow();
+                let (n, m) = &sent[0];
+                assert_eq!((*n, m.op(), m.id.as_str(), m.req.as_str()), (2, "put", ID, REQ));
+                assert_eq!((m.link.as_deref(), m.owner.as_deref(), m.epoch), (Some(LINK), Some("user-1"), Some(5)));
+            }
+            assert_eq!(post(&j.sock, path, &json!({ "id": ID, "req": REQ }).to_string()).await.0, 204);
+            assert_eq!(post(&j.sock, path, &probe()).await.0, 204);
+            assert_eq!(ops(&j), [(2, "put"), (2, "revoke"), (2, "probe")]);
+
+            // refused by the host: 409 with its reason
+            for word in ["inactive", "cap", "rebound", "malformed", "unsupported"] {
+                *j.host.script.borrow_mut() = Rc::new(move |_, _| (0, InputAck::Refused(word)));
+                assert_eq!(post(&j.sock, path, &put()).await, (409, json!({ "reason": word })), "{word}");
+                assert_eq!(post(&j.sock, path, &probe()).await, (409, json!({ "reason": word })), "{word}");
+            }
+            j.host.inputs.borrow_mut().clear();
+
+            // no answer in time: one revoke after a put, none after a probe
+            *j.host.script.borrow_mut() = Rc::new(|_, m| if m.op() == "revoke" { (10, InputAck::Accepted) } else { (30, InputAck::Timeout) });
+            assert_eq!(post(&j.sock, path, &put()).await, (409, json!({ "reason": "timeout" })));
+            assert_eq!(ops(&j), [(2, "put"), (2, "revoke")]);
+            {
+                let sent = j.host.inputs.borrow();
+                assert_eq!((sent[1].1.id.as_str(), sent[1].1.req.as_str(), sent[1].1.link.is_none()), (ID, REQ, true));
+            }
+            j.host.inputs.borrow_mut().clear();
+            assert_eq!(post(&j.sock, path, &probe()).await, (409, json!({ "reason": "timeout" })));
+            assert_eq!(ops(&j), [(2, "probe")]);
+
+            // the host exited or was replaced: gone
+            j.host.inputs.borrow_mut().clear();
+            *j.host.script.borrow_mut() = Rc::new(|_, _| (0, InputAck::Gone));
+            assert_eq!(post(&j.sock, path, &put()).await, (409, json!({ "reason": "gone" })));
+            assert_eq!(ops(&j), [(2, "put")], "a gone host is not asked to revoke");
+
+            // a slot that is not wanted and running: nothing is sent
+            j.host.inputs.borrow_mut().clear();
+            assert_eq!(post(&j.sock, "/accounts/3/join-input", &put()).await, (409, json!({ "reason": "inactive" })));
+            assert!(j.host.inputs.borrow().is_empty());
+            assert_eq!(post(&j.sock, "/accounts/0/join-input", &put()).await.0, 404);
+
+            // bad bodies: 400, nothing sent
+            let with = |k: &str, v: Value| {
+                let mut b: Value = serde_json::from_str(&put()).expect("body");
+                b[k] = v;
+                b.to_string()
+            };
+            let bad = [
+                json!({ "id": ID, "req": REQ, "link": LINK, "probe": true, "owner": "user-1", "epoch": 5 }).to_string(),
+                json!({ "id": ID, "req": REQ, "probe": true, "link": LINK }).to_string(),
+                json!({ "id": ID, "req": REQ, "owner": "user-1" }).to_string(),
+                json!({ "id": ID, "req": REQ, "probe": true }).to_string(),
+                json!({ "id": ID, "req": REQ, "link": LINK, "owner": "user-1" }).to_string(),
+                with("id", json!("0123")),
+                with("id", json!(ID.to_uppercase())),
+                with("req", json!("fedcba98765432100")),
+                with("req", json!(7)),
+                with("link", json!("https://evil.example/meet/123456789012")),
+                with("link", json!(5)),
+                with("owner", json!("")),
+                with("epoch", json!("5")),
+                with("probe", json!("yes")),
+                "{nope".into(),
+                "[]".into(),
+                "\"text\"".into(),
+            ];
+            for body in &bad {
+                assert_eq!(post(&j.sock, path, body).await.0, 400, "{body}");
+            }
+            assert!(j.host.inputs.borrow().is_empty());
+
+            // the body limit and the method
+            assert_eq!(post(&j.sock, path, &"x".repeat(9 * 1024)).await, (413, json!({ "detail": "Request body too large" })));
+            assert_eq!(request(&j.sock, "GET", path).await.0, 405);
+            assert!(j.host.inputs.borrow().is_empty());
+
+            // a slot that stops while its put is awaited: the answer is not taken and the put is asked back; a probe is refused
+            // the same way and not revoked
+            *j.host.script.borrow_mut() = Rc::new(|_, m| if m.op() == "revoke" { (0, InputAck::Accepted) } else { (80, InputAck::Accepted) });
+            for (body, expected) in [(put(), vec![(2, "put"), (2, "revoke")]), (probe(), vec![(2, "probe")])] {
+                let sock = j.sock.clone();
+                let posting = tokio::task::spawn_local(async move { post(&sock, "/accounts/2/join-input", &body).await });
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                j.accounts.stop(Some(2)).await.expect("stop");
+                assert_eq!(posting.await.expect("task"), (409, json!({ "reason": "gone" })));
+                assert_eq!(ops(&j), expected);
+                j.host.inputs.borrow_mut().clear();
+                j.accounts.light(Some(2), None).await.expect("light");
+            }
+        });
+    }
+
+    #[test]
+    fn a_forwarded_input_is_in_no_log_line_and_no_error_text() {
+        run(async {
+            use crate::supervisor::light_host::InputAck;
+            let j = serve_joined().await;
+            let path = "/accounts/2/join-input";
+            let mut bodies: Vec<String> = Vec::new();
+            let mut record = |r: (u16, Value)| bodies.push(r.1.to_string());
+            // accepted, refused, timed out and gone
+            record(post(&j.sock, path, &put()).await);
+            for (delay, ack) in [(0, InputAck::Refused("cap")), (20, InputAck::Timeout), (0, InputAck::Gone)] {
+                *j.host.script.borrow_mut() = Rc::new(move |_, m| if m.op() == "revoke" { (5, InputAck::Accepted) } else { (delay, ack) });
+                record(post(&j.sock, path, &put()).await);
+            }
+            // the link where nothing should be: a bad id, another field, a broken body, a long one, a missing slot
+            record(post(&j.sock, path, &json!({ "id": LINK, "req": REQ, "link": LINK, "owner": "user-1", "epoch": 5 }).to_string()).await);
+            record(post(&j.sock, path, &json!({ "id": ID, "req": REQ, "link": format!("{LINK}%zz"), "owner": "user-1", "epoch": 5 }).to_string()).await);
+            record(post(&j.sock, path, &json!({ "id": ID, "req": REQ, "link": LINK, "owner": LINK, "epoch": LINK }).to_string()).await);
+            record(post(&j.sock, path, &format!("{{\"link\": \"{LINK}")).await);
+            record(post(&j.sock, path, &LINK.repeat(400)).await);
+            record(post(&j.sock, "/accounts/9/join-input", &put()).await);
+            record(post(&j.sock, "/accounts/0/join-input", &put()).await);
+            record(post(&j.sock, &format!("/accounts/2/join-input?link={LINK}"), &put()).await);
+            record(request(&j.sock, "GET", path).await);
+            assert!(bodies.len() >= 12);
+            for text in bodies.iter().chain(j.lines.borrow().iter()).chain(j.accounts_lines.borrow().iter()) {
+                assert!(!text.contains(MARKER), "{text}");
+            }
         });
     }
 }

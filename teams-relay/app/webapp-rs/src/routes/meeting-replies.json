@@ -1,0 +1,663 @@
+{
+  "_meta": {
+    "status": "Synthetic test data for the meeting join tests. Every value in it is fictitious.",
+    "derived_from": "The route replies and phone texts of the meeting join design (spec sections 1, 3, 4 and 8).",
+    "final_fixture_shape": "The tests read status, text and body of each success and refusal row, must_not_contain, reason_texts_phone_side and reference_lists. Every other key (id, source, trigger, locator, note, ruling) is an explanatory note, which the tests ignore.",
+    "rules_applied": [
+      "A value is written only where the design or the web app code gives it. No open value remains.",
+      "Every 400, 409, 500 and 503 body is {detail: text} (web.rs:56-59, http.ts:14, client.ts:41). Error rows carry status, text and that body.",
+      "Success bodies use fictitious values: command id 4242, obs 0123456789abcdef, ts 1700000000.",
+      "No reply may echo the link, the code, the passcode or any part of them (P:18, P:563). must_not_contain lists the synthetic strings the route tests search for."
+    ],
+    "source_values": "listed = the design states it. ruled = a rule of the design settles it. code = the web app code settles it.",
+    "revision": "Every refusal row has a status, a text and the body {detail: text}; rules R-3b, R-4 and C-1 apply."
+  },
+  "must_not_contain": [
+    "https://teams.microsoft.com/meet/123456789012?p=abc123",
+    "123456789012",
+    "abc123",
+    "19:meeting_ZmljdGl0aW91cw@thread.v2",
+    "00000000-0000-4000-8000-000000000001",
+    "00000000-0000-4000-8000-000000000002"
+  ],
+  "routes": {
+    "POST /api/meeting": {
+      "query": "a=<n>, explicit owned slot above 0",
+      "request_body": {
+        "name": "<chat name>"
+      },
+      "source": "S:121,169; P:574",
+      "success": [
+        {
+          "id": "M-S1",
+          "source": "listed",
+          "status": 200,
+          "note": "cold open or row older than 120 s: all empty; queues one meeting read when no read is pending (S:169, P:574)",
+          "body": {
+            "live": false,
+            "ok": false,
+            "ts": 0,
+            "obs": ""
+          }
+        },
+        {
+          "id": "M-S2",
+          "source": "listed",
+          "status": 200,
+          "note": "fresh row, live meeting with a target; obs is 16 hex characters (S:168)",
+          "body": {
+            "live": true,
+            "ok": true,
+            "ts": 1700000000,
+            "obs": "0123456789abcdef"
+          }
+        },
+        {
+          "id": "M-S3",
+          "source": "listed",
+          "status": 200,
+          "note": "unchanged refresh: same obs, later ts (P:574)",
+          "body": {
+            "live": true,
+            "ok": true,
+            "ts": 1700000030,
+            "obs": "0123456789abcdef"
+          }
+        },
+        {
+          "id": "M-S4",
+          "source": "derived",
+          "status": 200,
+          "note": "row fresh, live without a target: ok false and obs empty (S:168 'obs empty when nothing is observed')",
+          "body": {
+            "live": true,
+            "ok": false,
+            "ts": 1700000000,
+            "obs": ""
+          }
+        },
+        {
+          "id": "M-S5",
+          "source": "derived",
+          "status": 200,
+          "note": "row fresh, meeting not live",
+          "body": {
+            "live": false,
+            "ok": false,
+            "ts": 1700000000,
+            "obs": ""
+          }
+        }
+      ],
+      "refusals": [
+        {
+          "id": "M-R1",
+          "source": "listed",
+          "trigger": "a missing, 0, not an owned slot",
+          "status": 400,
+          "text": "Missing or invalid account",
+          "body": {
+            "detail": "Missing or invalid account"
+          },
+          "locator": "S:270",
+          "ruling": "explicit-slot guard ruling"
+        },
+        {
+          "id": "M-R2",
+          "source": "listed",
+          "trigger": "fresh read, slot excluded or binding unavailable, no positive probe (Node, broker, stale row included)",
+          "status": 409,
+          "text": "This account cannot join meetings.",
+          "body": {
+            "detail": "This account cannot join meetings."
+          },
+          "locator": "P:563,578"
+        },
+        {
+          "id": "M-R3",
+          "source": "ruled",
+          "trigger": "call ringing or in progress on the account",
+          "status": 409,
+          "text": "A call rings or is on in this account.",
+          "body": {
+            "detail": "A call rings or is on in this account."
+          },
+          "locator": "S:270,289; P:616",
+          "ruling": "R-3a; precedent routes/calls.rs:126"
+        },
+        {
+          "id": "M-R4",
+          "source": "ruled",
+          "trigger": "body is not a JSON object",
+          "status": 400,
+          "text": "Invalid JSON body",
+          "body": {
+            "detail": "Invalid JSON body"
+          },
+          "locator": "web.rs:117-122",
+          "ruling": "R-1"
+        },
+        {
+          "id": "M-R5",
+          "source": "ruled",
+          "trigger": "name missing, not a string, blank or over 200 UTF-16 units",
+          "status": 400,
+          "text": "Invalid chat name",
+          "body": {
+            "detail": "Invalid chat name"
+          },
+          "locator": "commands.rs:63-68",
+          "ruling": "R-1"
+        }
+      ]
+    },
+    "POST /api/call/join": {
+      "query": "a=<n>, explicit owned slot above 0",
+      "request_body": {
+        "name": "<chat name>",
+        "obs": "<16 hex characters>"
+      },
+      "source": "S:121,170,271; P:561-563,574",
+      "success": [
+        {
+          "id": "J-S1",
+          "source": "listed",
+          "status": 200,
+          "note": "queues join once for the chat; id is the command row id (integer, P:555), desktop is null (S:271)",
+          "body": {
+            "ok": true,
+            "id": 4242,
+            "desktop": null
+          }
+        },
+        {
+          "id": "J-S2",
+          "source": "ruled",
+          "status": 200,
+          "ruling": "R-3b",
+          "note": "repeat of the same chat join for the same obs while the first command is still pending: queue_once returns the same command id",
+          "body": {
+            "ok": true,
+            "id": 4242,
+            "desktop": null
+          }
+        }
+      ],
+      "refusals": [
+        {
+          "id": "J-R1",
+          "source": "listed",
+          "trigger": "a missing, 0, not an owned slot",
+          "status": 400,
+          "text": "Missing or invalid account",
+          "body": {
+            "detail": "Missing or invalid account"
+          },
+          "locator": "S:270",
+          "ruling": "explicit-slot guard ruling"
+        },
+        {
+          "id": "J-R2",
+          "source": "listed",
+          "trigger": "ineligible slot or unavailable binding, no obs known to the fresh note",
+          "status": 409,
+          "text": "This account cannot join meetings.",
+          "body": {
+            "detail": "This account cannot join meetings."
+          },
+          "locator": "P:563"
+        },
+        {
+          "id": "J-R3",
+          "source": "listed",
+          "trigger": "obs matches a previously issued fresh obs but eligibility is now lost, or the live probe fails (nothing queues)",
+          "status": 409,
+          "text": "The meeting check expired: open the chat again.",
+          "body": {
+            "detail": "The meeting check expired: open the chat again."
+          },
+          "locator": "P:563,578"
+        },
+        {
+          "id": "J-R4",
+          "source": "ruled",
+          "trigger": "call ringing or in progress (busy)",
+          "status": 409,
+          "text": "A call rings or is on in this account.",
+          "body": {
+            "detail": "A call rings or is on in this account."
+          },
+          "locator": "S:270,289; P:616",
+          "ruling": "R-3a"
+        },
+        {
+          "id": "J-R5",
+          "source": "ruled",
+          "trigger": "chat kind is not meeting",
+          "status": 409,
+          "text": "This chat is not a meeting.",
+          "body": {
+            "detail": "This chat is not a meeting."
+          },
+          "locator": "S:271,289",
+          "ruling": "R-3a"
+        },
+        {
+          "id": "J-R6a",
+          "source": "ruled",
+          "trigger": "fresh row, live false",
+          "status": 409,
+          "text": "The meeting is not live now.",
+          "body": {
+            "detail": "The meeting is not live now."
+          },
+          "locator": "S:289; P:563,574,616",
+          "ruling": "R-3a"
+        },
+        {
+          "id": "J-R6b",
+          "source": "ruled",
+          "trigger": "fresh row, live true, ok false (no target)",
+          "status": 409,
+          "text": "Teams gave no meeting to join from this chat. Paste its link instead.",
+          "body": {
+            "detail": "Teams gave no meeting to join from this chat. Paste its link instead."
+          },
+          "locator": "S:289; P:563,574,616",
+          "ruling": "R-3a"
+        },
+        {
+          "id": "J-R6c",
+          "source": "ruled",
+          "trigger": "note missing or older than 120 s",
+          "status": 409,
+          "text": "The meeting check expired: open the chat again.",
+          "body": {
+            "detail": "The meeting check expired: open the chat again."
+          },
+          "locator": "S:289; P:563,574",
+          "ruling": "R-3a"
+        },
+        {
+          "id": "J-R7a",
+          "source": "ruled",
+          "trigger": "obs absent or not a string",
+          "status": 400,
+          "text": "Missing obs",
+          "body": {
+            "detail": "Missing obs"
+          },
+          "locator": "S:170,289; web.rs:132-137",
+          "ruling": "R-3a"
+        },
+        {
+          "id": "J-R7b",
+          "source": "ruled",
+          "trigger": "obs is a string that is empty or different from the row's (an empty obs never matches)",
+          "status": 409,
+          "text": "The meeting check expired: open the chat again.",
+          "body": {
+            "detail": "The meeting check expired: open the chat again."
+          },
+          "locator": "S:170,289; P:574",
+          "ruling": "R-3a"
+        },
+        {
+          "id": "J-R8",
+          "source": "ruled",
+          "trigger": "a different join or joinlink is pending on the account (the same chat join with the same obs is J-S2)",
+          "status": 409,
+          "text": "A join is already on its way.",
+          "body": {
+            "detail": "A join is already on its way."
+          },
+          "locator": "S:271,289",
+          "ruling": "R-3b"
+        },
+        {
+          "id": "J-R9a",
+          "source": "ruled",
+          "trigger": "enqueue refused because the account takes no command (example: stopped)",
+          "status": 409,
+          "text": "This Teams account is stopped: start it from its page or from Settings",
+          "body": {
+            "detail": "This Teams account is stopped: start it from its page or from Settings"
+          },
+          "locator": "S:151; commands.rs:17-19,33-36",
+          "ruling": "R-4; the idle_reason text of the queue error is returned as it is"
+        },
+        {
+          "id": "J-R9b",
+          "source": "ruled",
+          "trigger": "enqueue fails inside the database",
+          "status": 500,
+          "text": "Internal error",
+          "body": {
+            "detail": "Internal error"
+          },
+          "locator": "web.rs:68-71",
+          "ruling": "R-4"
+        },
+        {
+          "id": "J-R10",
+          "source": "ruled",
+          "trigger": "body is not a JSON object",
+          "status": 400,
+          "text": "Invalid JSON body",
+          "body": {
+            "detail": "Invalid JSON body"
+          },
+          "locator": "web.rs:117-122",
+          "ruling": "R-1"
+        },
+        {
+          "id": "J-R11",
+          "source": "ruled",
+          "trigger": "name missing, not a string, blank or over 200 UTF-16 units",
+          "status": 400,
+          "text": "Invalid chat name",
+          "body": {
+            "detail": "Invalid chat name"
+          },
+          "locator": "commands.rs:63-68",
+          "ruling": "R-1"
+        }
+      ],
+      "after_enqueue": "A command that fails later carries one of the reason words (below) in the command result, not in this reply: the host's rebound, expired, stale-chat, not-live, no-target or unsupported is authoritative once queued (P:563, S:264,291). The result shape of the command row is outside this file."
+    },
+    "POST /api/call/join-link": {
+      "query": "a=<n>, explicit owned slot above 0",
+      "request_body": {
+        "link": "<pasted link>"
+      },
+      "source": "S:121,148-151,271; P:555,563,575-577",
+      "success": [
+        {
+          "id": "L-S1",
+          "source": "code",
+          "status": 200,
+          "note": "same json!({ok, id, desktop}) shape as the other join replies (routes/calls.rs:46,134); desktop is null because an eligible slot sends the sound to the app",
+          "body": {
+            "ok": true,
+            "id": 4242,
+            "desktop": null
+          }
+        }
+      ],
+      "refusals": [
+        {
+          "id": "L-R1",
+          "source": "listed",
+          "trigger": "a missing, 0, not an owned slot",
+          "status": 400,
+          "text": "Missing or invalid account",
+          "body": {
+            "detail": "Missing or invalid account"
+          },
+          "locator": "S:270",
+          "ruling": "explicit-slot guard ruling"
+        },
+        {
+          "id": "L-R2",
+          "source": "listed",
+          "trigger": "excluded slot or call_join not 1",
+          "status": 409,
+          "text": "This account cannot join meetings.",
+          "body": {
+            "detail": "This account cannot join meetings."
+          },
+          "locator": "P:563"
+        },
+        {
+          "id": "L-R3",
+          "source": "listed",
+          "trigger": "put refused by the supervisor or host with unsupported or inactive",
+          "status": 409,
+          "text": "This account cannot join meetings.",
+          "body": {
+            "detail": "This account cannot join meetings."
+          },
+          "locator": "P:563; S:151"
+        },
+        {
+          "id": "L-R4",
+          "source": "listed",
+          "trigger": "link grammar not accepted (parse_link gives None)",
+          "status": 400,
+          "text": "This is not a Teams meeting link.",
+          "body": {
+            "detail": "This is not a Teams meeting link."
+          },
+          "locator": "P:563 ('grammar (400)'); P:616"
+        },
+        {
+          "id": "L-R5",
+          "source": "ruled",
+          "trigger": "call ringing or in progress (busy)",
+          "status": 409,
+          "text": "A call rings or is on in this account.",
+          "body": {
+            "detail": "A call rings or is on in this account."
+          },
+          "locator": "S:270; P:563,616",
+          "ruling": "R-3a"
+        },
+        {
+          "id": "L-R6",
+          "source": "ruled",
+          "trigger": "a joinlink already pending on the account",
+          "status": 409,
+          "text": "A join is already on its way.",
+          "body": {
+            "detail": "A join is already on its way."
+          },
+          "locator": "S:271; P:563",
+          "ruling": "R-3b"
+        },
+        {
+          "id": "L-R7",
+          "source": "ruled",
+          "trigger": "put refused with rebound (owner or epoch changed)",
+          "status": 409,
+          "text": "The account changed: select it again.",
+          "body": {
+            "detail": "The account changed: select it again."
+          },
+          "locator": "S:149-150; P:563",
+          "ruling": "R-4"
+        },
+        {
+          "id": "L-R8",
+          "source": "ruled",
+          "trigger": "put refused with cap (5th input of the slot or 65th in all)",
+          "status": 409,
+          "text": "Too many links are waiting: try again in a minute.",
+          "body": {
+            "detail": "Too many links are waiting: try again in a minute."
+          },
+          "locator": "S:149-150; P:563",
+          "ruling": "R-4"
+        },
+        {
+          "id": "L-R9",
+          "source": "ruled",
+          "trigger": "put refused with malformed (bad id or req, made by the route)",
+          "status": 409,
+          "text": "The link could not be handed over: try again.",
+          "body": {
+            "detail": "The link could not be handed over: try again."
+          },
+          "locator": "S:149",
+          "ruling": "C-1"
+        },
+        {
+          "id": "L-R10",
+          "source": "ruled",
+          "trigger": "put answers timeout (3 s host wait, after the revoke wait)",
+          "status": 409,
+          "text": "The meeting service did not answer: try again.",
+          "body": {
+            "detail": "The meeting service did not answer: try again."
+          },
+          "locator": "S:149; P:253",
+          "ruling": "R-4"
+        },
+        {
+          "id": "L-R11",
+          "source": "ruled",
+          "trigger": "put answers gone (the child exited)",
+          "status": 409,
+          "text": "The account stopped: try again when it is running.",
+          "body": {
+            "detail": "The account stopped: try again when it is running."
+          },
+          "locator": "S:149",
+          "ruling": "R-4"
+        },
+        {
+          "id": "L-R12",
+          "source": "ruled",
+          "trigger": "transport failure to the supervisor socket (no socket, refused connection, socket bound 6 s exhausted)",
+          "status": 503,
+          "text": "The meeting service is not reachable.",
+          "body": {
+            "detail": "The meeting service is not reachable."
+          },
+          "locator": "P:253; control.rs:96,133",
+          "ruling": "R-4"
+        },
+        {
+          "id": "L-R13a",
+          "source": "ruled",
+          "trigger": "queueing fails after a 204 because the account takes no command (revoke sent first)",
+          "status": 409,
+          "text": "This Teams account is stopped: start it from its page or from Settings",
+          "body": {
+            "detail": "This Teams account is stopped: start it from its page or from Settings"
+          },
+          "locator": "S:151; commands.rs:17-19,33-36",
+          "ruling": "R-4"
+        },
+        {
+          "id": "L-R13b",
+          "source": "ruled",
+          "trigger": "queueing fails after a 204 inside the database (revoke sent first)",
+          "status": 500,
+          "text": "Internal error",
+          "body": {
+            "detail": "Internal error"
+          },
+          "locator": "S:151; web.rs:68-71",
+          "ruling": "R-4"
+        },
+        {
+          "id": "L-R14",
+          "source": "ruled",
+          "trigger": "body is not a JSON object",
+          "status": 400,
+          "text": "Invalid JSON body",
+          "body": {
+            "detail": "Invalid JSON body"
+          },
+          "locator": "web.rs:117-122",
+          "ruling": "R-1"
+        },
+        {
+          "id": "L-R15",
+          "source": "ruled",
+          "trigger": "link absent or not a string",
+          "status": 400,
+          "text": "Missing link",
+          "body": {
+            "detail": "Missing link"
+          },
+          "locator": "web.rs:132-137",
+          "ruling": "R-1"
+        }
+      ],
+      "after_enqueue": "Same as POST /api/call/join: a joinlink command that the host fails (bad-link, expired, rebound, unsupported) shows the reason word in the command result, never in this reply."
+    }
+  },
+  "reason_texts_phone_side": {
+    "note": "Exact texts of the eight command reasons as the PHONE shows them (P:616). expired has one text per entry (report R-7): the phone picks by the entry it used.",
+    "busy": "A call rings or is on in this account.",
+    "not-live": "The meeting is not live now.",
+    "no-target": "Teams gave no meeting to join from this chat. Paste its link instead.",
+    "stale-chat": "The chat changed: open it again.",
+    "bad-link": "This is not a Teams meeting link.",
+    "expired": {
+      "chat": "The meeting check expired: open the chat again.",
+      "link": "The link was not used in time: paste it again."
+    },
+    "rebound": "The account changed: select it again.",
+    "unsupported": "This account cannot join meetings."
+  },
+  "reference_lists": {
+    "note": "Lists the contract tests pin in Rust and TypeScript (P:19). Included only because the replies reference them.",
+    "end_words": [
+      "left",
+      "cancelled",
+      "ended",
+      "removed",
+      "denied",
+      "not-found",
+      "mismatch",
+      "refused",
+      "media",
+      "timeout",
+      "error"
+    ],
+    "phases_rust": [
+      "joining",
+      "lobby",
+      "in",
+      "ended"
+    ],
+    "phases_typescript_const": [
+      "joining",
+      "lobby",
+      "in"
+    ],
+    "meeting_keys": [
+      "phase",
+      "end",
+      "count",
+      "waiting",
+      "people"
+    ],
+    "people_keys": [
+      "name",
+      "muted",
+      "lobby"
+    ],
+    "command_reasons": [
+      "busy",
+      "not-live",
+      "no-target",
+      "stale-chat",
+      "bad-link",
+      "expired",
+      "rebound",
+      "unsupported"
+    ],
+    "reasons_by_entry": {
+      "chat": [
+        "busy",
+        "not-live",
+        "no-target",
+        "stale-chat",
+        "expired",
+        "rebound",
+        "unsupported"
+      ],
+      "link": [
+        "busy",
+        "bad-link",
+        "expired",
+        "rebound",
+        "unsupported"
+      ]
+    },
+    "phases_relation": "phases_rust minus ended equals phases_typescript_const"
+  }
+}

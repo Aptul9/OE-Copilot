@@ -27,6 +27,7 @@ import { CallDevices } from "./CallDevices";
 import { Calls } from "./Calls";
 import { ChatList } from "./ChatList";
 import { Conversation } from "./Conversation";
+import { MeetingSurface } from "./MeetingSurface";
 import { relayHost, RelayTokenDialog } from "./RelayToken";
 import { StatusPanel } from "./StatusPanel";
 import {
@@ -101,6 +102,8 @@ import {
   type Unread,
 } from "@/lib/client";
 import { useInUse } from "@/lib/in-use";
+import { askedMeeting, type AskedMeeting, type Placing } from "@/lib/meeting";
+import { placingAfter, placingSet } from "@/lib/meeting-feed";
 import { closeChatNotification, enablePush, pushState } from "@/lib/push";
 import { Ringer } from "@/lib/ring";
 import { showViewing } from "@/lib/viewing";
@@ -157,6 +160,9 @@ function SignInButton({
 export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
   const [acc, setAcc] = useState(0);
   const [accounts, setAccounts] = useState<Account[] | null>(null);
+  // a meeting another page asked to join (askedMeeting): kept until the account list is in, then its link until its dialog closes
+  const [asked, setAsked] = useState("");
+  const askedRef = useRef<AskedMeeting | null>(null);
   const [limits, setLimits] = useState<{ max: number | null }>({ max: null });
   const [listTab, setListTab] = useState<ListTab>("chats");
   const [pane, setPane] = useState<"main" | "desktop">("main");
@@ -167,8 +173,13 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
   const [callLog, setCallLog] = useState<CallLogEntry[] | null>(null);
   // the calls ringing now in every account of the user, whichever is on screen, and the calls in progress (active)
   const [calls, setCalls] = useState<RingingCall[]>([]);
-  // a call placed from here, from the tap on Call until its account shows it in progress (placeCall)
-  const [placing, setPlacing] = useState<{ acc: number; name: string } | null>(null);
+  // a call placed from here, or a meeting joined from here (join), from the tap until its account shows it in progress
+  // (placeCall, MeetingSurface)
+  const [placing, setPlacing] = useState<Placing | null>(null);
+  // the account list is fresh: false from the loss of the event stream until the next list, which hides Join
+  const [streamUp, setStreamUp] = useState(false);
+  // the last callend event of the stream: the meetings that ended in the last seconds
+  const [callEnds, setCallEnds] = useState<unknown>(null);
   const [seenAct, setSeenAct] = useState<Record<number, string[]>>({});
   // the notifications of the account seen here when the Calls list opened: its missed calls not seen then keep their
   // dot while it stays open, and the ones of the new account when the account changes under it
@@ -240,6 +251,18 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
     answered?.inProgress(calls.filter((c) => c.active).map((c) => c.acc));
   }, [answered, calls]);
   useEffect(() => () => answered?.stopAll(), [answered]);
+  // the sound of a meeting joined from here starts as that of a call placed from here, and stops with a join that failed
+  const stopMeetingSound = useCallback(
+    (n: number) => {
+      if (!callsRef.current.some((x) => x.acc === n && x.active)) answered?.stop(n);
+    },
+    [answered],
+  );
+  // the banner of a join on its way, which only the join that set it clears (from)
+  const setJoinPlacing = useCallback(
+    (next: Placing | null, from?: Placing) => setPlacing((p) => placingSet(p, next, from)),
+    [],
+  );
   // Teams' own mute of the calls in progress, as the agents read it, and the microphone of this device, which goes
   // silent at once on a press and then follows Teams (mute.ts)
   const [mutes, setMutes] = useState<Record<number, MuteView>>({});
@@ -306,6 +329,7 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
     setSeenAct((all) => ({ ...all, [n]: seen }));
   }, []);
 
+  const dropAsked = useCallback(() => setAsked(""), []);
   const selectAccount = useCallback(
     (n: number) => {
       switchTo(n);
@@ -318,9 +342,18 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
     (d: { accounts: Account[]; max: number | null }) => {
       accountsRef.current = d.accounts;
       setAccounts(d.accounts);
+      setStreamUp(true);
       setLimits({ max: d.max });
       // the account menu counts the notifications of every account, not only of the selected one
       setSeenAct(loadSeen(d.accounts));
+      // the account a meeting is asked for comes first, and is not the one remembered
+      const meeting = askedRef.current;
+      if (meeting && d.accounts.length) {
+        askedRef.current = null;
+        setAsked(meeting.link);
+        const own = d.accounts.find((a) => a.email.toLowerCase() === meeting.email);
+        if (own) return switchTo(own.slot);
+      }
       if (d.accounts.some((a) => a.slot === accRef.current)) return;
       const saved = Number(readStorage("acc")) || 0;
       const pick = d.accounts.find((a) => a.slot === saved) ?? d.accounts[0];
@@ -345,7 +378,9 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
     const want = Number(q.get("a")) || 0;
     if (want) writeStorage("acc", String(want));
     keepAppStart(appStart(window.location.search));
-    if (want || q.has("app")) window.history.replaceState(null, "", "/");
+    const meeting = askedMeeting(window.location.hash);
+    if (meeting) askedRef.current = meeting;
+    if (meeting || want || q.has("app")) window.history.replaceState(null, "", "/");
   }, []);
 
   // server-sent events: account list, health, chats, activity and the open chat, pushed on change
@@ -366,8 +401,9 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
     on<RingingCall[]>("calls", (c) => {
       setCalls(c);
       // a call placed from here is in progress: its own banner takes over, and stays gone once it is over
-      setPlacing((p) => (p && c.some((x) => x.acc === p.acc && x.active) ? null : p));
+      setPlacing((p) => placingAfter(p, c));
     });
+    on<unknown>("callend", setCallEnds);
     on<Health>("health", own(setHealth));
     on<Chat[]>("chats", own(setChats));
     on<{ ts: number; items: ActivityItem[] }>("activity", own((d) => noteActivity(acc, d, listRef.current)));
@@ -375,8 +411,9 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
     on<{ chat: string; rows: Message[]; open?: OpenStatus | null }>("messages", own(setMessages));
     let retry: ReturnType<typeof setTimeout> | undefined;
     es.onerror = () => {
-      // without the stream no call is known to ring: the ring stops until it is back
+      // without the stream no call is known to ring: the ring stops until it is back, and Join waits for a fresh list
       setCalls([]);
+      setStreamUp(false);
       // a stream refused with 401 means the session is over
       void fetch("/api/accounts", { credentials: "same-origin" }).then((r) => {
         if (r.status === 401) toLogin();
@@ -653,6 +690,8 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
   const chatOf = (name: string) => (chats ?? []).find((c) => c.name === name)?.name ?? null;
 
   const current = accounts?.find((a) => a.slot === acc);
+  // the chat on screen in the main pane, for Join
+  const shownChat = pane === "main" && openChat && acc > 0 ? { name: openChat, kind: (chats ?? []).find((c) => c.name === openChat)?.kind ?? "" } : null;
   // the person of a 1:1 chat can be called from an account that runs (in the browsers container or on another
   // computer), with no call on it and none being placed
   const callable = (name: string) =>
@@ -743,310 +782,330 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
   );
 
   return (
-    <div className="flex h-dvh overflow-hidden bg-background">
-      <CallBanner
-        calls={calls}
-        placing={placing}
-        accounts={accounts}
-        ringer={ringer}
-        onSelect={selectAccount}
-        onAnswer={answerCall}
-        onHangUp={hangUpCall}
-        audio={callAudio}
-        mutes={mutes}
-        onMute={(n, on) => void muteCall(n, on)}
-        onTapToHear={(n) => answered?.resume(n)}
-        devicesPanel={(n) => (
-          <CallDevices
-            chosen={devices}
-            onChange={(d) => pickDevices(n, d)}
-            level={() => answered?.get(n)?.micLevel() ?? 0}
-            micFallback={callAudio[n]?.micFallback}
-            speakerFallback={callAudio[n]?.speakerFallback}
-          />
-        )}
-      />
-      <aside className={cn("flex w-full shrink-0 flex-col border-r bg-sidebar md:w-[22rem] xl:w-[25rem]", phoneShowsMain && "max-md:hidden")}>
-        <div className="flex items-center gap-1 px-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] pb-2 md:pt-2">
-          <AccountMenu
-            user={user}
+    <MeetingSurface
+      acc={acc}
+      account={current}
+      chat={shownChat}
+      calls={calls}
+      placing={placing}
+      setPlacing={setJoinPlacing}
+      streamUp={streamUp}
+      visible={onScreen}
+      callEnds={callEnds}
+      startSound={startRelayAudio}
+      stopSound={stopMeetingSound}
+      asked={asked}
+      onAsked={dropAsked}
+    >
+      {({ headerJoin, sidebarJoin }) => (
+        <div className="flex h-dvh overflow-hidden bg-background">
+          <CallBanner
+            calls={calls}
+            placing={placing}
             accounts={accounts}
-            current={current}
-            unreadOf={unreadOf}
-            others={others}
-            canAdd={canAdd}
-            addLabel={addLabel}
-            adding={adding}
+            ringer={ringer}
             onSelect={selectAccount}
-            onAdd={() => void addAccount()}
-            addHref={names.enabled ? "/settings?add-account=1" : undefined}
-            onAddRelay={() => void addRelayAccount()}
-            onOpenDesktop={openDesktop}
-            onRemove={setRemoving}
-            onSignOut={() => void authClient.signOut().then(toLogin)}
-            appPage={appPage}
-            names={names}
-          />
-          <StatusPanel
-            acc={acc}
-            accountName={current ? identityOf(current, names).name : ""}
-            health={health}
-            pushOff={pushOff}
-            onEnablePush={() => void turnOnPush()}
-          />
-        </div>
-
-        {!noAccounts && (
-          <Tabs value={activeTab} onValueChange={selectTab} className="px-3 pb-2 max-md:hidden">
-            <TabsList className="h-9 w-full">
-              {tabs.map((t) => (
-                <TabsTrigger key={t.id} value={t.id} className="gap-1.5">
-                  <t.icon />
-                  {t.label}
-                  <CountBadge n={t.count} red={t.red} />
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
-        )}
-
-        {current?.stopped && (
-          <div className="px-3 pb-2">
-            <Alert>
-              <PowerOffIcon />
-              <AlertTitle>This account is stopped</AlertTitle>
-              <AlertDescription>
-                <p>Still signed in to Microsoft. The chats are the last ones read: no new messages or notifications until you start it.</p>
-                <Button size="sm" className="mt-2 h-9 md:h-8" disabled={toggling === current.slot} onClick={() => void startAccount(current)}>
-                  {toggling === current.slot ? <Spinner /> : <PowerIcon />}
-                  Start
-                </Button>
-              </AlertDescription>
-            </Alert>
-          </div>
-        )}
-        {current && idleChecked(current) && !needsLogin(current) && (
-          <div className="px-3 pb-2">
-            <Alert>
-              <ClockIcon />
-              <AlertTitle>Checked every {hours(current.checkEvery)}</AlertTitle>
-              <AlertDescription>
-                <p>{checkLine(current)}. The chats and counts are those of the last check: the browser runs only during a check.</p>
-                <Button size="sm" className="mt-2 h-9 md:h-8" disabled={current.nextCheck === 0} onClick={() => void checkNow(current)}>
-                  <RefreshCwIcon />
-                  {current.nextCheck === 0 ? "Check asked" : "Check now"}
-                </Button>
-              </AlertDescription>
-            </Alert>
-          </div>
-        )}
-        {current?.checking && current.teams !== "login" && (
-          <div className="px-3 pb-2">
-            <Alert>
-              <Spinner />
-              <AlertTitle>Checking now</AlertTitle>
-              <AlertDescription>The browser reads the chats and the notifications of Teams, then stops again.</AlertDescription>
-            </Alert>
-          </div>
-        )}
-        {current?.relay && (needsLogin(current) || relayOffline(current)) && (
-          <div className="px-3 pb-2">
-            {needsLogin(current) ? (
-              <Alert className="border-warning/40 bg-warning/10">
-                <TriangleAlertIcon className="text-warning" />
-                <AlertTitle>Microsoft sign-in needed</AlertTitle>
-                <AlertDescription>Sign in with password and MFA in the TeamsRelay window on {relayHost(current)}.</AlertDescription>
-              </Alert>
-            ) : (
-              <Alert>
-                <LaptopIcon />
-                <AlertTitle>{current.relaySeen ? `Relay on ${relayHost(current)} not connected` : "Waiting for the relay of the other computer"}</AlertTitle>
-                <AlertDescription>
-                  {current.relaySeen
-                    ? `Last sync at ${clock(current.relaySeen)}: the chats are those it sent then. Start the relay again on that computer.`
-                    : "Start the relay on the other computer with the two lines of relay.env shown when the account was added."}
-                </AlertDescription>
-              </Alert>
+            onAnswer={answerCall}
+            onHangUp={hangUpCall}
+            audio={callAudio}
+            mutes={mutes}
+            onMute={(n, on) => void muteCall(n, on)}
+            onTapToHear={(n) => answered?.resume(n)}
+            devicesPanel={(n) => (
+              <CallDevices
+                chosen={devices}
+                onChange={(d) => pickDevices(n, d)}
+                level={() => answered?.get(n)?.micLevel() ?? 0}
+                micFallback={callAudio[n]?.micFallback}
+                speakerFallback={callAudio[n]?.speakerFallback}
+              />
             )}
-          </div>
-        )}
-        {current && !current.relay && (needsLogin(current) || (current.teams === "starting" && !current.checking)) && (
-          <div className="px-3 pb-2">
-            {current.teams === "starting" && !current.checking ? (
-              <Alert>
-                <Spinner />
-                <AlertTitle>Starting the browser</AlertTitle>
-                <AlertDescription>It takes up to two minutes, then sign in to Microsoft.</AlertDescription>
-              </Alert>
-            ) : (
-              <Alert className="border-warning/40 bg-warning/10">
-                <TriangleAlertIcon className="text-warning" />
-                <AlertTitle>{signedInOnce(current) ? "Microsoft sign-in needed" : addingTitle(accounts ?? [])}</AlertTitle>
-                <AlertDescription>
-                  {idleChecked(current) ? (
-                    <p>
-                      Found by the check{current.checked ? ` of ${clock(current.checked)}` : ""}. Start a check: its browser waits ten minutes for the
-                      sign-in, with password and MFA in the remote Teams.
-                    </p>
-                  ) : signedInOnce(current) ? (
-                    <p>Sign in with password and MFA in the remote browser of this account.</p>
-                  ) : (
-                    <p>Sign in to Microsoft with password and MFA in the remote browser of this account: its chats show up within a minute.</p>
-                  )}
-                  <SignInButton a={current} size="sm" className="mt-2 h-9 md:h-8" onDesktop={openDesktop} onCheck={(a) => void checkNow(a)} />
-                </AlertDescription>
-              </Alert>
+          />
+          <aside className={cn("flex w-full shrink-0 flex-col border-r bg-sidebar md:w-[22rem] xl:w-[25rem]", phoneShowsMain && "max-md:hidden")}>
+            <div className="flex items-center gap-1 px-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] pb-2 md:pt-2">
+              <AccountMenu
+                user={user}
+                accounts={accounts}
+                current={current}
+                unreadOf={unreadOf}
+                others={others}
+                canAdd={canAdd}
+                addLabel={addLabel}
+                adding={adding}
+                onSelect={selectAccount}
+                onAdd={() => void addAccount()}
+                addHref={names.enabled ? "/settings?add-account=1" : undefined}
+                onAddRelay={() => void addRelayAccount()}
+                onOpenDesktop={openDesktop}
+                onRemove={setRemoving}
+                onSignOut={() => void authClient.signOut().then(toLogin)}
+                appPage={appPage}
+                names={names}
+              />
+              {sidebarJoin}
+              <StatusPanel
+                acc={acc}
+                accountName={current ? identityOf(current, names).name : ""}
+                health={health}
+                pushOff={pushOff}
+                onEnablePush={() => void turnOnPush()}
+              />
+            </div>
+
+            {!noAccounts && (
+              <Tabs value={activeTab} onValueChange={selectTab} className="px-3 pb-2 max-md:hidden">
+                <TabsList className="h-9 w-full">
+                  {tabs.map((t) => (
+                    <TabsTrigger key={t.id} value={t.id} className="gap-1.5">
+                      <t.icon />
+                      {t.label}
+                      <CountBadge n={t.count} red={t.red} />
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+              </Tabs>
             )}
-          </div>
-        )}
-        {pushOff && !noAccounts && (
-          <div className="px-3 pb-2">
-            <div className="flex items-center gap-2.5 rounded-lg border bg-card px-3 py-2 text-sm">
-              <BellRingIcon className="size-4 shrink-0 text-primary" />
-              <span className="min-w-0 flex-1 text-muted-foreground">Notifications are off on this device</span>
-              <Button size="sm" variant="secondary" className="h-9 md:h-7" onClick={() => void turnOnPush()}>
-                Enable
-              </Button>
-            </div>
-          </div>
-        )}
-        <RingHint ringer={ringer} show={!!accounts?.some((a) => !a.stopped)} />
 
-        {noAccounts ? (
-          <Empty className="flex-1">
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <MessagesSquareIcon />
-              </EmptyMedia>
-              <EmptyTitle>No Teams account yet</EmptyTitle>
-              <EmptyDescription>Add an account, then sign in to Microsoft in its remote browser. Chats show up within a minute.</EmptyDescription>
-            </EmptyHeader>
-            <EmptyContent>
-              <Button className="h-10 md:h-9" disabled={!canAdd || adding} onClick={() => void addAccount()}>
-                {adding ? <Spinner /> : <PlusIcon />}
-                {adding ? "Starting the browser…" : addLabel}
-              </Button>
-              {canAdd && (
-                <Button variant="outline" className="h-10 md:h-9" disabled={adding} onClick={() => void addRelayAccount()}>
-                  <LaptopIcon />
-                  Add from another computer
-                </Button>
-              )}
-            </EmptyContent>
-          </Empty>
-        ) : listTab === "activity" ? (
-          <Activity
-            acc={acc}
-            feed={acc ? activity : { ts: 0, items: [] }}
-            refreshing={refreshing}
-            onRefresh={() => void refreshActivity()}
-            resolve={resolveActivity}
-            onOpenChat={(c) => {
-              setPane("main");
-              setOpenChat(c);
-            }}
-          />
-        ) : listTab === "calls" ? (
-          <Calls
-            acc={acc}
-            ringing={calls.find((c) => c.acc === acc && !c.active)}
-            missed={acc ? (activity?.items ?? []).filter(isMissedCall) : []}
-            log={acc ? (callLog ?? []) : []}
-            seen={callsSeen?.acc === acc ? callsSeen.seen : (seenAct[acc] ?? null)}
-            chatOf={chatOf}
-            onOpenChat={(c) => {
-              setPane("main");
-              setOpenChat(c);
-            }}
-          />
-        ) : (
-          <ChatList acc={acc} chats={acc ? chats : []} selected={openChat} onOpen={(c) => {
-            setPane("main");
-            setOpenChat(c);
-          }} />
-        )}
-        {phoneNav}
-      </aside>
+            {current?.stopped && (
+              <div className="px-3 pb-2">
+                <Alert>
+                  <PowerOffIcon />
+                  <AlertTitle>This account is stopped</AlertTitle>
+                  <AlertDescription>
+                    <p>Still signed in to Microsoft. The chats are the last ones read: no new messages or notifications until you start it.</p>
+                    <Button size="sm" className="mt-2 h-9 md:h-8" disabled={toggling === current.slot} onClick={() => void startAccount(current)}>
+                      {toggling === current.slot ? <Spinner /> : <PowerIcon />}
+                      Start
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              </div>
+            )}
+            {current && idleChecked(current) && !needsLogin(current) && (
+              <div className="px-3 pb-2">
+                <Alert>
+                  <ClockIcon />
+                  <AlertTitle>Checked every {hours(current.checkEvery)}</AlertTitle>
+                  <AlertDescription>
+                    <p>{checkLine(current)}. The chats and counts are those of the last check: the browser runs only during a check.</p>
+                    <Button size="sm" className="mt-2 h-9 md:h-8" disabled={current.nextCheck === 0} onClick={() => void checkNow(current)}>
+                      <RefreshCwIcon />
+                      {current.nextCheck === 0 ? "Check asked" : "Check now"}
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              </div>
+            )}
+            {current?.checking && current.teams !== "login" && (
+              <div className="px-3 pb-2">
+                <Alert>
+                  <Spinner />
+                  <AlertTitle>Checking now</AlertTitle>
+                  <AlertDescription>The browser reads the chats and the notifications of Teams, then stops again.</AlertDescription>
+                </Alert>
+              </div>
+            )}
+            {current?.relay && (needsLogin(current) || relayOffline(current)) && (
+              <div className="px-3 pb-2">
+                {needsLogin(current) ? (
+                  <Alert className="border-warning/40 bg-warning/10">
+                    <TriangleAlertIcon className="text-warning" />
+                    <AlertTitle>Microsoft sign-in needed</AlertTitle>
+                    <AlertDescription>Sign in with password and MFA in the TeamsRelay window on {relayHost(current)}.</AlertDescription>
+                  </Alert>
+                ) : (
+                  <Alert>
+                    <LaptopIcon />
+                    <AlertTitle>{current.relaySeen ? `Relay on ${relayHost(current)} not connected` : "Waiting for the relay of the other computer"}</AlertTitle>
+                    <AlertDescription>
+                      {current.relaySeen
+                        ? `Last sync at ${clock(current.relaySeen)}: the chats are those it sent then. Start the relay again on that computer.`
+                        : "Start the relay on the other computer with the two lines of relay.env shown when the account was added."}
+                    </AlertDescription>
+                  </Alert>
+                )}
+              </div>
+            )}
+            {current && !current.relay && (needsLogin(current) || (current.teams === "starting" && !current.checking)) && (
+              <div className="px-3 pb-2">
+                {current.teams === "starting" && !current.checking ? (
+                  <Alert>
+                    <Spinner />
+                    <AlertTitle>Starting the browser</AlertTitle>
+                    <AlertDescription>It takes up to two minutes, then sign in to Microsoft.</AlertDescription>
+                  </Alert>
+                ) : (
+                  <Alert className="border-warning/40 bg-warning/10">
+                    <TriangleAlertIcon className="text-warning" />
+                    <AlertTitle>{signedInOnce(current) ? "Microsoft sign-in needed" : addingTitle(accounts ?? [])}</AlertTitle>
+                    <AlertDescription>
+                      {idleChecked(current) ? (
+                        <p>
+                          Found by the check{current.checked ? ` of ${clock(current.checked)}` : ""}. Start a check: its browser waits ten minutes for the
+                          sign-in, with password and MFA in the remote Teams.
+                        </p>
+                      ) : signedInOnce(current) ? (
+                        <p>Sign in with password and MFA in the remote browser of this account.</p>
+                      ) : (
+                        <p>Sign in to Microsoft with password and MFA in the remote browser of this account: its chats show up within a minute.</p>
+                      )}
+                      <SignInButton a={current} size="sm" className="mt-2 h-9 md:h-8" onDesktop={openDesktop} onCheck={(a) => void checkNow(a)} />
+                    </AlertDescription>
+                  </Alert>
+                )}
+              </div>
+            )}
+            {pushOff && !noAccounts && (
+              <div className="px-3 pb-2">
+                <div className="flex items-center gap-2.5 rounded-lg border bg-card px-3 py-2 text-sm">
+                  <BellRingIcon className="size-4 shrink-0 text-primary" />
+                  <span className="min-w-0 flex-1 text-muted-foreground">Notifications are off on this device</span>
+                  <Button size="sm" variant="secondary" className="h-9 md:h-7" onClick={() => void turnOnPush()}>
+                    Enable
+                  </Button>
+                </div>
+              </div>
+            )}
+            <RingHint ringer={ringer} show={!!accounts?.some((a) => !a.stopped)} />
 
-      <main className={cn("min-w-0 flex-1 flex-col", phoneShowsMain ? "flex" : "hidden md:flex")}>
-        {deskOpened && acc > 0 && (
-          <div className={cn("min-h-0 flex-1 flex-col bg-background", pane === "desktop" ? "flex" : "hidden")}>
-            <div className="flex h-12 shrink-0 items-center gap-2 border-b px-3 max-md:h-[calc(3rem+env(safe-area-inset-top))] max-md:pt-[env(safe-area-inset-top)]">
-              <MonitorIcon className="size-4 text-muted-foreground" />
-              <span className="min-w-0 flex-1 truncate text-sm font-medium">Remote Teams · {current ? accName(current) : ""}</span>
-              <Button asChild variant="ghost" size="sm" className="h-9 md:h-8">
-                <a href={deskUrl(acc)} target="_blank" rel="noopener">
-                  <ExternalLinkIcon />
-                  Full screen
-                </a>
-              </Button>
-            </div>
-            {/* the microphone for a call answered here, also where DESKTOP_URL is another origin */}
-            <iframe src={deskUrl(acc)} title="Remote Teams desktop" allow="microphone; autoplay" className="min-h-0 w-full flex-1 border-0" />
-          </div>
-        )}
-        {pane === "main" &&
-          (openChat && acc > 0 ? (
-            <Conversation
-              key={`${acc}:${openChat}`}
-              acc={acc}
-              chat={openChat}
-              ownName={current?.name}
-              entry={(chats ?? []).find((c) => c.name === openChat)}
-              rows={messages?.chat === openChat ? messages.rows : null}
-              open={messages?.chat === openChat ? (messages.open ?? null) : null}
-              stopped={!!current && (current.stopped || current.checkEvery > 0)}
-              stoppedText={current?.checkEvery && !current.stopped ? "Runs only during its checks: set it to always on in Settings to send" : undefined}
-              others={others}
-              otherCalls={otherCalls}
-              onBack={() => setOpenChat(null)}
-              onCall={callable(openChat) ? () => void placeCall(acc, openChat) : undefined}
-              callHost={current?.relay && !current.callAudio ? relayHost(current) : undefined}
-            />
-          ) : (
-            <Empty className="flex-1">
-              <EmptyHeader>
-                <EmptyMedia variant="icon">
-                  <MessagesSquareIcon />
-                </EmptyMedia>
-                <EmptyTitle>{noAccounts ? "Welcome to TeamsRelay" : beingAdded ? addingTitle(accounts ?? []) : "Select a conversation"}</EmptyTitle>
-                <EmptyDescription>
-                  {noAccounts
-                    ? "Add your first Teams account from the panel on the left."
-                    : beingAdded
-                      ? "Sign in to Microsoft in the remote browser of this account, with password and MFA: its chats show up here within a minute."
-                      : `The chats of ${current ? accName(current) : "this account"} are on the left. Messages you send here go out from Teams.`}
-                </EmptyDescription>
-              </EmptyHeader>
-              {beingAdded && needsLogin(beingAdded) && (
+            {noAccounts ? (
+              <Empty className="flex-1">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <MessagesSquareIcon />
+                  </EmptyMedia>
+                  <EmptyTitle>No Teams account yet</EmptyTitle>
+                  <EmptyDescription>Add an account, then sign in to Microsoft in its remote browser. Chats show up within a minute.</EmptyDescription>
+                </EmptyHeader>
                 <EmptyContent>
-                  <SignInButton a={beingAdded} className="h-10 md:h-9" onDesktop={openDesktop} onCheck={(a) => void checkNow(a)} />
+                  <Button className="h-10 md:h-9" disabled={!canAdd || adding} onClick={() => void addAccount()}>
+                    {adding ? <Spinner /> : <PlusIcon />}
+                    {adding ? "Starting the browser…" : addLabel}
+                  </Button>
+                  {canAdd && (
+                    <Button variant="outline" className="h-10 md:h-9" disabled={adding} onClick={() => void addRelayAccount()}>
+                      <LaptopIcon />
+                      Add from another computer
+                    </Button>
+                  )}
                 </EmptyContent>
-              )}
-            </Empty>
-          ))}
-        {pane === "desktop" && phoneNav}
-      </main>
+              </Empty>
+            ) : listTab === "activity" ? (
+              <Activity
+                acc={acc}
+                feed={acc ? activity : { ts: 0, items: [] }}
+                refreshing={refreshing}
+                onRefresh={() => void refreshActivity()}
+                resolve={resolveActivity}
+                onOpenChat={(c) => {
+                  setPane("main");
+                  setOpenChat(c);
+                }}
+              />
+            ) : listTab === "calls" ? (
+              <Calls
+                acc={acc}
+                ringing={calls.find((c) => c.acc === acc && !c.active)}
+                missed={acc ? (activity?.items ?? []).filter(isMissedCall) : []}
+                log={acc ? (callLog ?? []) : []}
+                seen={callsSeen?.acc === acc ? callsSeen.seen : (seenAct[acc] ?? null)}
+                chatOf={chatOf}
+                onOpenChat={(c) => {
+                  setPane("main");
+                  setOpenChat(c);
+                }}
+              />
+            ) : (
+              <ChatList acc={acc} chats={acc ? chats : []} selected={openChat} onOpen={(c) => {
+                setPane("main");
+                setOpenChat(c);
+              }} />
+            )}
+            {phoneNav}
+          </aside>
 
-      <RelayTokenDialog token={relayToken?.token ?? null} server={relayToken?.server ?? ""} onClose={() => setRelayToken(null)} />
-      <AlertDialog open={!!removing} onOpenChange={(o) => !o && setRemoving(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Remove {removing ? accName(removing) : ""}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              {removing?.relay
-                ? `The data of this account on this server is deleted and its relay token stops working. The relay on ${relayHost(removing)} keeps its own Teams session until it is stopped there.`
-                : "The Teams session and the data of this account on TeamsRelay are deleted. The Microsoft account itself is not touched, and it can be added again later."}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => removing && void removeAccount(removing)}>
-              Remove account
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </div>
+          <main className={cn("min-w-0 flex-1 flex-col", phoneShowsMain ? "flex" : "hidden md:flex")}>
+            {deskOpened && acc > 0 && (
+              <div className={cn("min-h-0 flex-1 flex-col bg-background", pane === "desktop" ? "flex" : "hidden")}>
+                <div className="flex h-12 shrink-0 items-center gap-2 border-b px-3 max-md:h-[calc(3rem+env(safe-area-inset-top))] max-md:pt-[env(safe-area-inset-top)]">
+                  <MonitorIcon className="size-4 text-muted-foreground" />
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium">Remote Teams · {current ? accName(current) : ""}</span>
+                  <Button asChild variant="ghost" size="sm" className="h-9 md:h-8">
+                    <a href={deskUrl(acc)} target="_blank" rel="noopener">
+                      <ExternalLinkIcon />
+                      Full screen
+                    </a>
+                  </Button>
+                </div>
+                {/* the microphone for a call answered here, also where DESKTOP_URL is another origin */}
+                <iframe src={deskUrl(acc)} title="Remote Teams desktop" allow="microphone; autoplay" className="min-h-0 w-full flex-1 border-0" />
+              </div>
+            )}
+            {pane === "main" &&
+              (openChat && acc > 0 ? (
+                <Conversation
+                  key={`${acc}:${openChat}`}
+                  acc={acc}
+                  chat={openChat}
+                  ownName={current?.name}
+                  entry={(chats ?? []).find((c) => c.name === openChat)}
+                  rows={messages?.chat === openChat ? messages.rows : null}
+                  open={messages?.chat === openChat ? (messages.open ?? null) : null}
+                  stopped={!!current && (current.stopped || current.checkEvery > 0)}
+                  stoppedText={current?.checkEvery && !current.stopped ? "Runs only during its checks: set it to always on in Settings to send" : undefined}
+                  others={others}
+                  otherCalls={otherCalls}
+                  onBack={() => setOpenChat(null)}
+                  onCall={callable(openChat) ? () => void placeCall(acc, openChat) : undefined}
+                  callHost={current?.relay && !current.callAudio ? relayHost(current) : undefined}
+                  headerJoin={headerJoin}
+                />
+              ) : (
+                <Empty className="flex-1">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <MessagesSquareIcon />
+                    </EmptyMedia>
+                    <EmptyTitle>{noAccounts ? "Welcome to TeamsRelay" : beingAdded ? addingTitle(accounts ?? []) : "Select a conversation"}</EmptyTitle>
+                    <EmptyDescription>
+                      {noAccounts
+                        ? "Add your first Teams account from the panel on the left."
+                        : beingAdded
+                          ? "Sign in to Microsoft in the remote browser of this account, with password and MFA: its chats show up here within a minute."
+                          : `The chats of ${current ? accName(current) : "this account"} are on the left. Messages you send here go out from Teams.`}
+                    </EmptyDescription>
+                  </EmptyHeader>
+                  {beingAdded && needsLogin(beingAdded) && (
+                    <EmptyContent>
+                      <SignInButton a={beingAdded} className="h-10 md:h-9" onDesktop={openDesktop} onCheck={(a) => void checkNow(a)} />
+                    </EmptyContent>
+                  )}
+                </Empty>
+              ))}
+            {pane === "desktop" && phoneNav}
+          </main>
+
+          <RelayTokenDialog token={relayToken?.token ?? null} server={relayToken?.server ?? ""} onClose={() => setRelayToken(null)} />
+          <AlertDialog open={!!removing} onOpenChange={(o) => !o && setRemoving(null)}>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Remove {removing ? accName(removing) : ""}?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  {removing?.relay
+                    ? `The data of this account on this server is deleted and its relay token stops working. The relay on ${relayHost(removing)} keeps its own Teams session until it is stopped there.`
+                    : "The Teams session and the data of this account on TeamsRelay are deleted. The Microsoft account itself is not touched, and it can be added again later."}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction variant="destructive" onClick={() => removing && void removeAccount(removing)}>
+                  Remove account
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </div>
+      )}
+    </MeetingSurface>
   );
 }

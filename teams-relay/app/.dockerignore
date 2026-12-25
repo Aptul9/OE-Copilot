@@ -3,6 +3,9 @@ node_modules
 out
 dist
 webapp-rs/target
+webapp-rs/src/calling/meeting/links.json
+webapp-rs/src/calling/meeting/roster.json
+webapp-rs/src/routes/meeting-replies.json
 test
 *.tsbuildinfo
 next-env.d.ts

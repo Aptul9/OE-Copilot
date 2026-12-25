@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LightApi, type CsaChat, type Notification } from "@/agent/light/api";
+import { COMMAND_MAX_AGE } from "@/agent/commands";
 import { lightHandlers, runLightCommands } from "@/agent/light/commands";
 import type { Light } from "@/agent/light/context";
 import { readFeed, readList, runLight, syncNativeCalls } from "@/agent/light/loop";
@@ -164,6 +165,45 @@ describe("light agent", () => {
     expect(store.messages("Person anna").map((m) => m.text)).toEqual(["hello"]);
     expect(store.getState(STATE.activeChat)).toBe("Person anna");
     await vi.waitFor(() => expect(fetch.mock.calls.some(([u]) => String(u).includes("consumptionhorizon"))).toBe(true));
+  });
+
+  it("ends a sendfile as failed without logging the chat and deletes the uploads it names: the files go out of the Rust light agent", async () => {
+    const { l, store, dir } = setup(() => [oneToOne("19:anna@unq.gbl.spaces", "anna", "hello", 1)]);
+    const uploads = path.join(dir, "uploads");
+    fs.mkdirSync(uploads, { recursive: true });
+    fs.writeFileSync(path.join(uploads, "0123456789abcdef.bin"), "x");
+    fs.writeFileSync(path.join(uploads, "secret.bin"), "x");
+    const arg2 = JSON.stringify({ files: [{ file: "0123456789abcdef.bin", name: "a.pdf" }, { file: "secret.bin", name: "b" }], text: "" });
+    const id = store.enqueue("sendfile", "Person anna", arg2);
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...xs) => void lines.push(xs.join(" ")));
+    try {
+      await runLightCommands(l, lightHandlers({ list: async () => true, activity: async () => true }));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(store.commandStatus(id)).toBe("failed");
+    expect(fs.readdirSync(uploads)).toEqual(["secret.bin"]);
+    expect(lines.some((line) => line.includes(`CMD: sendfile id=${id}`))).toBe(true);
+    for (const line of lines) {
+      expect(line).not.toContain("Person anna");
+      expect(line).not.toContain("arg=");
+    }
+  });
+
+  it("deletes the uploads of a sendfile that waited too long and no other", async () => {
+    const { l, store, dir } = setup(() => [oneToOne("19:anna@unq.gbl.spaces", "anna", "hello", 1)]);
+    const uploads = path.join(dir, "uploads");
+    fs.mkdirSync(uploads, { recursive: true });
+    for (const f of ["0123456789abcdef.bin", "fedcba9876543210.bin", "0000000000000001.bin", "secret.bin"]) fs.writeFileSync(path.join(uploads, f), "x");
+    const insert = (store as unknown as { db: import("better-sqlite3").Database }).db.prepare("INSERT INTO commands(ts, type, arg1, arg2) VALUES(?, ?, ?, ?)");
+    const old = Math.floor(Date.now() / 1000) - COMMAND_MAX_AGE - 5;
+    const args = (file: string, name: string) => JSON.stringify({ files: [{ file, name }, { file: "../secret.bin", name: "b" }], text: "late" });
+    const first = insert.run(old, "sendfile", "Person anna", args("0123456789abcdef.bin", "a.pdf")).lastInsertRowid;
+    const second = insert.run(old, "sendfile", "Person anna", args("fedcba9876543210.bin", "../bad")).lastInsertRowid;
+    await runLightCommands(l, lightHandlers({ list: async () => true, activity: async () => true }), "other");
+    expect([store.commandStatus(Number(first)), store.commandStatus(Number(second))]).toEqual(["failed", "failed"]);
+    expect(fs.readdirSync(uploads).sort()).toEqual(["0000000000000001.bin", "secret.bin"]);
   });
 
   it("saves the image of a message with the chatsvc token, once", async () => {

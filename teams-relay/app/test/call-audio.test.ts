@@ -10,9 +10,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { MIC_RATE } from "@/lib/call-audio/frames";
 import { tempDir } from "./helpers";
 
-type Call = { mute(on: boolean): void; useMic(id: string): Promise<void>; useSpeaker(id: string): Promise<void>; micLevel(): number; speaker(): string };
+type Call = { stop?(): void; mute(on: boolean): void; useMic(id: string): Promise<void>; useSpeaker(id: string): Promise<void>; micLevel(): number; speaker(): string };
 type Win = Window & {
-  startCall(): void;
+  startCall(url?: string, devices?: { mic: string; speaker: string }): void;
   call: Call;
   states: { link: string; mic: string; micFallback: boolean; speakerFallback: boolean }[];
   micTracks: MediaStreamTrack[];
@@ -282,5 +282,32 @@ describe("devices and mute of the call audio in Chrome", () => {
     expect(await page.evaluate(() => (window as unknown as Win).call.speaker())).toBe("");
     expect((await last())?.speakerFallback).toBe(true);
     expect(w).toBeTypeOf("function");
+  }, 30_000);
+
+  it("starts a call on the default speaker without setSinkId, and on a saved speaker with it", async () => {
+    const speakers = await devices("audiooutput");
+    expect(speakers.length).toBeGreaterThan(0);
+    // a spy on the browser's own setSinkId, so that what the call asks of it is read whatever Chrome does with the answer
+    const sinkCalls = (saved?: { mic: string; speaker: string }) =>
+      page.evaluate(async (d) => {
+        const proto = AudioContext.prototype as unknown as { setSinkId: (id: string) => Promise<void> };
+        const original = proto.setSinkId;
+        const asked: string[] = [];
+        proto.setSinkId = function (this: AudioContext, id: string) {
+          asked.push(id);
+          return original.call(this, id);
+        };
+        try {
+          (window as unknown as Win).call.stop?.();
+          (window as unknown as Win).startCall(undefined, d);
+          await new Promise((r) => setTimeout(r, 500));
+        } finally {
+          proto.setSinkId = original;
+        }
+        return asked;
+      }, saved);
+    expect(await sinkCalls()).toEqual([]);
+    expect(await sinkCalls({ mic: "", speaker: "" })).toEqual([]);
+    expect(await sinkCalls({ mic: "", speaker: speakers[0].id })).toEqual([speakers[0].id]);
   }, 30_000);
 });

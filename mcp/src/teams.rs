@@ -150,6 +150,33 @@ fn sse_data(text: &str) -> Vec<String> {
     out
 }
 
+/// The reasons of the relay's `files-<reason>: <sentence>` error, the vocabulary shared by relay, phone app and this server.
+const FILE_REASONS: [&str; 13] =
+    ["no-light", "shared-account", "mcas", "no-grant", "policy", "no-drive", "binding", "recipients", "share-denied", "empty", "upload", "rejected", "unknown"];
+
+/// The error text a failed Teams file send is passed on with. Only `unknown` may have posted (PROVIDER_ERROR); every other
+/// reason is a refusal before the message (NOT_SENT). Any other answer is None: it says nothing about delivery.
+pub fn files_error(raw: &Value) -> Option<Error> {
+    if !crate::js::truthy_opt(raw.get("isError")) {
+        return None;
+    }
+    let text = first_text(raw)?;
+    let rest = text.strip_prefix("files-")?;
+    let (reason, sentence) = FILE_REASONS.iter().find_map(|r| rest.strip_prefix(r)?.strip_prefix(": ").map(|s| (*r, s)))?;
+    if !(1..=300).contains(&sentence.chars().count()) || sentence.contains(['\r', '\n']) {
+        return None;
+    }
+    Some(Error::comm(if reason == "unknown" { "PROVIDER_ERROR" } else { "NOT_SENT" }, text))
+}
+
+fn first_text(r: &Value) -> Option<&str> {
+    r.get("content")
+        .and_then(Value::as_array)
+        .and_then(|c| c.iter().find(|x| x.get("type").and_then(Value::as_str) == Some("text")))
+        .and_then(|x| x.get("text"))
+        .and_then(Value::as_str)
+}
+
 /// A relay answer as data: error results and unparsable text are PROVIDER_ERROR.
 pub fn unpack(r: &Value) -> Result<Value> {
     if crate::js::truthy_opt(r.get("isError")) {
@@ -158,13 +185,7 @@ pub fn unpack(r: &Value) -> Result<Value> {
     if let Some(s) = r.get("structuredContent").filter(|s| crate::js::truthy(s)) {
         return Ok(s.clone());
     }
-    let text = r
-        .get("content")
-        .and_then(Value::as_array)
-        .and_then(|c| c.iter().find(|x| x.get("type").and_then(Value::as_str) == Some("text")))
-        .and_then(|x| x.get("text"))
-        .and_then(Value::as_str);
-    text.and_then(|t| serde_json::from_str(t).ok()).ok_or_else(|| Error::comm("PROVIDER_ERROR", "Invalid Teams response"))
+    first_text(r).and_then(|t| serde_json::from_str(t).ok()).ok_or_else(|| Error::comm("PROVIDER_ERROR", "Invalid Teams response"))
 }
 
 #[cfg(test)]
@@ -178,6 +199,83 @@ mod tests {
         assert_eq!(unpack(&json!({"structuredContent": {"s": 1}, "content": []})).ok(), Some(json!({"s": 1})));
         assert!(unpack(&json!({"isError": true, "content": []})).is_err());
         assert!(unpack(&json!({"content": [{"type": "text", "text": "nope"}]})).is_err());
+    }
+
+    const REASONS: [&str; 13] = [
+        "no-light",
+        "shared-account",
+        "mcas",
+        "no-grant",
+        "policy",
+        "no-drive",
+        "binding",
+        "recipients",
+        "share-denied",
+        "empty",
+        "upload",
+        "rejected",
+        "unknown",
+    ];
+
+    fn failed(text: &str) -> Value {
+        json!({"isError": true, "content": [{"type": "text", "text": text}]})
+    }
+
+    fn code_of(raw: &Value) -> Option<(String, String)> {
+        match files_error(raw) {
+            Some(Error::Comm { code, message }) => Some((code.to_string(), message)),
+            Some(Error::Provider(_)) => Some(("provider".into(), String::new())),
+            None => None,
+        }
+    }
+
+    #[test]
+    fn files_error_takes_each_reason_of_the_vocabulary() {
+        for reason in REASONS {
+            let text = format!("files-{reason}: A sentence the relay wrote.");
+            let want = if reason == "unknown" { "PROVIDER_ERROR" } else { "NOT_SENT" };
+            assert_eq!(code_of(&failed(&text)), Some((want.to_string(), text)), "{reason}");
+        }
+    }
+
+    #[test]
+    fn files_error_passes_the_detail_word_through() {
+        for word in ["scope", "HTTP 403", "account unknown"] {
+            let text = format!("files-no-grant: Microsoft gave this account no access to its OneDrive. ({word})");
+            assert_eq!(code_of(&failed(&text)), Some(("NOT_SENT".to_string(), text)), "{word}");
+        }
+    }
+
+    #[test]
+    fn files_error_leaves_everything_else_alone() {
+        let long = format!("files-upload: {}", "x".repeat(301));
+        let edge = format!("files-upload: {}", "x".repeat(300));
+        assert!(code_of(&failed(&edge)).is_some());
+        for text in [
+            "files-nope: A sentence.",
+            "files-no-grant:A sentence.",
+            "files-no-grant: ",
+            "files-no-grant: first\nsecond",
+            "files-no-grant: first\rsecond",
+            "files-no-grant: A sentence.\n",
+            "files-no-grant-x: A sentence.",
+            "Files-no-grant: A sentence.",
+            " files-no-grant: A sentence.",
+            "text is required (or image)",
+            long.as_str(),
+        ] {
+            assert_eq!(code_of(&failed(text)), None, "{text:?}");
+        }
+        let ok = json!({"content": [{"type": "text", "text": "files-no-grant: A sentence."}]});
+        assert_eq!(code_of(&ok), None);
+        assert_eq!(code_of(&json!({"isError": false, "content": [{"type": "text", "text": "files-no-grant: A sentence."}]})), None);
+        assert_eq!(code_of(&json!({"isError": true, "content": []})), None);
+        assert_eq!(code_of(&json!({"isError": true})), None);
+    }
+
+    #[test]
+    fn a_call_outlasts_the_relay_files_wait() {
+        assert!(CALL_TIMEOUT >= Duration::from_secs(100 + 15));
     }
 
     #[test]

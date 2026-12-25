@@ -27,6 +27,11 @@ path = "src/bin/teamsrelay-supervisor.rs"
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = ["static-opus"]
+static-opus = ["dep:audiopus_sys"]
+libwebrtc = ["dep:libwebrtc", "dep:webrtc-sys"]
+
 [dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros", "signal", "sync", "fs", "process"] }
 hyper = { version = "1", features = ["server", "http1", "client"] }
@@ -56,10 +61,13 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bun
 # later 0.17 release added a field webrtc 0.17.0 does not set
 webrtc = "=0.17.0"
 webrtc-sctp = "=0.17.0"
-audiopus_sys = { version = "0.2", features = ["static"] }
+audiopus_sys = { version = "0.2", features = ["static"], optional = true }
 ezk-g722 = "0.1"
 flate2 = "1"
 async-trait = "0.1"
+# the native media backend of the glibc calling binary: no libwebrtc cargo feature, webrtc-sys pinned for the lock
+libwebrtc = { version = "=0.3.51", optional = true }
+webrtc-sys = { version = "=0.3.48", optional = true }
 
 # on Windows the certificate store of the system too: the bundled roots miss the CA of a proxy that inspects TLS
 [target.'cfg(windows)'.dependencies]

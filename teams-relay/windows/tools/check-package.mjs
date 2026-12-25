@@ -13,8 +13,8 @@ import path from "node:path";
 const root = path.resolve(process.argv[2]);
 const BAD_NAME = /(^|\/)(\.env[^/]*|\.npmrc|\.git[^/]*|relay\.env|fleet\.[^/]*|token|[^/]*\.(map|pdb|pem|key|p12|pfx|db|db-wal|sqlite|log|lock))$/i;
 const OTHERS = /^relay\/(node_modules\/|node\.exe$|node\.LICENSE\.txt$)/;
-// examples, the suffix of a Teams chat id, and the authors named in ring and ws
-const PUBLIC_MAIL = /@(example\.(com|org)|my-site\.com|unq\.gbl)|^(appro@openssl\.org|einaros@gmail\.com)$/;
+// examples, the suffix of a Teams chat id, the fields of Microsoft Graph (createUploadSession@microsoft.graph...), and the authors named in ring and ws
+const PUBLIC_MAIL = /@(example\.(com|org)|my-site\.com|unq\.gbl|microsoft\.graph)|^(appro@openssl\.org|einaros@gmail\.com)$/;
 // 0.x is the version number of a build
 const IPS = /^(0\.|127\.|255\.|10\.0\.0\.0$|172\.16\.0\.0$|192\.168\.0\.0$|22[4-9]\.|23\d\.|\d+\.0\.0\.0$)/;
 

@@ -150,6 +150,9 @@ fn answer(port: u16, method: &str, pq: &str, body: &str, credentials: &str) -> (
         ("POST", "/api/users.info") => j(json!({"ok": true, "user": {"id": "U1", "name": "me", "real_name": "Me", "profile": {"email": "me@x.it"}}})),
         ("POST", "/api/chat.postMessage") => j(json!({"ok": true, "ts": "1700000000.000100", "channel": "C1", "message": {"text": "hello"}})),
         ("POST", "/api/chat.getPermalink") => j(json!({"ok": false, "error": "no_permission"})),
+        ("POST", "/api/files.getUploadURLExternal") => j(json!({"ok": true, "upload_url": format!("http://127.0.0.1:{port}/upload/slack-1"), "file_id": "F1"})),
+        ("POST", "/upload/slack-1") => (200, "text/plain", "OK".into()),
+        ("POST", "/api/files.completeUploadExternal") => j(json!({"ok": true, "files": [{"id": "F1"}]})),
         ("POST", "/api/search.messages") => j(json!({"ok": true, "messages": {"matches": [], "total": 0}})),
         ("POST", "/mcp") => {
             let req: Value = serde_json::from_str(body).unwrap_or(Value::Null);
@@ -710,6 +713,14 @@ fn the_server_end_to_end() {
         assert!(calls.contains(&("/api/conversations.history".into(), "token=xoxc-1&channel=D1&limit=20".into())), "{calls:?}");
         assert!(calls.contains(&("/api/conversations.replies".into(), "token=xoxc-1&channel=D1&ts=1700000000.000100&limit=20".into())), "{calls:?}");
         assert!(calls.contains(&("/api/chat.postMessage".into(), "token=xoxc-1&channel=D1&text=ok&thread_ts=1700000000.000100".into())), "{calls:?}");
+        // slack_and_google_chat_files_still_work (Google Chat: google_chat_files_still_work): Slack takes the file through its upload URL
+        log.lock().unwrap().clear();
+        let up = tool(port, "chat_send", json!({"account_id": "slack:T1", "conversation_id": conv, "text": "cap", "files": [{"name": "a.txt", "mime_type": "text/plain", "data": "aGk="}]})).await;
+        assert_eq!(up["data"]["status"], "confirmed", "{up}");
+        let calls: Vec<(String, String)> = log.lock().unwrap().iter().map(|e| (e.1.clone(), e.2.clone())).collect();
+        assert!(calls.contains(&("/api/files.getUploadURLExternal".into(), "token=xoxc-1&filename=a.txt&length=2".into())), "{calls:?}");
+        assert!(calls.contains(&("/upload/slack-1".into(), "hi".into())), "{calls:?}");
+        assert!(calls.iter().any(|(p, b)| p == "/api/files.completeUploadExternal" && b.contains("initial_comment=cap")), "{calls:?}");
         // the match's message handle fits its conversation handle; the fake has no auth.test, so the call stops there
         let mine = tool(port, "chat_delete", json!({"account_id": "slack:T1", "conversation_id": hit["conversation_id"], "message_id": hit["id"]})).await;
         assert_eq!(mine["code"], json!("PROVIDER_ERROR"));
@@ -932,6 +943,287 @@ fn the_server_end_to_end() {
         let (s, _, body) = attachment(refused, "slot=3&chat=a&mid=1&index=1", &[]).await;
         assert_eq!((s, serde_json::from_slice::<Value>(&body).unwrap()["error"].as_str().map(String::from)), (502, Some("teams relay HTTP 401".into())));
         let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A loopback server whose answer `handler(method, path, body)` chooses; every request is logged.
+async fn loopback(log: Log, handler: impl Fn(&str, &str, &str) -> (u16, &'static str, String) + Clone + 'static) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::task::spawn_local(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let (log, handler) = (log.clone(), handler.clone());
+            tokio::task::spawn_local(async move {
+                let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let (log, handler) = (log.clone(), handler.clone());
+                    async move {
+                        let method = req.method().to_string();
+                        let path = req.uri().path().to_string();
+                        let body = String::from_utf8_lossy(&req.into_body().collect().await.unwrap().to_bytes()).to_string();
+                        log.lock().unwrap().push((method.clone(), path.clone(), body.clone(), String::new()));
+                        let (status, ctype, out) = handler(&method, &path, &body);
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder().status(status).header("content-type", ctype).body(Full::new(Bytes::from(out))).unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(s), svc).await;
+            });
+        }
+    });
+    port
+}
+
+fn local<F: std::future::Future>(f: F) -> F::Output {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    tokio::task::LocalSet::new().block_on(&rt, f)
+}
+
+/// The text of a relay result, as TeamsRelay answers a tool.
+fn relay_text(text: &str, is_error: bool) -> Value {
+    let mut r = json!({"content": [{"type": "text", "text": text}]});
+    if is_error {
+        r["isError"] = json!(true);
+    }
+    r
+}
+
+/// The communication server with Teams only, in front of a fake TeamsRelay that answers `send_message` with `reply`.
+struct Relay {
+    port: u16,
+    log: Log,
+    reply: Arc<Mutex<Value>>,
+}
+
+impl Relay {
+    async fn start(pacing: Pacing) -> Relay {
+        let log: Log = Arc::default();
+        let reply = Arc::new(Mutex::new(relay_text(r#"{"account":3,"status":"done"}"#, false)));
+        let answer = reply.clone();
+        let b = loopback(log.clone(), move |_, _, body| {
+            let req: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let result = match req["params"]["name"].as_str() {
+                Some("list_accounts") => relay_text(r#"{"accounts":[{"slot":3,"name":"Work","email":"w@x.it"}]}"#, false),
+                Some("send_message") => answer.lock().unwrap().clone(),
+                _ => relay_text("nope", true),
+            };
+            (200, "text/event-stream", format!("event: message\ndata: {}\n\n", json!({"result": result, "jsonrpc": "2.0", "id": req["id"]})))
+        })
+        .await;
+        let broker = format!("http://127.0.0.1:{b}/api/token-posta");
+        let comm = Communication {
+            outlook: Outlook::new(Tokens::new(&broker, "key").unwrap()),
+            google: None,
+            teams: Teams::from_env(Some(&format!("http://127.0.0.1:{b}/mcp")), Some("relay-token")).unwrap(),
+            slack: None,
+            pacing,
+            approvals: Default::default(),
+            schedule: Default::default(),
+        };
+        let app = Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: None, calls: None });
+        Relay { port: start(app).await, log, reply }
+    }
+
+    fn answers(&self, result: Value) {
+        *self.reply.lock().unwrap() = result;
+    }
+
+    /// The arguments of every `send_message` the relay received.
+    fn sends(&self) -> Vec<Value> {
+        let all: Vec<Value> = self.log.lock().unwrap().iter().filter(|e| e.0 == "POST").map(|e| serde_json::from_str(&e.2).unwrap()).collect();
+        all.iter().filter(|r| r["params"]["name"] == "send_message").map(|r| r["params"]["arguments"].clone()).collect()
+    }
+
+    fn chat() -> String {
+        communication_mcp::identity::handle("teams:3", "conversation", "Anna")
+    }
+
+    async fn send(&self, mut args: Value) -> Value {
+        args["account_id"] = json!("teams:3");
+        args["conversation_id"] = json!(Relay::chat());
+        tool(self.port, "chat_send", args).await
+    }
+}
+
+fn file(name: &str, mime: &str, data: &str) -> Value {
+    json!({"name": name, "mime_type": mime, "data": data})
+}
+
+#[test]
+fn chat_send_files_to_teams_reach_the_relay_with_names_and_caption() {
+    local(async {
+        let relay = Relay::start(Pacing::off()).await;
+        let files = json!([file("report.pdf", "application/pdf", "aGVsbG8="), file("notes.txt", "text/plain", "AAEC")]);
+        relay.answers(relay_text(r#"{"account":3,"chat":"Anna","status":"done","message":{"mid":"9","text":"see attached"}}"#, false));
+        let r = relay.send(json!({"text": "see attached", "files": files})).await;
+        assert_eq!((r["provider"].as_str(), r["data"]["status"].as_str()), (Some("teams"), Some("confirmed")), "{r}");
+        let sends = relay.sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!((sends[0]["account"].clone(), sends[0]["chat"].clone()), (json!(3), json!("Anna")));
+        assert_eq!(sends[0]["files"], files);
+        assert_eq!(sends[0]["text"], json!("see attached"));
+        for key in ["reply_to", "mentions", "message_id"] {
+            assert!(sends[0].get(key).is_none(), "{key}");
+        }
+        // files alone: the caption is optional and no text goes to the relay
+        let r = relay.send(json!({"files": [file("a.bin", "application/octet-stream", "AAEC")]})).await;
+        assert_eq!(r["data"]["status"], json!("confirmed"), "{r}");
+        let sends = relay.sends();
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[1]["files"], json!([file("a.bin", "application/octet-stream", "AAEC")]));
+        assert!(sends[1].get("text").is_none());
+        // an empty list is a text send: no files key reaches the relay
+        let r = relay.send(json!({"text": "hello", "files": []})).await;
+        assert_eq!(r["data"]["status"], json!("confirmed"), "{r}");
+        assert!(relay.sends()[2].get("files").is_none());
+    });
+}
+
+#[test]
+fn a_teams_refusal_is_not_sent_and_unknown_is_a_provider_error() {
+    local(async {
+        let relay = Relay::start(Pacing::off()).await;
+        let one = || json!({"text": "cap", "files": [file("a.bin", "application/octet-stream", "AAEC")]});
+        let no_grant = "files-no-grant: Microsoft gave this account no access to its OneDrive. (scope)";
+        relay.answers(relay_text(no_grant, true));
+        let r = relay.send(one()).await;
+        assert_eq!((r["code"].as_str(), r["message"].as_str()), (Some("NOT_SENT"), Some(no_grant)), "{r}");
+        let unknown = "files-unknown: The message may or may not have been sent.";
+        relay.answers(relay_text(unknown, true));
+        let r = relay.send(one()).await;
+        assert_eq!((r["code"].as_str(), r["message"].as_str()), (Some("PROVIDER_ERROR"), Some(unknown)), "{r}");
+        relay.answers(relay_text(
+            r#"{"account":3,"chat":"Anna","command":4,"status":"pending","note":"the file may still arrive: read the chat before sending again"}"#,
+            false,
+        ));
+        let r = relay.send(one()).await;
+        assert_eq!(r["code"], json!("PENDING"), "{r}");
+        assert_eq!(relay.sends().len(), 3, "one request per call: no retry, no text sent instead");
+        assert!(relay.sends().iter().all(|s| s["files"].is_array()));
+
+        // anything else the relay says stays the generic failure, never a refusal
+        for text in ["files-bogus: A sentence.", "a file is larger than 10 MB", "files-no-grant:missing space", "files-no-grant: two\nlines"] {
+            relay.answers(relay_text(text, true));
+            let r = relay.send(one()).await;
+            assert_eq!((r["code"].as_str(), r["message"].as_str()), (Some("PROVIDER_ERROR"), Some("Teams request failed")), "{text}: {r}");
+        }
+        // an answer that is no result at all is not a refusal either
+        for text in ["nope", ""] {
+            relay.answers(relay_text(text, false));
+            let r = relay.send(one()).await;
+            assert_eq!((r["code"].as_str(), r["message"].as_str()), (Some("PROVIDER_ERROR"), Some("Invalid Teams response")), "{text:?}: {r}");
+        }
+        relay.answers(json!({"isError": true, "content": []}));
+        assert_eq!(relay.send(one()).await["message"], json!("Teams request failed"));
+        // only a send with files reads the file vocabulary: a text send keeps the generic failure
+        relay.answers(relay_text(no_grant, true));
+        let r = relay.send(json!({"text": "plain"})).await;
+        assert_eq!((r["code"].as_str(), r["message"].as_str()), (Some("PROVIDER_ERROR"), Some("Teams request failed")), "{r}");
+    });
+}
+
+#[test]
+fn files_with_message_id_or_mentions_on_teams_are_invalid_input() {
+    local(async {
+        let relay = Relay::start(Pacing::off()).await;
+        let files = json!([file("a.bin", "application/octet-stream", "AAEC")]);
+        let mut ctx = communication_mcp::js::Obj::new();
+        ctx.insert("conversation".into(), json!("Anna"));
+        let message = communication_mcp::identity::resource_id("teams:3", "chat_message", "77", ctx);
+        let r = relay.send(json!({"files": files, "message_id": message})).await;
+        assert_eq!(r["code"], json!("INVALID_INPUT"), "{r}");
+        let r = relay.send(json!({"text": "@VERDI Carla", "files": files, "mentions": ["VERDI Carla"]})).await;
+        assert_eq!(r["code"], json!("INVALID_INPUT"), "{r}");
+        let r = relay.send(json!({"messages": ["one", "two"], "files": files})).await;
+        assert_eq!(r["code"], json!("INVALID_INPUT"), "{r}");
+        assert!(relay.sends().is_empty());
+        // without files both still go to the relay
+        let r = relay.send(json!({"text": "@VERDI Carla", "mentions": ["VERDI Carla"]})).await;
+        assert_eq!(r["data"]["status"], json!("confirmed"), "{r}");
+        assert_eq!(relay.sends()[0]["mentions"], json!(["VERDI Carla"]));
+    });
+}
+
+#[test]
+fn google_chat_files_still_work() {
+    local(async {
+        let log: Log = Arc::default();
+        let g = loopback(log.clone(), |method, path, _| match (method, path) {
+            ("GET", "/api/communication/google/accounts") => {
+                (200, "application/json", json!({"accounts": [{"provider": "gchat", "account": "g@x.it", "status": "ok"}]}).to_string())
+            }
+            ("POST", "/api/communication/gchat/write") => (200, "application/json", json!({"message": {"id": {"message_id": "m1"}, "text_body": "cap"}}).to_string()),
+            _ => (404, "application/json", "{}".into()),
+        })
+        .await;
+        let broker = format!("http://127.0.0.1:{g}/api/token-posta");
+        let comm = Communication {
+            outlook: Outlook::new(Tokens::new(&broker, "key").unwrap()),
+            google: Some(Gateway::from_broker(&broker, "key").unwrap()),
+            teams: None,
+            slack: None,
+            pacing: Pacing::off(),
+            approvals: Default::default(),
+            schedule: Default::default(),
+        };
+        let app = Arc::new(App { comm, token: TOKEN.into(), hosts: ["mcp.test".to_string()].into(), everflow: None, calls: None });
+        let port = start(app).await;
+        let space = communication_mcp::identity::handle("gchat:g@x.it", "conversation", "spaces/S");
+        let files = json!([file("a.txt", "text/plain", "aGk=")]);
+        let r = tool(port, "chat_send", json!({"account_id": "gchat:g@x.it", "conversation_id": space, "text": "cap", "files": files})).await;
+        assert_eq!((r["provider"].as_str(), r["data"]["status"].as_str()), (Some("gchat"), Some("confirmed")), "{r}");
+        let body: Value =
+            log.lock().unwrap().iter().rev().find(|e| e.1 == "/api/communication/gchat/write").map(|e| serde_json::from_str(&e.2).unwrap()).unwrap();
+        assert_eq!((body["action"].as_str(), body["text"].as_str(), body["confirm"].as_bool()), (Some("send"), Some("cap"), Some(true)));
+        assert_eq!(body["files"], files);
+    });
+}
+
+#[test]
+fn the_schema_limits_are_unchanged() {
+    local(async {
+        let relay = Relay::start(Pacing::off()).await;
+        let list = data(&post(relay.port, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &[]).await.2);
+        let send = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "chat_send").unwrap().clone();
+        let files = &send["inputSchema"]["properties"]["files"];
+        assert_eq!((files["maxItems"].as_u64(), files["items"]["properties"]["data"]["maxLength"].as_u64()), (Some(5), Some(6_000_000)));
+        let desc = send["description"].as_str().unwrap();
+        assert!(desc.contains("OneDrive") && !desc.contains("Teams cannot send files"), "{desc}");
+        let call = |files: Value| {
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "chat_send", "arguments": {"account_id": "teams:3", "conversation_id": Relay::chat(), "files": files}}}).to_string()
+        };
+        let refused = |sse: &str| data(sse)["result"]["content"][0]["text"].as_str().unwrap().starts_with("Input validation error");
+        assert!(refused(&post(relay.port, &call(json!(vec![file("a.bin", "x", "AAEC"); 6])), &[]).await.2));
+        let big = "A".repeat(6_000_001);
+        assert!(refused(&post(relay.port, &call(json!([file("a.bin", "x", &big)])), &[]).await.2));
+        assert!(relay.sends().is_empty());
+        // the limits themselves still pass: five files, 6,000,000 characters
+        let edge = "A".repeat(6_000_000);
+        let ok = call(json!([file("1", "x", &edge), file("2", "x", "AAEC"), file("3", "x", "AAEC"), file("4", "x", "AAEC"), file("5", "x", "AAEC")]));
+        assert!(!refused(&post(relay.port, &ok, &[]).await.2));
+        assert_eq!(relay.sends().len(), 1);
+        assert_eq!(relay.sends()[0]["files"].as_array().map(Vec::len), Some(5));
+    });
+}
+
+#[test]
+fn the_pacing_counts_only_the_caption() {
+    local(async {
+        // 300 ms and 10 characters a second: a file of 100,000 characters would hit the 5 s cap if it counted
+        let relay = Relay::start(Pacing::new(std::time::Duration::from_millis(300), 10.0, 0.0, std::time::Duration::from_secs(5))).await;
+        let big = file("a.bin", "application/octet-stream", &"A".repeat(100_000));
+        let timed = async |args: Value| {
+            let t = std::time::Instant::now();
+            let r = relay.send(args).await;
+            assert_eq!(r["data"]["status"], json!("confirmed"), "{r}");
+            t.elapsed()
+        };
+        timed(json!({"files": [big.clone()]})).await;
+        let files_only = timed(json!({"files": [big.clone()]})).await;
+        assert!(files_only >= std::time::Duration::from_millis(250) && files_only < std::time::Duration::from_millis(1500), "{files_only:?}");
+        let caption = timed(json!({"text": "0123456789", "files": [big]})).await;
+        assert!(caption >= std::time::Duration::from_millis(1200) && caption < std::time::Duration::from_millis(3000), "{caption:?}");
     });
 }
 

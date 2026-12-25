@@ -78,13 +78,32 @@ pub fn ticket(tool: &str, args: &Value, expires: u64) -> String {
 
 /// The tool, arguments and expiry of a ticket signed here.
 pub fn open_ticket(t: &str) -> Option<(String, Obj, u64)> {
+    let (tool, context) = ticket_of(t, "download")?;
+    let args = context.get("args").and_then(Value::as_object)?.clone();
+    Some((tool, args, context.get("exp").and_then(Value::as_u64)?))
+}
+
+/// An upload ticket (files.rs): the key of the call it stands for, kept on the server, and its expiry. Its own kind: it
+/// opens no download, and a download ticket opens no upload.
+pub fn upload_ticket(key: &str, expires: u64) -> String {
+    let mut c = Obj::new();
+    c.insert("exp".into(), json!(expires));
+    resource_id("", "upload", key, c)
+}
+
+/// The key and expiry of an upload ticket signed here.
+pub fn open_upload_ticket(t: &str) -> Option<(String, u64)> {
+    let (key, context) = ticket_of(t, "upload")?;
+    Some((key, context.get("exp").and_then(Value::as_u64)?))
+}
+
+fn ticket_of(t: &str, kind: &str) -> Option<(String, Obj)> {
     let value: Value = serde_json::from_slice(&base64_decode_lenient(signed_body(t)?)).ok()?;
-    if value.get("kind").and_then(Value::as_str) != Some("download") {
+    if value.get("kind").and_then(Value::as_str) != Some(kind) {
         return None;
     }
-    let tool = value.get("native").and_then(Value::as_str)?.to_string();
-    let args = value.pointer("/context/args").and_then(Value::as_object)?.clone();
-    Some((tool, args, value.pointer("/context/exp").and_then(Value::as_u64)?))
+    let native = value.get("native").and_then(Value::as_str)?.to_string();
+    Some((native, crate::js::obj(value.get("context")?)))
 }
 
 pub fn resource(account: &str, kind: &str, id: &str) -> Result<Resource> {
@@ -133,6 +152,13 @@ mod tests {
         // a handle is no ticket, a ticket is no handle
         assert!(open_ticket(&handle("outlook:a@b.c", "email_attachment", "x")).is_none());
         assert!(resource("outlook:a@b.c", "email_attachment", &t).is_err());
+        // each ticket its own kind: an upload ticket opens no download and the reverse
+        let u = upload_ticket("k1", 1_800_000_000);
+        assert_eq!(open_upload_ticket(&u), Some(("k1".to_string(), 1_800_000_000)));
+        assert!(open_ticket(&u).is_none() && open_upload_ticket(&t).is_none());
+        assert!(resource("outlook:a@b.c", "email_attachment", &u).is_err());
+        let (body, _) = u.split_once('.').unwrap();
+        assert!(open_upload_ticket(&format!("{body}.AAAA")).is_none());
     }
 
     #[test]

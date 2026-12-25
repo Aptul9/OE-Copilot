@@ -85,6 +85,29 @@ impl Teams {
         Ok(Attachment { status, content_type, disposition, body: crate::bytes_body(r, max_bytes).await? })
     }
 
+    /// A file of any size for a chat: PUT /api/everflow/file at the origin of the relay address, with the same token,
+    /// the body passed on as it arrives. `call` (account, chat, name, text) goes in a header, since a long caption does
+    /// not fit a URL. The CallToolResult of the relay, which answers once its agent ran the send: no total time limit.
+    /// A status of refusal means nothing was queued.
+    pub async fn upload(&self, call: &Value, body: reqwest::Body) -> Result<Value> {
+        let url = self.url.join("/api/everflow/file").map_err(|_| Error::provider("url"))?;
+        let r = http_client()
+            .put(url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("X-Call", crate::js::base64_url(crate::js::stringify(call).as_bytes()))
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| if e.is_connect() { Error::comm("NOT_SENT", "TeamsRelay is not reachable") } else { Error::provider(format!("Teams relay: {e}")) })?;
+        let status = r.status().as_u16();
+        let answer = crate::json_body(r).await;
+        if (400..500).contains(&status) || status == 503 {
+            let why = answer.as_ref().and_then(|v| v.get("detail")).and_then(Value::as_str);
+            return Err(Error::comm("NOT_SENT", why.map_or_else(|| format!("TeamsRelay refused it (HTTP {status})"), String::from)));
+        }
+        answer.filter(|_| status == 200).ok_or_else(|| Error::provider(format!("Teams relay: HTTP {status}")))
+    }
+
     async fn request(&self, name: &str, args: Value) -> std::result::Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let body = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});

@@ -2,13 +2,14 @@
 //! commands the agent runs on Teams (the same ones the app queues). A refusal is an error whose text the client sees.
 
 use crate::accounts::{account_summary, up_since};
-use crate::agent::files::{Reason, is_name};
+use crate::agent::files::{Reason, SLOWEST, is_name};
 use crate::appdb::{self, Slot};
 use crate::commands::{self, command_of};
 use crate::js::{self, set, truthy_opt};
 use crate::slotdb::{SlotReader, slot_dir, with_slot};
 use crate::state::{Viewing, key};
 use crate::web::{Error, Res, now_ms};
+use hyper::body::Body;
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -503,8 +504,14 @@ pub fn stage_and_queue(slot: i64, chat: &str, text: &str, files: &[Attached]) ->
             }
         }
     }
-    let named: Vec<Value> = staged.iter().zip(files).map(|(file, f)| json!({ "file": file, "name": f.name })).collect();
-    commands::queue(slot, "sendfile", chat, &js::stringify(&json!({ "files": named, "text": text }))).inspect_err(|_| unstage(slot, &staged))
+    let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+    queue_sendfile(slot, chat, text, &staged, &names)
+}
+
+/// The `sendfile` that names the staged uploads, which are removed when it is not queued.
+fn queue_sendfile(slot: i64, chat: &str, text: &str, staged: &[String], names: &[&str]) -> Res<i64> {
+    let named: Vec<Value> = staged.iter().zip(names).map(|(file, name)| json!({ "file": file, "name": name })).collect();
+    commands::queue(slot, "sendfile", chat, &js::stringify(&json!({ "files": named, "text": text }))).inspect_err(|_| unstage(slot, staged))
 }
 
 fn command(kind: &str, fields: Value) -> Res<(String, String, String)> {
@@ -538,18 +545,48 @@ async fn send_files(s: &Slot, a: &Map<String, Value>, wait: Wait) -> Res<Value> 
         let ran = send_image(s, chat, &f.data, text, wait).await?;
         return outcome_noted(s, chat, &ran, "the image was sent", None, FILE_PENDING);
     }
+    takes_files(s, chat)?;
+    let id = stage_and_queue(s.slot, chat, text, &files)?;
+    file_outcome(s, chat, id, files.len(), wait).await
+}
+
+/// The refusals of a `sendfile`, before anything is saved.
+fn takes_files(s: &Slot, chat: &str) -> Res<()> {
     if let Some(why) = commands::files_refusal(s) {
         return refuse(file_failure(why, ""));
     }
-    can_act(s, chat)?;
-    let id = stage_and_queue(s.slot, chat, text, &files)?;
+    can_act(s, chat)
+}
+
+/// What a call with files answers once its `sendfile` is queued.
+async fn file_outcome(s: &Slot, chat: &str, id: i64, files: usize, wait: Wait) -> Res<Value> {
     let ran = wait_for(s.slot, id, wait).await?;
     let reason = ran.result.get("reason").and_then(Value::as_str).and_then(Reason::parse);
     if let (true, Some(reason)) = (ran.status == "failed", reason) {
         return refuse(file_failure(reason, ran.result.get("detail").and_then(Value::as_str).unwrap_or("")));
     }
-    let what = if files.len() == 1 { "the file was sent" } else { "the files were sent" };
+    let what = if files == 1 { "the file was sent" } else { "the files were sent" };
     outcome_noted(s, chat, &ran, what, None, FILE_PENDING)
+}
+
+/// One file of any size for a chat, its body staged in the uploads as it arrives (routes/everflow.rs): the refusals,
+/// slot and `sendfile` of send_message with files. Err: nothing was queued. Ok: the CallToolResult send_message gives,
+/// waited for as long as the agent gives a file of that size.
+pub async fn send_upload<B>(user_id: &str, account: i64, chat: &str, text: &str, name: &str, body: B, declared: u64) -> Res<Value>
+where
+    B: Body<Data = bytes::Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    if !is_name(name) {
+        return refuse("a file name is a plain name of 1 to 255 characters: no path, no control character");
+    }
+    let s = account_of(user_id, Some(account))?;
+    takes_files(&s, chat)?;
+    let file = crate::uploads::save_stream(s.slot, body, declared, crate::uploads::free_space).await?;
+    let size = std::fs::metadata(crate::uploads::uploads_dir(s.slot).join(&file)).map_or(declared, |m| m.len());
+    let id = queue_sendfile(s.slot, chat, text, std::slice::from_ref(&file), &[name])?;
+    let wait = Wait { timeout_ms: FILE_WAIT.timeout_ms + size / SLOWEST * 1000, ..FILE_WAIT };
+    Ok(answer(file_outcome(&s, chat, id, 1, wait).await))
 }
 
 /// A message, a reply with quote, a message tagging people (@name in the text, name in mentions), an image with an

@@ -238,7 +238,7 @@ impl Default for Limits {
 }
 
 /// The slowest upload a send still waits for, in bytes a second: its files add their time to `Limits::phase`.
-const SLOWEST: u64 = 1_000_000;
+pub const SLOWEST: u64 = 1_000_000;
 
 fn phase_of(limits: &Limits, bytes: usize) -> Duration {
     limits.phase + Duration::from_secs(bytes as u64 / SLOWEST)

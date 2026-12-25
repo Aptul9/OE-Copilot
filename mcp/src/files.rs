@@ -1,14 +1,20 @@
-//! Download links: `download: true` on email_attachment or chat_attachment answers a link valid ten minutes in place of
-//! the bytes, so a client saves the file with one GET and the bytes never pass through the model.
+//! File links, so that the bytes never pass through the model. Downloads: `download: true` on email_attachment or
+//! chat_attachment answers a link valid ten minutes in place of the bytes, and a client saves the file with one GET.
+//! Uploads: `upload: "<file name>"` on a Teams chat_send sends nothing and answers a link, and one PUT to it sends the
+//! file, of any size.
 //!   GET /files/<ticket>   no bearer: the ticket is the signed tool call and its expiry (identity.rs); Host in
 //!                         MCP_HTTP_HOSTS, no Origin, as /mcp
-//! Nothing is kept on the server: the attachment is fetched from the provider when the link is used.
+//!   PUT /files/<ticket>   the same rules; the body goes to the relay as it arrives. The ticket is good for one upload,
+//!                         started within ten minutes
+//! A download keeps nothing on the server: the attachment is fetched from the provider when the link is used. An upload
+//! keeps its call in memory until the PUT, so a restart voids the links given.
 
-use crate::communication::{Args, Communication, run};
+use crate::approval::upload_call;
+use crate::communication::{Account, Args, Communication, run};
 use crate::http::{App, Body, empty, header, json};
-use crate::identity::{open_ticket, resource, ticket};
+use crate::identity::{open_ticket, open_upload_ticket, resource, ticket, upload_ticket};
 use crate::js::{base64_decode_lenient, encode_uri_component, string};
-use crate::{Error, Result};
+use crate::{Error, Result, unsupported};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -61,9 +67,40 @@ pub async fn link(c: &Communication, name: &str, x: &Args) -> Result<Value> {
     let mut args = x.clone();
     args.remove("download");
     let exp = now() + TTL_SECS;
-    let expires_at = jiff::Timestamp::from_second(exp as i64).map(|t| t.to_string()).unwrap_or_default();
     let url = format!("{base}/files/{}", ticket(name, &Value::Object(args), exp));
-    Ok(json!({"account_id": a.account_id, "provider": a.provider, "data": {"download_url": url, "expires_at": expires_at}}))
+    Ok(json!({"account_id": a.account_id, "provider": a.provider, "data": {"download_url": url, "expires_at": rfc3339(exp)}}))
+}
+
+fn rfc3339(seconds: u64) -> String {
+    jiff::Timestamp::from_second(seconds as i64).map(|t| t.to_string()).unwrap_or_default()
+}
+
+/// A plain file name, as TeamsRelay takes it.
+fn plain_name(n: &str) -> bool {
+    !matches!(n.trim(), "" | "." | "..") && n.encode_utf16().count() <= 255 && !n.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+}
+
+/// The answer of chat_send with `upload`: nothing is sent yet, the call waits here for the PUT of its link.
+pub fn upload_link(c: &Communication, a: &Account, x: &Args) -> Result<Value> {
+    if a.provider != "teams" {
+        return unsupported(&a.provider, "chat_send upload");
+    }
+    if ["files", "messages", "message_id", "thread_id", "mentions"].iter().any(|k| x.contains_key(*k)) {
+        return Err(Error::comm("INVALID_INPUT", "upload takes only a caption in text: no files, messages, message_id, thread_id or mentions with it"));
+    }
+    if !x.get("upload").and_then(Value::as_str).is_some_and(plain_name) {
+        return Err(Error::comm("INVALID_INPUT", "upload is a plain file name: no path, no control character"));
+    }
+    resource(&a.account_id, "conversation", x.get("conversation_id").and_then(Value::as_str).unwrap_or(""))?;
+    let base = public_url().ok_or_else(|| Error::comm("UNSUPPORTED_CAPABILITY", "Upload links need MCP_PUBLIC_URL on the server"))?;
+    let mut call = x.clone();
+    call.insert("account_id".into(), json!(a.account_id));
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| Error::provider("random"))?;
+    let key: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let exp = now() + TTL_SECS;
+    c.approvals.hold_upload(&key, exp as i64, call);
+    Ok(json!({"upload_url": format!("{base}/files/{}", upload_ticket(&key, exp)), "expires_at": rfc3339(exp)}))
 }
 
 struct File {
@@ -134,8 +171,11 @@ pub async fn handle(app: &App, req: Request<Incoming>) -> Response<Body> {
     if req.headers().contains_key("origin") {
         return empty(403, &[]);
     }
+    if req.method() == hyper::Method::PUT {
+        return put(app, req).await;
+    }
     if req.method() != hyper::Method::GET {
-        return empty(405, &[("Allow", "GET")]);
+        return empty(405, &[("Allow", "GET, PUT")]);
     }
     let t = req.uri().path().strip_prefix("/files/").unwrap_or("");
     let Some((tool, args, exp)) = open_ticket(t) else { return error(404, "INVALID_LINK", "Unknown download link") };
@@ -154,6 +194,29 @@ pub async fn handle(app: &App, req: Request<Incoming>) -> Response<Body> {
         r = r.header("content-disposition", disposition(n));
     }
     r.body(Full::new(Bytes::from(f.bytes)).boxed_unsync()).expect("response")
+}
+
+/// The upload of a link: answered with chat_send's receipt, or its error codes.
+async fn put(app: &App, req: Request<Incoming>) -> Response<Body> {
+    let t = req.uri().path().strip_prefix("/files/").unwrap_or("");
+    let Some((key, exp)) = open_upload_ticket(t) else { return error(404, "INVALID_LINK", "Unknown upload link") };
+    if exp < now() {
+        return error(410, "LINK_EXPIRED", "Upload link expired: call chat_send with upload again");
+    }
+    let Some(call) = app.comm.approvals.take_upload(&key) else {
+        return error(
+            409,
+            "LINK_USED",
+            "This upload link was already used, or the server restarted: read the chat, then call chat_send with upload again if the file is not there",
+        );
+    };
+    match upload_call(&app.comm, &call, reqwest::Body::wrap(req.into_body())).await {
+        Ok(receipt) => json(200, &receipt, &[("Cache-Control", "no-store")]),
+        Err(Error::Comm { code: code @ "PENDING", message }) => error(202, code, &message),
+        Err(Error::Comm { code: code @ "PROVIDER_ERROR", message }) => error(502, code, &message),
+        Err(Error::Comm { code, message }) => error(409, code, &message),
+        Err(Error::Provider(_)) => error(502, "PROVIDER_ERROR", "Provider request failed; write outcome may be unknown"),
+    }
 }
 
 #[cfg(test)]

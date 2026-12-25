@@ -188,6 +188,7 @@ fn mcp_endpoint() {
         refresh(&env).await;
         commands(&env).await;
         files(&env).await;
+        upload(&env).await;
         attachments(&env).await;
     });
     let _ = std::fs::remove_dir_all(dir);
@@ -847,6 +848,123 @@ async fn files(env: &Env) {
     assert!(tools::stage_and_queue(slot, "BIANCHI Luca", "", &[good.clone(), good.clone()]).is_err());
     nothing("queue refused");
     set_account(slot, 0, "", "");
+    clean(env);
+}
+
+/// PUT /api/everflow/file over the real server: the body staged as it arrives, then the `sendfile` of send_message.
+async fn upload(env: &Env) {
+    use tokio::io::AsyncWriteExt;
+    let slot = env.mine;
+    set_account(slot, 1, "", "");
+    clean(env);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::task::spawn_local(crate::server::serve(listener, std::future::pending()));
+    let auth = format!("Bearer {TOKEN}");
+    let x = |v: Value| crate::js::base64_url(v.to_string().as_bytes());
+    let put = |headers: Vec<(&'static str, String)>, body: Vec<u8>| async move {
+        let mut r = crate::http_client().put(format!("http://127.0.0.1:{port}/api/everflow/file")).body(body);
+        for (k, v) in headers {
+            r = r.header(k, v);
+        }
+        let r = r.send().await.unwrap();
+        let status = r.status().as_u16();
+        (status, serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap_or(Value::Null))
+    };
+    let call = json!({"account": slot, "chat": "BIANCHI Luca", "name": "big file.bin", "text": "cap"});
+    let ok = |call: &Value| vec![("authorization", auth.clone()), ("x-call", x(call.clone()))];
+    let body: Vec<u8> = (0..3_000_000u32).map(|i| (i * 31 % 251) as u8).collect();
+    let nothing = |why: &str| {
+        assert!(env.queued().is_empty(), "{why}: queued");
+        assert!(uploaded(slot).is_empty(), "{why}: staged");
+    };
+
+    // the token of /mcp and no web page
+    for headers in [vec![], vec![("authorization", "Bearer wrong".to_string())], vec![("authorization", TOKEN.to_string())]] {
+        assert_eq!(put([headers, vec![("x-call", x(call.clone()))]].concat(), body.clone()).await.0, 401);
+    }
+    assert_eq!(put([ok(&call), vec![("origin", "https://x".to_string())]].concat(), body.clone()).await.0, 403);
+    set_env("MCP_TOKEN", "");
+    assert_eq!(put(ok(&call), body.clone()).await.0, 404);
+    set_env("MCP_TOKEN", TOKEN);
+    nothing("auth");
+
+    // refusals, the whole body sent: nothing is staged or queued
+    let with = |k: &str, v: Value| {
+        let mut c = call.clone();
+        c[k] = v;
+        c
+    };
+    let bad_call = "Missing or invalid X-Call";
+    for (why, headers, detail) in [
+        ("no call", vec![("authorization", auth.clone())], bad_call),
+        ("not base64", vec![("authorization", auth.clone()), ("x-call", "***".into())], bad_call),
+        ("no chat", ok(&json!({"account": slot, "name": "a.bin"})), bad_call),
+        ("long chat", ok(&with("chat", json!("n".repeat(201)))), bad_call),
+        ("caption not text", ok(&with("text", json!(1))), bad_call),
+        ("long caption", ok(&with("text", json!("t".repeat(20_001)))), bad_call),
+        ("someone else's slot", ok(&with("account", json!(env.other))), "Account not found"),
+        ("path", ok(&with("name", json!("../a.bin"))), "a file name is a plain name"),
+        ("unknown chat", ok(&with("chat", json!("Nobody"))), "list_chats"),
+    ] {
+        let (status, r) = put(headers, body.clone()).await;
+        assert_eq!(status, 409, "{why}: {r}");
+        assert!(r["detail"].as_str().unwrap().contains(detail), "{why}: {r}");
+        nothing(why);
+    }
+    set_account(slot, 0, "", "");
+    let (status, r) = put(ok(&call), body.clone()).await;
+    assert_eq!(status, 409);
+    assert!(r["detail"].as_str().unwrap().starts_with("files-no-light: "), "{r}");
+    nothing("no light sign-in");
+    set_account(slot, 1, "", "");
+    let (status, r) = put(ok(&call), vec![]).await;
+    assert_eq!((status, r["detail"].as_str()), (409, Some("Missing file")));
+    nothing("empty");
+
+    // staged under a random name and queued as one sendfile with the display name and the caption
+    let a = agent(slot, "done");
+    let (status, r) = put(ok(&call), body.clone()).await;
+    a.abort();
+    assert_eq!((status, r["structuredContent"]["status"].as_str()), (200, Some("done")), "{r}");
+    let q = env.queued();
+    assert_eq!((q.len(), q[0]["type"].as_str(), q[0]["arg1"].as_str()), (1, Some("sendfile"), Some("BIANCHI Luca")));
+    let command: Value = serde_json::from_str(q[0]["arg2"].as_str().unwrap()).unwrap();
+    assert_eq!((command["text"].as_str(), command["files"][0]["name"].as_str()), (Some("cap"), Some("big file.bin")));
+    let file = command["files"][0]["file"].as_str().unwrap();
+    assert_eq!(uploaded(slot), [file]);
+    assert!(std::fs::read(slot_dir(slot).join("uploads").join(file)).unwrap() == body);
+    clean(env);
+
+    // what the agent refuses is the tool error send_message gives
+    let a = agent(slot, r#"failed:{"reason":"no-grant"}"#);
+    let (status, r) = put(ok(&call), body.clone()).await;
+    a.abort();
+    assert_eq!((status, r["isError"].as_bool()), (200, Some(true)), "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().starts_with("files-no-grant: "), "{r}");
+    clean(env);
+
+    // a body cut half way queues nothing and leaves no part of it
+    for length in ["Content-Length: 1000000\r\n\r\nxxxx", "Transfer-Encoding: chunked\r\n\r\n4\r\nxxxx\r\n"] {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let head = format!("PUT /api/everflow/file HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth}\r\nX-Call: {}\r\n{length}", x(call.clone()));
+        s.write_all(head.as_bytes()).await.unwrap();
+        let until = async |staged: usize| {
+            for _ in 0..500 {
+                if uploaded(slot).len() == staged {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("never {staged} staged files: {:?}", uploaded(slot));
+        };
+        until(1).await;
+        assert!(uploaded(slot)[0].ends_with(".part"));
+        drop(s);
+        until(0).await;
+        nothing("cut");
+    }
+    server.abort();
     clean(env);
 }
 

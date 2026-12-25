@@ -237,8 +237,11 @@ pub async fn run_host() -> Result<(), String> {
         TIMING,
     );
     info("light", "host start", &[("pid", (std::process::id() as i64).into())]);
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut term = super::terminate().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let mut int = tokio::signal::windows::ctrl_c().map_err(|e| e.to_string())?;
     loop {
         tokio::select! {
             m = messages.recv() => match m {

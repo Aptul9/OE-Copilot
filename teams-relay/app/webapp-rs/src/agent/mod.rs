@@ -135,18 +135,53 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
     b
 }
 
-/// A credential written for its owner only: mode 0600 on a new file, as fs.writeFileSync(file, data, { mode }).
+/// A credential written for its owner only: mode 0600 on a new file, as fs.writeFileSync(file, data, { mode }). Windows
+/// has no modes: the file takes the access of its folder, the owner's alone under the user profile.
 pub fn write_private(file: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file)?;
-    f.write_all(data)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(file)?.write_all(data)
 }
 
 /// fs.chmodSync(file, 0o600)
+#[cfg(unix)]
 pub fn chmod_private(file: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))
+}
+
+/// Nothing to set on Windows (write_private).
+#[cfg(windows)]
+pub fn chmod_private(_file: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// The stop asked from outside: SIGTERM.
+#[cfg(unix)]
+pub fn terminate() -> std::io::Result<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+}
+
+/// The stop asked from outside: ctrl-c or ctrl-break, Windows has no SIGTERM.
+#[cfg(windows)]
+pub fn terminate() -> std::io::Result<Terminate> {
+    Ok(Terminate(tokio::signal::windows::ctrl_c()?, tokio::signal::windows::ctrl_break()?))
+}
+
+#[cfg(windows)]
+pub struct Terminate(tokio::signal::windows::CtrlC, tokio::signal::windows::CtrlBreak);
+
+#[cfg(windows)]
+impl Terminate {
+    pub async fn recv(&mut self) -> Option<()> {
+        tokio::select! {
+            r = self.0.recv() => r,
+            r = self.1.recv() => r,
+        }
+    }
 }
 
 #[cfg(test)]

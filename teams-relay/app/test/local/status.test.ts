@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { stateOf, StatusFile, type StatusInputs } from "@/local/status";
-import type { AgentHealth } from "@/shared/slot-db/state";
+import { SlotStore } from "@/agent/store/slot-store";
+import { inCallNow, stateOf, StatusFile, type StatusInputs } from "@/local/status";
+import { STATE, type AgentHealth } from "@/shared/slot-db/state";
 import { tempDir } from "../helpers";
 
 const NOW = 1_800_000_000_000;
@@ -45,8 +46,28 @@ describe("state of the relay", () => {
   });
 });
 
+describe("busy", () => {
+  it("while a call rings, is placed or answered from the app, or is in progress", () => {
+    const store = SlotStore.open(path.join(tempDir(), "relay.db"));
+    const now = Date.now();
+    expect(inCallNow(store)).toBe(false);
+    store.setState(STATE.call, JSON.stringify({ caller: "Anna Rossi", since: now, seen: now, ringing: true }));
+    expect(inCallNow(store)).toBe(true);
+    // nobody saw it ring for a while: its agent stopped
+    expect(inCallNow(store, now + 11_000)).toBe(false);
+    store.setState(STATE.call, JSON.stringify({ caller: "Anna Rossi", since: now, seen: now, ringing: false }));
+    const id = store.enqueue("answer", "Anna Rossi", "{}");
+    expect(inCallNow(store)).toBe(true);
+    store.finishCommand(id, "done");
+    expect(inCallNow(store)).toBe(false);
+    store.setState(STATE.inCall, JSON.stringify({ caller: "Anna Rossi", since: now, seen: now, active: true }));
+    expect(inCallNow(store)).toBe(true);
+    store.close();
+  });
+});
+
 describe("status.json", () => {
-  const some = { state: "connected", detail: "Teams is connected", account: "me@contoso.example", tokenUntil: null } as const;
+  const some = { state: "connected", detail: "Teams is connected", account: "me@contoso.example", busy: false, tokenUntil: null } as const;
   const iso = (ms: number) => new Date(ms).toISOString();
 
   it("is written whole at every change, and again within 30 s", () => {

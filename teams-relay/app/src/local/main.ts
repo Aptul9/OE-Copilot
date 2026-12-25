@@ -43,12 +43,13 @@ import { acquireLock, acquireLoginLock, LOGIN_TIMEOUT_MS, LockError, loginAsked 
 import { appFiles, startServer } from "./server";
 import { ServerLink, ServerNotifier } from "./server-link";
 import { headlessBrowser, lightTokenFile, SignIn } from "./sign-in";
-import { StatusFile, stateOf } from "./status";
+import { inCallNow, StatusFile, stateOf } from "./status";
 import { onStop } from "./stop";
 
 // the bundle is dist/relay.cjs in app/: the page of the app is in src/local/web, the files it shares with the web app
-// (service worker, manifest, icons) in public/
-const APP_DIR = path.resolve(__dirname, "..");
+// (service worker, manifest, icons) in public/. Found from the bundle, not from the working folder, which holds relay.env
+// and state/ and may be another one; RELAY_APP_DIR names another app/
+const APP_DIR = path.resolve(process.env.RELAY_APP_DIR || path.join(__dirname, ".."));
 const WEB_DIR = path.join(APP_DIR, "src", "local", "web");
 const PUBLIC_DIR = path.join(APP_DIR, "public");
 
@@ -190,10 +191,10 @@ async function run(config: Config) {
       tokenUntil,
       engineDown: engine?.down ? engine.problem : "",
     });
-    status.write({ ...state, account: account(), lastSync: iso(link?.lastSync ?? 0), tokenUntil: iso(tokenUntil * 1000) });
+    status.write({ ...state, account: account(), busy: inCallNow(store), lastSync: iso(link?.lastSync ?? 0), tokenUntil: iso(tokenUntil * 1000) });
   };
   look();
-  const looking = setInterval(look, 1000);
+  const looking = setInterval(look, 500);
   const linked = link?.run(stopped.signal);
   // RELAY_BROWSER=1: a browser of its own for the MCP clients of the server, driven over a socket the relay opens
   const browserLink =
@@ -222,7 +223,7 @@ async function run(config: Config) {
 async function login(config: Config): Promise<number> {
   const release = await acquireLoginLock(config.lockFile, config.engine.rust);
   process.on("exit", release);
-  let context: BrowserContext | null = await launchBrowser({ profileDir: config.profileDir, channel: config.channel });
+  let context: BrowserContext | null = await launchBrowser({ profileDir: config.profileDir, channel: config.channel, extraArgs: config.browserArgs });
   context.on("close", () => (context = null));
   if (!pickTeamsPage(context.pages())) await openTeams(context, config.teamsUrl);
   console.log("Sign in to Teams in the browser window that just opened, MFA included.");
@@ -258,7 +259,7 @@ async function main() {
   // relay.env next to package.json (pm2 and npm run start the relay from there); the process environment wins. Not
   // .env: Next.js would load that one into the web app.
   if (fs.existsSync("relay.env")) process.loadEnvFile("relay.env");
-  const config = loadConfig();
+  const config = loadConfig(process.env, process.cwd(), __dirname);
   if (process.argv[2] === "login") process.exit(await login(config));
   await run(config);
 }

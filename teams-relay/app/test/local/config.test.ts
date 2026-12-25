@@ -90,11 +90,13 @@ describe("relay configuration", () => {
 describe("engine", () => {
   it("is the browser unless RELAY_ENGINE=rust, on Windows only", () => {
     expect(loadConfig({}, CWD).engine.rust).toBe(false);
-    const c = loadConfig({ RELAY_ENGINE: "rust", RELAY_ENGINE_DIR: "bin", HOST_LABEL: "mini-pc" }, CWD, "win32");
-    expect(c.engine).toEqual({ rust: true, bin: path.join(CWD, "bin", "teamsrelay-light.exe"), callingBin: path.join(CWD, "bin", "teamsrelay-calling.exe"), calls: true, pollSeconds: 15 });
+    const c = loadConfig({ RELAY_ENGINE: "rust", HOST_LABEL: "mini-pc" }, CWD, path.resolve("/installed/dist"), "win32");
+    const at = path.resolve("/installed/dist");
+    expect(c.engine).toEqual({ rust: true, bin: path.join(at, "teamsrelay-light.exe"), callingBin: path.join(at, "teamsrelay-calling.exe"), calls: true, pollSeconds: 15 });
+    expect(loadConfig({ RELAY_ENGINE: "rust", RELAY_ENGINE_DIR: "bin" }, CWD, at, "win32").engine.bin).toBe(path.join(CWD, "bin", "teamsrelay-light.exe"));
     expect(c.statusFile).toBe(path.join(CWD, "state", "status.json"));
     expect(c.alerts.signIn).toBe("Run npm run relay:login on mini-pc");
-    expect(() => loadConfig({ RELAY_ENGINE: "rust" }, CWD, "linux")).toThrow(/Windows only/);
+    expect(() => loadConfig({ RELAY_ENGINE: "rust" }, CWD, undefined, "linux")).toThrow(/Windows only/);
     expect(() => loadConfig({ RELAY_ENGINE: "node" }, CWD)).toThrow(/RELAY_ENGINE/);
   });
 });

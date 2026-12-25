@@ -101,7 +101,7 @@ describe("what the engine is given", () => {
   const env = { RELAY_ENGINE: "rust", STATE_DIR: "/relay/state", HOST_LABEL: "test-pc" };
 
   it("the files of the relay, no calls without a server", () => {
-    const c = loadConfig(env, "/relay", "win32");
+    const c = loadConfig(env, "/relay", undefined, "win32");
     const slot = engineSlot(c);
     expect(slot).toMatchObject({ ACCOUNT: "1", LOCAL_RELAY: "1", DB_PATH: c.dbPath, LIGHT_POLL: "15", ALERT_SIGN_IN: "Run npm run relay:login on test-pc" });
     expect(Object.keys(slot).filter((k) => /CALL|VAPID/.test(k))).toEqual([]);
@@ -109,14 +109,14 @@ describe("what the engine is given", () => {
 
   it("joined to a server, the calls, their sound on the route of the relay with its token, unless switched off", () => {
     const joined = { ...env, SERVER_URL: "https://teams.example.com/", SERVER_TOKEN: TOKEN };
-    const c = loadConfig(joined, "/relay", "win32");
+    const c = loadConfig(joined, "/relay", undefined, "win32");
     expect(engineSlot(c)).toMatchObject({
       NATIVE_CALLS: "1",
       CALLING_HOST: path.resolve("/relay", "dist", "teamsrelay-calling.exe"),
       CALL_AUDIO_URL: "wss://teams.example.com/api/call/audio/socket",
       CALL_AUDIO_TOKEN: TOKEN,
     });
-    expect(engineSlot(loadConfig({ ...joined, RELAY_CALLS: "0" }, "/relay", "win32"))).not.toHaveProperty("NATIVE_CALLS");
+    expect(engineSlot(loadConfig({ ...joined, RELAY_CALLS: "0" }, "/relay", undefined, "win32"))).not.toHaveProperty("NATIVE_CALLS");
     // the worker of the calls goes out the way of the relay
     expect(engineSlot(c, { HTTPS_PROXY: "http://proxy", PATH: "p" })).toMatchObject({ HTTPS_PROXY: "http://proxy" });
     expect(engineSlot(c, { PATH: "p" })).not.toHaveProperty("PATH");

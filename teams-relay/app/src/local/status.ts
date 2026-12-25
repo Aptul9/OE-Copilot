@@ -1,5 +1,6 @@
 import fs from "node:fs";
-import type { AgentHealth } from "@/shared/slot-db/state";
+import type { SlotStore } from "@/agent/store/slot-store";
+import { CallState, InCall, inCallOf, parseState, ringingCall, STATE, type AgentHealth } from "@/shared/slot-db/state";
 import type { LinkProblem } from "./server-link";
 
 // STATE_DIR/status.json: what the relay is doing, for a program on this computer that shows it (the tray icon). Written
@@ -13,6 +14,8 @@ export type RelayStatus = {
   // short English, no secrets
   detail: string;
   account: string;
+  // a call rings or is in progress: not the moment to restart the relay
+  busy: boolean;
   engine: "rust" | "browser";
   pid: number;
   build: string;
@@ -71,6 +74,11 @@ export function stateOf(i: StatusInputs): { state: RelayState; detail: string } 
   return h ? { state: "offline", detail: "Teams is not reachable" } : { state: "failed", detail: "The Teams engine does not answer" };
 }
 
+// A call of the account rings, is being placed or answered from the app, or is in progress
+export function inCallNow(store: Pick<SlotStore, "getState" | "callAsked">, now = Date.now()): boolean {
+  return !!ringingCall(parseState(CallState, store.getState(STATE.call)), now) || !!inCallOf(parseState(InCall, store.getState(STATE.inCall)), now) || store.callAsked();
+}
+
 export class StatusFile {
   private written = "";
   private writtenAt = 0;
@@ -80,7 +88,7 @@ export class StatusFile {
     private readonly fixed: Pick<RelayStatus, "engine">,
   ) {}
 
-  write(s: Pick<RelayStatus, "state" | "detail" | "account" | "lastSync" | "tokenUntil">, now = Date.now()) {
+  write(s: Pick<RelayStatus, "state" | "detail" | "account" | "busy" | "lastSync" | "tokenUntil">, now = Date.now()) {
     const { lastSync, ...rest } = s;
     // a sync every few seconds is no change
     const what = JSON.stringify([rest, !!lastSync]);

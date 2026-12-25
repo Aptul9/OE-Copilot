@@ -41,8 +41,8 @@ const Env = z.object({
   // what reads Teams: its page in the browser of the relay, or the Rust engine without a window (engine.ts), whose
   // sign-in the browser renews headless (sign-in.ts)
   RELAY_ENGINE: z.enum(["browser", "rust"]).default("browser"),
-  // where teamsrelay-light.exe and teamsrelay-calling.exe are; dist/ unless set
-  RELAY_ENGINE_DIR: z.string().default("dist"),
+  // where teamsrelay-light.exe and teamsrelay-calling.exe are: next to dist/relay.cjs unless set
+  RELAY_ENGINE_DIR: z.string().default(""),
   // Rust engine: 0 leaves the calls to the other devices of the account
   RELAY_CALLS: z.enum(["0", "1"]).default("1"),
   // Rust engine: seconds between two reads of the chat list
@@ -75,7 +75,8 @@ export type Config = AgentSettings & {
   browser: { profileDir: string; outputDir: string; idleMs: number } | null;
 };
 
-export function loadConfig(env: Record<string, string | undefined> = process.env, cwd = process.cwd(), platform = process.platform): Config {
+// `cwd` holds relay.env and state/, `dist` the bundle: the same app/ or two folders apart (an installed relay)
+export function loadConfig(env: Record<string, string | undefined> = process.env, cwd = process.cwd(), dist = path.join(cwd, "dist"), platform = process.platform): Config {
   const e = parseEnv(Env, env);
   if (!!e.RELAY_TLS_CERT !== !!e.RELAY_TLS_KEY) throw new ConfigError("RELAY_TLS_CERT and RELAY_TLS_KEY go together");
   if (!!e.SERVER_URL !== !!e.SERVER_TOKEN) throw new ConfigError("SERVER_URL and SERVER_TOKEN go together");
@@ -108,8 +109,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     teamsUrl: e.TEAMS_URL,
     engine: {
       rust: e.RELAY_ENGINE === "rust",
-      bin: path.resolve(cwd, e.RELAY_ENGINE_DIR, "teamsrelay-light.exe"),
-      callingBin: path.resolve(cwd, e.RELAY_ENGINE_DIR, "teamsrelay-calling.exe"),
+      bin: path.resolve(cwd, e.RELAY_ENGINE_DIR || dist, "teamsrelay-light.exe"),
+      callingBin: path.resolve(cwd, e.RELAY_ENGINE_DIR || dist, "teamsrelay-calling.exe"),
       calls: e.RELAY_CALLS === "1",
       pollSeconds: e.LIGHT_POLL,
     },

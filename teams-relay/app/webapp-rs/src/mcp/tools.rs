@@ -717,7 +717,7 @@ fn extname(name: &str) -> &str {
 
 /// isSharePointUrl of src/agent/logic/files.ts: SharePoint and OneDrive for work, over HTTPS.
 fn is_share_point_url(url: &str) -> bool {
-    url.starts_with("https://") && url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.ends_with(".sharepoint.com"))).unwrap_or(false)
+    url.starts_with("https://") && url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.ends_with(".sharepoint.com") || h == "onedrive-global.kpmg.com")).unwrap_or(false)
 }
 
 /// An image of a message the page could not fetch, by its public link (Giphy...): HTTPS to a named host only, never
@@ -1026,6 +1026,8 @@ mod tests {
         assert_eq!(extname("noext"), "");
         assert!(is_share_point_url("https://contoso.sharepoint.com/x"));
         assert!(!is_share_point_url("http://contoso.sharepoint.com/x"));
+        assert!(is_share_point_url("https://onedrive-global.kpmg.com/personal/x"));
+        assert!(!is_share_point_url("https://onedrive-global.kpmg.com.example.com/x"));
         assert!(!is_share_point_url("https://example.com/a.pdf"));
         assert_eq!(image_bytes("data:image/png;base64,aGk=").ok(), Some(b"hi".to_vec()));
         assert!(image_bytes("***").is_err());

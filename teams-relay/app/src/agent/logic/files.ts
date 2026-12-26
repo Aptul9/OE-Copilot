@@ -24,11 +24,13 @@ export function downloadFile(url: string, name: string): string {
   return sha16(url) + (/^\.[a-z0-9]{1,8}$/.test(ext) ? ext : "");
 }
 
-// Attachments are downloaded only from SharePoint and OneDrive for work, over HTTPS
+// Attachments are downloaded only from SharePoint and OneDrive for work, over HTTPS. KPMG has its OneDrive under a name of
+// its own.
 export function isSharePointUrl(url: string): boolean {
   if (!url.startsWith("https://")) return false;
   try {
-    return new URL(url).hostname.endsWith(".sharepoint.com");
+    const host = new URL(url).hostname;
+    return host.endsWith(".sharepoint.com") || host === "onedrive-global.kpmg.com";
   } catch {
     return false;
   }

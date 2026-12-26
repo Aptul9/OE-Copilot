@@ -37,6 +37,8 @@ describe("downloads", () => {
   it("accept SharePoint over HTTPS only", () => {
     expect(isSharePointUrl("https://contoso.sharepoint.com/sites/x/a.pdf")).toBe(true);
     expect(isSharePointUrl("https://contoso-my.sharepoint.com/personal/a.pdf")).toBe(true);
+    expect(isSharePointUrl("https://onedrive-global.kpmg.com/personal/x/a.pdf")).toBe(true);
+    expect(isSharePointUrl("https://onedrive-global.kpmg.com.example.net/a.pdf")).toBe(false);
     expect(isSharePointUrl("http://contoso.sharepoint.com/sites/x/a.pdf")).toBe(false);
     expect(isSharePointUrl("HTTPS://contoso.sharepoint.com/sites/x/a.pdf")).toBe(false);
     expect(isSharePointUrl("https://contoso.sharepoint.com.example.net/a.pdf")).toBe(false);

@@ -139,7 +139,7 @@ async fn download(req: Req) -> Res {
     let (_, slot) = require_slot(&req)?;
     let b = req.json()?;
     let url = text(b.get("url"), "url", 4000)?;
-    let re = regex::Regex::new(r"^https://[a-z0-9-]+\.sharepoint\.com/\S+$").expect("fixed");
+    let re = regex::Regex::new(r"^https://(?:[a-z0-9-]+\.sharepoint|onedrive-global\.kpmg)\.com/\S+$").expect("fixed");
     if !re.is_match(&url) {
         return Err(err(400, "Unsupported link"));
     }

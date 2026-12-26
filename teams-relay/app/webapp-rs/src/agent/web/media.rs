@@ -37,7 +37,7 @@ pub fn download_file(url: &str, name: &str) -> String {
 
 /// Attachments are downloaded only from SharePoint and OneDrive for work, over HTTPS.
 pub fn is_share_point_url(url: &str) -> bool {
-    url.starts_with("https://") && url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.ends_with(".sharepoint.com"))).unwrap_or(false)
+    url.starts_with("https://") && url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.ends_with(".sharepoint.com") || h == "onedrive-global.kpmg.com")).unwrap_or(false)
 }
 
 pub fn behind_mcas(page_url: &str) -> bool {
@@ -302,6 +302,8 @@ mod tests {
         assert!(
             is_share_point_url("https://contoso.sharepoint.com/x")
                 && !is_share_point_url("http://contoso.sharepoint.com/x")
+                && is_share_point_url("https://onedrive-global.kpmg.com/personal/x")
+                && !is_share_point_url("https://evil-onedrive-global.kpmg.com/x")
                 && !is_share_point_url("https://evil.test/x")
         );
         assert!(behind_mcas("https://teams.cloud.microsoft.mcas.ms/") && !behind_mcas("https://teams.cloud.microsoft/"));

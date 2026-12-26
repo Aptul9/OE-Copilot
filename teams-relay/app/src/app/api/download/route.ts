@@ -8,7 +8,7 @@ export const POST = route(async (req) => {
   const { slot } = await requireSlot(req);
   const b = await body(req);
   const url = text(b.url, "url", 4000);
-  if (!/^https:\/\/[a-z0-9-]+\.sharepoint\.com\/\S+$/.test(url)) throw new HttpError(400, "Unsupported link");
+  if (!/^https:\/\/(?:[a-z0-9-]+\.sharepoint|onedrive-global\.kpmg)\.com\/\S+$/.test(url)) throw new HttpError(400, "Unsupported link");
   const name = text(b.name ?? "file", "name", 300);
   return Response.json({ ok: true, id: queue(slot, "download", url, JSON.stringify({ name } satisfies DownloadArgs)) });
 });

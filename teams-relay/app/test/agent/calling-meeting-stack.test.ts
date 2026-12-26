@@ -48,6 +48,20 @@ describe.skipIf(!there)("a meeting on the calling stack", { timeout: 60_000 }, (
     expect(worker?.exit).toBe("0");
   });
 
+  it("is let in from the lobby by messages that come zipped", async () => {
+    await start();
+    teams.zipped = true;
+    await asked(IDS);
+    await teams.accept(true);
+    await worker.phase("lobby");
+    expect(await worker.command("mute", { on: false })).toBeNull();
+    const mixer = await teams.admit();
+    expect(await worker.phase("in")).toMatchObject({ answered: true });
+    await until("the mixer hears the app", () => mixer.heard.plays(APP_TONE));
+    expect(await worker.command("hangup")).toBeNull();
+    await worker.phase("ended");
+  });
+
   it("joins by ids, waits in the lobby, is let in on another peer, sounds both ways and leaves", async () => {
     await start();
     await asked(IDS);

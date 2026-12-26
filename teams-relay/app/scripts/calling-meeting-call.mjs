@@ -2,6 +2,7 @@
 // session (calling-meeting.mjs) says what the call is, from what Teams sends and answers. Joined muted and with audio
 // only. Nothing here logs a link, an id, a code, a passcode or a name.
 import { randomUUID } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { joinArgs, LIMITS, Session } from "./calling-meeting.mjs";
 
 // the states of a call of the stack this file reads; it takes a mute in the first four: connected, held here or there, and
@@ -25,6 +26,18 @@ function json(v) {
   if (typeof v !== "string") return v ?? null;
   try {
     return JSON.parse(v);
+  } catch {
+    return null;
+  }
+}
+
+// The body of a message of Teams: base64 of gzip when its header says so (webapp-rs, calling/trouter.rs). Trouter gives
+// such a one as rawBody only, and the stack unzips it for itself.
+function bodyOf({ headers, body, rawBody }) {
+  const encoding = Object.entries(headers ?? {}).find(([k]) => k.toLowerCase() === "x-microsoft-skype-content-encoding")?.[1];
+  if (typeof rawBody !== "string" || String(encoding).toLowerCase() !== "gzip") return json(body);
+  try {
+    return json(gunzipSync(Buffer.from(rawBody, "base64"), { maxOutputLength: 4 << 20 }).toString("utf8"));
   } catch {
     return null;
   }
@@ -175,7 +188,7 @@ export class Meetings {
     const path = /\/callAgent\/([^/]+)\/[^/]+\/(?:[^/]+\/)?([a-z]+\/[A-Za-z]+)\/?(?:\?.*)?$/.exec(String(message.url ?? message.path ?? ""));
     if (!meeting || meeting.session.ended || !path || path[1] !== meeting.agent) return;
     const { session } = meeting;
-    const body = json(message.body);
+    const body = bodyOf(message);
     switch (path[2]) {
       case "conversation/rosterUpdate":
         session.roster(body);

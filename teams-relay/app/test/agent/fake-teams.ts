@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import OpusScript from "opusscript";
 import { WebSocketServer, type WebSocket } from "ws";
 import { dominantNotes } from "../../scripts/calling-host-helpers.mjs";
@@ -196,11 +197,16 @@ export class FakeTeams {
     this.trouter?.terminate();
   }
 
+  // the bodies go out as base64 of gzip, with the header that says so
+  zipped = false;
+
   // Teams calls a link this worker gave
   async push(link: string, body: Json) {
     const id = ++this.sequence;
     const reply = new Promise<Json>((r) => this.replies.set(id, r));
-    this.trouter!.send(`3:::${JSON.stringify({ id, method: "POST", url: new URL(link).pathname, headers: { "MS-CV": "a.1" }, body: JSON.stringify(body) })}`);
+    const text = JSON.stringify(body);
+    const sent = this.zipped ? { headers: { "MS-CV": "a.1", "X-Microsoft-Skype-Content-Encoding": "gzip" }, body: gzipSync(text).toString("base64") } : { headers: { "MS-CV": "a.1" }, body: text };
+    this.trouter!.send(`3:::${JSON.stringify({ id, method: "POST", url: new URL(link).pathname, ...sent })}`);
     return Promise.race([reply, wait(5000).then(() => { throw new Error(`no reply to ${new URL(link).pathname.split("/").at(-2)}`); })]);
   }
 

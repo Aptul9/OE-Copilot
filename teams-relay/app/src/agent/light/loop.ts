@@ -14,6 +14,7 @@ import { lightFeed } from "./activity";
 import type { CsaChat, Notification } from "./api";
 import { lightHandlers, markRead, runLightCommands, saveChat } from "./commands";
 import type { Light } from "./context";
+import { moving } from "./files";
 import { lightList, listedChats, othersOf, presenceWord, unnamedChats, unnamedPeople } from "./list";
 import { CHATSVCAGG, IC3, PRESENCE, LightToken, SignedOut, SPACES } from "./token";
 import { NeedsSignIn, SessionAuth, sessionFile } from "./session-auth";
@@ -227,7 +228,7 @@ async function writeHealth(l: Light) {
   l.store.setState(STATE.loginWatch, JSON.stringify(next));
   if (push === "problem") {
     log.warn("SESSION", "light account signed out: alert pushed");
-    await l.notifier.alert("Teams signed out", "Microsoft requires sign-in: open this account's remote desktop and sign in again.");
+    await l.notifier.alert("Teams signed out", l.config.env?.LOCAL_RELAY === "1" ? l.config.alerts.signIn : "Microsoft requires sign-in: open this account's remote desktop and sign in again.");
   } else if (push === "fine") {
     await l.notifier.alert("Teams back", "Signed in again: messages are relayed.");
   }
@@ -278,6 +279,7 @@ export async function syncNativeCalls(l: Light, want: boolean, make: (l: Light) 
     l.calls.stop();
     l.calls = undefined;
   }
+  l.calls?.refreshJoin();
 }
 
 export async function runLight(l: Light, signal?: AbortSignal): Promise<void> {
@@ -301,7 +303,7 @@ export async function runLight(l: Light, signal?: AbortSignal): Promise<void> {
   let presenceAt = 0;
   let callsAt = Date.now() + 5_000;
   // Call controls have their own lane: a chat-list read or message command must not hold an answer or hang-up.
-  if (nativeAllowed) l.store.interruptedCommands();
+  if (nativeAllowed && !moving(l.files)) l.store.interruptedCommands();
   let commandsBusy = false;
   const commandTimer = nativeAllowed ? setInterval(() => {
     if (commandsBusy) return;
@@ -312,11 +314,13 @@ export async function runLight(l: Light, signal?: AbortSignal): Promise<void> {
   while (!signal?.aborted) {
     const now = Date.now();
     try {
-      if (nativeAllowed && now >= callsAt) {
+      // an account not known yet is asked for by the read of the list
+      if (nativeAllowed && now >= callsAt && (l.calls || l.me.oid)) {
         callsAt = now + 5_000;
         await syncNativeCalls(l, callsWanted());
       }
-      if (now >= renewalAt) {
+      // Local SignIn owns session renewal and closes Chromium after the token exchange.
+      if (now >= renewalAt && l.config.env?.LOCAL_RELAY !== "1") {
         renewalAt = now + 60_000;
         await renewSignIn(l, renewed);
       }

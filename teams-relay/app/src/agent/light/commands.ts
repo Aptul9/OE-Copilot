@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  CALL_LANE,
   ImageArgs,
   LIGHT_UNSUPPORTED,
   MentionArgs,
@@ -9,6 +10,8 @@ import {
   ReactArgs,
   stagedUploads,
   TextArgs,
+  type CallReason,
+  type CallResult,
   type CommandType,
   type OpenReason,
   type OpenResult,
@@ -36,9 +39,11 @@ import {
   undeleteRemoteMessage,
 } from "../teams/chatsvc";
 import type { Light } from "./context";
+import { behindFiles, moving, startFile } from "./files";
+import { late, meetingHandlers } from "./meeting";
 import { SignedOut } from "./token";
 
-type Handler = (l: Light, cmd: PendingCommand) => Promise<Outcome>;
+export type Handler = (l: Light, cmd: PendingCommand) => Promise<Outcome>;
 
 // The messages of a chat through chatsvc, the pictures and images saved before kept for the same messages; an image not
 // saved yet is fetched with the chatsvc token (the app cannot load its AMS address)
@@ -96,6 +101,26 @@ function openFailed(l: Light, id: number, reason: OpenReason): Outcome {
   l.store.setState(cmdResultKey(id), JSON.stringify({ reason } satisfies OpenResult));
   return "failed";
 }
+
+function notPlaced(l: Light, id: number, reason: CallReason): Outcome {
+  l.store.setState(cmdResultKey(id), JSON.stringify({ reason } satisfies CallResult));
+  return "failed";
+}
+
+// A 1:1 audio call to the other person of the chat
+const call: Handler = async (l, { id, ts, arg1: chat }) => {
+  if (late(ts)) return notPlaced(l, id, "late");
+  const thread = l.list.ids.get(chat);
+  const peers = thread ? (l.list.members.get(thread)?.filter((m) => m !== `8:orgid:${l.me.oid}`) ?? []) : [];
+  if (!l.calls || !thread || peers.length !== 1) {
+    log.warn("calling", "outgoing peer unavailable", { worker: !!l.calls, thread: !!thread, peers: peers.length });
+    return notPlaced(l, id, !l.calls ? "no-call" : !thread ? "not-listed" : "not-one");
+  }
+  const refusal = await l.calls.ask("call", { thread, peer: peers[0], name: chat });
+  return refusal === null ? "done" : notPlaced(l, id, refusal === "call already active" ? "busy" : "no-call");
+};
+
+const answer: Handler = async (l, { ts, arg2 }) => (!late(ts) && l.calls && (await l.calls.command("answer", JSON.parse(arg2 || "{}"))) ? "done" : "failed");
 
 // conversation of the chat and the token for chatsvc, or null
 async function target(l: Light, chat: string) {
@@ -209,15 +234,11 @@ export type Reads = { list: () => Promise<boolean>; activity: () => Promise<bool
 
 export function lightHandlers(reads: Reads): Partial<Record<CommandType, Handler>> {
   return {
-    call: async (l, cmd) => {
-      const thread = l.list.ids.get(cmd.arg1);
-      const peers = thread ? l.list.members.get(thread)?.filter(m => m !== `8:orgid:${l.me.oid}`) : [];
-      if (!l.calls || !thread || peers?.length !== 1) { log.warn("calling", "outgoing peer unavailable", { worker: !!l.calls, thread: !!thread, peers: peers?.length ?? 0 }); return "failed"; }
-      return await l.calls.command("call", { thread, peer: peers[0], name: cmd.arg1 }) ? "done" : "failed";
-    },
-    answer: async (l, cmd) => l.calls && await l.calls.command("answer", JSON.parse(cmd.arg2 || "{}")) ? "done" : "failed",
+    call,
+    answer,
     mute: async (l, cmd) => l.calls && await l.calls.command("mute", JSON.parse(cmd.arg2 || "{}")) ? "done" : "failed",
     hangup: async (l) => l.calls && await l.calls.command("hangup", {}) ? "done" : "failed",
+    ...meetingHandlers(),
     open,
     send,
     reply,
@@ -228,7 +249,8 @@ export function lightHandlers(reads: Reads): Partial<Record<CommandType, Handler
     sendimage: sendImage,
     members,
     sendmentions: sendMentions,
-    // the files go out of the Rust light agent: this one deletes the uploads and ends the command as failed
+    // the files go out of the Rust light agent, and of a relay joined to a server (files.ts): here the uploads are deleted
+    // and the command ends as failed
     sendfile: async (l, { arg2 }) => {
       for (const f of stagedUploads(arg2)) fs.rmSync(path.join(l.config.uploadsDir, f), { force: true });
       return "failed";
@@ -245,21 +267,29 @@ export function lightHandlers(reads: Reads): Partial<Record<CommandType, Handler
   };
 }
 
-// Every pending command, oldest first, as the browser agent runs them (src/agent/commands/index.ts)
+// Every pending command, oldest first, as the browser agent runs them (src/agent/commands/index.ts). A relay joined to a
+// server moves a file as a task of its own (files.ts) and goes on.
 export async function runLightCommands(l: Light, handlers: Partial<Record<CommandType, Handler>>, lane: "all" | "calls" | "other" = "all") {
-  const interrupted = lane === "all" ? l.store.interruptedCommands() : 0;
+  const { files } = l;
+  const waits = files && behindFiles(files);
+  // a command running for a file is not one an agent that stopped left
+  const interrupted = lane === "all" && !moving(files) ? l.store.interruptedCommands() : 0;
   if (interrupted) log.warn("cmd", "stopped while running, not run again: unconfirmed", { commands: interrupted });
   for (const cmd of l.store.pendingCommands()) {
-    const call = ["answer", "hangup", "mute"].includes(cmd.type);
+    const call = CALL_LANE.includes(cmd.type as CommandType);
     if ((lane === "calls" && !call) || (lane === "other" && call)) continue;
-    const expired = l.store.expirePendingCommands(COMMAND_MAX_AGE);
+    const expired = l.store.expirePendingCommands(COMMAND_MAX_AGE, undefined, files?.held);
     if (expired.length) {
       dropExpiredUploads(l.config.uploadsDir, expired);
       log.warn("cmd", "waited too long, not run", { commands: expired.length });
     }
-    if (l.store.commandStatus(cmd.id) !== "pending") continue;
-    log.info("CMD", cmd.type, { id: cmd.id, arg: cmd.type === "download" || cmd.type === "sendfile" ? undefined : cmd.arg1 });
+    if (l.store.commandStatus(cmd.id) !== "pending" || (!call && waits?.(cmd))) continue;
+    log.info("CMD", cmd.type, { id: cmd.id, arg: call || ["download", "sendfile", "meeting"].includes(cmd.type) ? undefined : cmd.arg1 });
     l.store.startCommand(cmd.id);
+    if (files && (cmd.type === "sendfile" || cmd.type === "download")) {
+      startFile(l, files, cmd, () => saveChat(l, cmd.arg1));
+      continue;
+    }
     const handler = handlers[cmd.type as CommandType];
     let outcome: Outcome = "failed";
     try {

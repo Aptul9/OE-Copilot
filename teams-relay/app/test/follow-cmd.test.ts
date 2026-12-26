@@ -70,6 +70,20 @@ describe("following a command", () => {
     expect(told).toEqual([0, 20, 40]);
   });
 
+  it("takes a hundredth for a sign of life, and tells whole percentages", async () => {
+    vi.useFakeTimers();
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(reads < 6 ? { status: "pending", result: null, progress: 41.98 + Math.floor(reads++ / 2) / 100 } : { status: "done", result: null }), { status: 200 })),
+    );
+    const told: number[] = [];
+    const outcome = followCmd(9, 2, 3, CALL_CMD_EVERY, (percent) => told.push(percent));
+    await vi.advanceTimersByTimeAsync(7 * CALL_CMD_EVERY);
+    await expect(outcome).resolves.toMatchObject({ status: "done" });
+    expect(told).toEqual([41, 41, 42]);
+  });
+
   it("keeps the sentence of a command the server refuses, not that of a server that failed", async () => {
     for (const [status, detail] of [
       [409, "A shared account cannot download files."],

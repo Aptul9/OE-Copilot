@@ -20,13 +20,12 @@ type LaunchOptions = { profileDir: string; channel: string; headless?: boolean; 
 
 // The browser of the relay, on a profile of its own. Never the profile of the everyday browser: since Chromium 136
 // remote debugging, the pipe Playwright drives it through included, is ignored on the default user data directory,
-// and the Microsoft session of the relay stays apart from personal browsing. Headful: the window is where the
-// sign-in happens, and where it happens again when the session expires. The cookies stay in the profile, as in a
-// browser used every day.
+// and the Microsoft session of the relay stays apart from personal browsing. Interactive login and headless runs
+// share the full browser and profile. Playwright's default headless shell is a separate binary.
 export async function launchBrowser(o: LaunchOptions): Promise<BrowserContext> {
   fs.mkdirSync(o.profileDir, { recursive: true });
   const context = await chromium.launchPersistentContext(o.profileDir, {
-    ...(o.channel === "chromium" ? {} : { channel: o.channel }),
+    channel: o.channel === "chromium" && !o.headless ? undefined : o.channel,
     headless: o.headless ?? false,
     // the page takes the size of the window, as in a browser opened by hand
     viewport: null,

@@ -67,6 +67,11 @@ const OPEN_WAIT: Wait = Wait { timeout_ms: 30_000, poll_ms: 500 };
 /// A call with files waits longer: the agent has 80 s to upload and share and 15 s more to post the message.
 pub const FILE_WAIT: Wait = Wait { timeout_ms: 100_000, poll_ms: 300 };
 
+/// `wait` and the time `bytes` take at the slowest speed waited for.
+fn longer(wait: Wait, bytes: u64) -> Wait {
+    Wait { timeout_ms: wait.timeout_ms + bytes / SLOWEST * 1000, ..wait }
+}
+
 /// How long send_message waits for the agent.
 pub fn send_wait(a: &Map<String, Value>) -> Wait {
     if a.contains_key("files") { FILE_WAIT } else { COMMAND_WAIT }
@@ -427,7 +432,7 @@ const MAX_FILES: usize = 5;
 const FILES_ALONE: &str = "files go alone or with a caption in text: no image, reply_to or mentions with them";
 const FILE_PENDING: &str = "the file may still arrive: read the chat before sending again";
 /// The details of a failed file send a caller may read; any other detail stays in the relay.
-const FILE_DETAILS: [&str; 1] = ["account unknown"];
+const FILE_DETAILS: [&str; 3] = ["account unknown", "no room", "not from the server"];
 const PADDING_OPTIONAL: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
     &base64::alphabet::STANDARD,
     base64::engine::GeneralPurposeConfig::new().with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
@@ -528,8 +533,8 @@ async fn send_image(s: &Slot, chat: &str, data: &[u8], text: &str, wait: Wait) -
 }
 
 /// One to five files with an optional caption. One PNG, JPEG, GIF or WebP with an image type keeps the inline image
-/// path; everything else is a `sendfile`, which only an account with a light sign-in of its own can run. Every file is
-/// checked before anything is saved.
+/// path; everything else is a `sendfile`, which only an account with a light sign-in of its own, or a relay that says it
+/// can, runs. Every file is checked before anything is saved.
 async fn send_files(s: &Slot, a: &Map<String, Value>, wait: Wait) -> Res<Value> {
     let chat = arg_str(a, "chat");
     let text = arg_str(a, "text");
@@ -547,13 +552,15 @@ async fn send_files(s: &Slot, a: &Map<String, Value>, wait: Wait) -> Res<Value> 
     }
     takes_files(s, chat)?;
     let id = stage_and_queue(s.slot, chat, text, &files)?;
+    let size: u64 = files.iter().map(|f| f.data.len() as u64).sum();
+    let wait = if s.relay != 0 { longer(wait, 2 * size) } else { wait };
     file_outcome(s, chat, id, files.len(), wait).await
 }
 
 /// The refusals of a `sendfile`, before anything is saved.
 fn takes_files(s: &Slot, chat: &str) -> Res<()> {
     if let Some(why) = commands::files_refusal(s) {
-        return refuse(file_failure(why, ""));
+        return refuse(format!("files-{}: {}", why.as_str(), commands::files_sentence(s, why)));
     }
     can_act(s, chat)
 }
@@ -585,7 +592,8 @@ where
     let file = crate::uploads::save_stream(s.slot, body, declared, crate::uploads::free_space).await?;
     let size = std::fs::metadata(crate::uploads::uploads_dir(s.slot).join(&file)).map_or(declared, |m| m.len());
     let id = queue_sendfile(s.slot, chat, text, std::slice::from_ref(&file), &[name])?;
-    let wait = Wait { timeout_ms: FILE_WAIT.timeout_ms + size / SLOWEST * 1000, ..FILE_WAIT };
+    // a file for a relay moves twice: to its computer, then to OneDrive
+    let wait = longer(FILE_WAIT, if s.relay != 0 { 2 * size } else { size });
     Ok(answer(file_outcome(&s, chat, id, 1, wait).await))
 }
 

@@ -226,8 +226,9 @@ impl SlotReader {
         let row = r.first()?;
         let status = row.get("status").map(|v| crate::js::string(Some(v)))?;
         let mut out = json!({ "status": APP_STATUS(&status), "result": self.state(&state::cmd_result_key(id), Value::Null) });
-        if let Some(progress) = self.state(&state::cmd_progress_key(id), Value::Null).as_u64() {
-            out["progress"] = json!(progress);
+        let progress = self.state(&state::cmd_progress_key(id), Value::Null);
+        if progress.is_number() {
+            out["progress"] = progress;
         }
         let moves_a_file = matches!(crate::js::string(row.get("type")).as_str(), "sendfile" | "download");
         if status == "pending" && moves_a_file {
@@ -435,6 +436,9 @@ mod tests {
         store.set_state(&state::cmd_progress_key(first), "42");
         assert_eq!(status(first), json!({"status": "pending", "result": null, "progress": 42}));
         assert_eq!(status(second), json!({"status": "pending", "result": null, "waiting": true}));
+        // a relay counts the hundredths too: a large file moves less than one of a hundred in a minute
+        store.set_state(&state::cmd_progress_key(first), "42.07");
+        assert_eq!(status(first)["progress"], json!(42.07));
         assert_eq!(status(text), json!({"status": "pending", "result": null}));
     }
 }

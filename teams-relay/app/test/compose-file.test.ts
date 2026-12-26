@@ -56,6 +56,8 @@ const SENTENCES: Record<string, string> = {
 };
 const DETAILS: Record<string, string> = {
   "account unknown": "The account is not identified yet: wait a minute, then try again.",
+  "no room": "The computer of the relay has no room for it: it keeps 5 GB of its disk free.",
+  "not from the server": "The relay did not get it from the server: try again.",
 };
 const DEFAULT = "Teams did not get to it in time.";
 
@@ -69,7 +71,7 @@ describe("why a file was not sent", () => {
     const names = new Map([...RUST.matchAll(/Reason::(\w+) => "([a-z-]+)",/g)].map((m) => [m[1], m[2]]));
     const found = Object.fromEntries([...RUST.matchAll(/Reason::(\w+) => (?:"([^"]* [^"]*)",|\{\s*"([^"]* [^"]*)"\s*\})/g)].map((m) => [names.get(m[1]), m[2] ?? m[3]]));
     expect(found).toEqual(SENTENCES);
-    const words = RUST_DETAILS.match(/const FILE_DETAILS: \[&str; 1\] =\s*\[([^\]]*)\]/)?.[1].match(/"[^"]+"/g)?.map((w) => w.slice(1, -1));
+    const words = RUST_DETAILS.match(/const FILE_DETAILS: \[&str; \d+\] =\s*\[([^\]]*)\]/)?.[1].match(/"[^"]+"/g)?.map((w) => w.slice(1, -1));
     expect(words).toEqual(Object.keys(DETAILS));
   });
 

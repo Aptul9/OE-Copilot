@@ -50,8 +50,8 @@ export const HOST_LENGTH = 100;
 // the most rows of a table one sync carries (messages: of one chat); the relay keeps to them
 export const SYNC_MAX = { chats: 2000, messages: 2000, activity: 2000, calls: 500 } as const;
 // state the relay reads right before the rows go and the server reads by its own clock: the health the agent rewrites
-// every few seconds, the call while it rings, the call in progress
-export const LIVE_KEYS: readonly string[] = [STATE.health, STATE.call, STATE.inCall];
+// every few seconds, the call while it rings, the call in progress, the meeting that just ended
+export const LIVE_KEYS: readonly string[] = [STATE.health, STATE.call, STATE.inCall, STATE.meetingEnd];
 // the files the relay uploads, by kind: images and profile pictures (media), downloaded attachments (files)
 export const RELAY_FILE_NAME = { media: MEDIA_NAME, files: FILE_NAME } as const;
 export const ChatName = text(1000);
@@ -149,9 +149,11 @@ export type CommandsAnswer = {
   devices: number;
 };
 
-// POST /api/relay/have: of these files, the ones the server lacks
-export const HaveBody = z.object({ media: z.array(text(100)).max(20_000), files: z.array(text(100)).max(20_000) });
+// POST /api/relay/have: of these files, the ones the server lacks. bytes: the size of an attachment about to go, which
+// the answer says there is room for or not (room; a server of before says nothing)
+export const HaveBody = z.object({ media: z.array(text(100)).max(20_000), files: z.array(text(100)).max(20_000), bytes: int.optional() });
 export type HaveBody = z.infer<typeof HaveBody>;
+export type HaveAnswer = HaveBody & { room?: boolean };
 
 // POST /api/relay/push: a notification of the account, sent by the web app to the devices of its owner
 export const PushBody = z.discriminatedUnion("op", [

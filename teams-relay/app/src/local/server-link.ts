@@ -7,6 +7,8 @@ import { nowSeconds } from "@/agent/context";
 import { Agent, fetch as undiciFetch } from "undici";
 import type * as webpush from "web-push";
 import type { z } from "zod";
+import { SaysNo, type FileLink } from "@/agent/files/relay";
+import { MAX_DOWNLOAD, needRoom, NoRoom } from "@/agent/logic/files";
 import { errorText, log } from "@/agent/log";
 import type { Notify } from "@/agent/push/notifier";
 import type { SlotStore } from "@/agent/store/slot-store";
@@ -27,15 +29,16 @@ import {
   SYNC_MAX,
   LIVE_KEYS,
   type CommandsAnswer,
+  type HaveAnswer,
   type HaveBody,
   type PushBody,
   type ServerCommand,
   type SyncBody,
 } from "@/shared/relay-sync";
-import { DownloadResult, ImageArgs, parseArgs, WithAudio, type CommandStatus, type CommandType } from "@/shared/slot-db/commands";
+import { CALL_LANE, DownloadResult, ImageArgs, parseArgs, WithAudio, type CommandStatus, type CommandType } from "@/shared/slot-db/commands";
 import { MEDIA_NAME, parseExtra } from "@/shared/slot-db/rows";
 import { rowColumns } from "@/shared/slot-db/schema";
-import { CMD_RESULT_KEY, cmdResultKey, Identity, parseState, STATE, Viewing } from "@/shared/slot-db/state";
+import { CMD_RESULT_KEY, CMD_STATE_KEY, cmdResultKey, Identity, parseState, STATE, Viewing } from "@/shared/slot-db/state";
 
 // The relay of an account on another computer, joined to a TeamsRelay server (docs/design/2026-09-27-relay-joins-
 // server.md): relay.db mirrored into data/N/messages.db of the server, the commands the app queues there run here,
@@ -51,6 +54,13 @@ const SYNC_EVERY_MS = 1000;
 // a notification waits its turn this long at most: later it would only confuse
 const PUSH_STALE_MS = 120_000;
 const PUSH_TIMEOUT_MS = 10_000;
+// a file on its way whose bytes stop for this long is a connection that is gone
+const STILL_MS = 60_000;
+// a file starts again, or goes on, this many times without a byte more, after 1 s, 2 s, 4 s... up to 30 s
+const FILE_TRIES = 8;
+// the commands asked for again at a start: queued once by their key, and one may have been waiting for its image
+const ASKED_AGAIN = 100;
+const SERVER_FULL = "The server does not have room for this file: it keeps 5 GB of its disk free.";
 // LIVE_KEYS are read right before the rows go (live()): the server takes them by their age, and the files before the
 // rows may take a while; none names a file. The app offers Hang up and Mute only while the call in progress is fresh.
 
@@ -68,7 +78,7 @@ function takeDigests(sent: Map<string, string>, taken: Map<string, string | null
 class ServerError extends Error {
   constructor(
     readonly status: number,
-    detail: string,
+    readonly detail: string,
   ) {
     super(
       status === 401
@@ -89,7 +99,7 @@ type Sent = {
   messages: Map<string, string>;
   state: Map<string, string>;
   readby: Map<string, string>;
-  commands: Map<number, string>;
+  commands: Map<number, CommandStatus>;
 };
 const nothingSent = (): Sent => ({ chats: "", activity: "", calls: "", messages: new Map(), state: new Map(), readby: new Map(), commands: new Map() });
 
@@ -130,10 +140,17 @@ export type ServerLinkOptions = {
   onCallAudio?: () => void;
 };
 
+// The signal of a request that has no time of its own: it ends once its bytes stop
+function moving() {
+  const still = new AbortController();
+  const timer = setTimeout(() => still.abort(new Error("the connection stopped")), STILL_MS);
+  return { signal: still.signal, moved: () => void timer.refresh(), end: () => clearTimeout(timer) };
+}
+
 // ends early, without an error, once `signal` aborts
 const pause = (ms: number, signal: AbortSignal) => wait(ms, undefined, { signal }).catch(() => undefined);
 
-export class ServerLink {
+export class ServerLink implements FileLink {
   // devices of the owner on the server, from the last answer about commands: the health of the relay reports them
   devices = 0;
   // a second connection to relay.db, for reading only: PRAGMA data_version on it tells a write of the agent
@@ -159,6 +176,9 @@ export class ServerLink {
   private readonly retry = nothingNamed();
   // files the server refused, logged once each: they go again when a later sync names them
   private readonly refused = nothingNamed();
+  // the commands that wait for an image to come from the server, in order, and how many
+  private images: Promise<unknown> = Promise.resolve();
+  private behindImages = 0;
   // notifications, one after the other in the order they came
   private pushes: Promise<unknown> = Promise.resolve();
   // the stop of the relay: every request ends with it
@@ -182,6 +202,7 @@ export class ServerLink {
       this.loop("sync", signal, () => this.syncOnce().then((more) => (more ? 0 : SYNC_EVERY_MS))),
       this.loop("commands", signal, () => this.pollCommands()),
     ]);
+    await this.images;
     this.db.close();
     await this.agent.close().catch(() => undefined);
   }
@@ -214,18 +235,21 @@ export class ServerLink {
     return [...this.problems.values()].sort((a, b) => Number(b.refused) - Number(a.refused) || a.since - b.since)[0] ?? null;
   }
 
-  private async call(method: string, p: string, o: { json?: unknown; body?: Uint8Array<ArrayBuffer>; timeout?: number } = {}): Promise<Response> {
+  // file: the body, read as it goes; signal: in place of a time for the whole request (moving)
+  private async call(method: string, p: string, o: { json?: unknown; file?: { size: number; body: AsyncIterable<Uint8Array> }; from?: number; signal?: AbortSignal; timeout?: number } = {}): Promise<Response> {
     // a stop of the relay ends the request at once: it waits for no server that does not answer
-    const signals = [AbortSignal.timeout(o.timeout ?? 30_000), ...(this.signal ? [this.signal] : [])];
+    const signals = [o.signal ?? AbortSignal.timeout(o.timeout ?? 30_000), ...(this.signal ? [this.signal] : [])];
     const headers: Record<string, string> = { Authorization: `Bearer ${this.o.token}` };
     if (o.json !== undefined) headers["Content-Type"] = "application/json";
-    if (o.body) headers["Content-Type"] = "application/octet-stream";
+    if (o.file) Object.assign(headers, { "Content-Type": "application/octet-stream", "Content-Length": String(o.file.size) });
+    if (o.from) headers.Range = `bytes=${o.from}-`;
     const r = await this.fetch(this.o.url + p, {
       method,
       headers,
-      body: o.json !== undefined ? JSON.stringify(o.json) : o.body,
+      body: o.json !== undefined ? JSON.stringify(o.json) : o.file?.body,
+      ...(o.file && { duplex: "half" }),
       signal: AbortSignal.any(signals),
-    });
+    } as RequestInit);
     if (!r.ok) {
       let detail = "";
       try {
@@ -245,9 +269,14 @@ export class ServerLink {
   async syncOnce(): Promise<boolean> {
     const version = this.db.pragma("data_version", { simple: true }) as number;
     const changes = version === this.version ? null : this.changes();
-    await this.uploadFiles(changes?.named ?? nothingNamed());
+    await this.callsMeanwhile(this.uploadFiles(changes?.named ?? nothingNamed()));
     if (!changes) return false;
     const { body, complete, commit } = changes;
+    // the outcome of a call may have gone meanwhile, newer than what was read before the files
+    if (body.commands) {
+      const now = new Map([...this.serverCommands().values()].map((c) => [c.id, c.status]));
+      for (const c of body.commands) c.status = now.get(c.id) ?? c.status;
+    }
     const live = this.live();
     if (Object.keys(live.state).length) body.state = { ...body.state, ...live.state };
     if (Object.keys(body).length > 1) {
@@ -259,6 +288,44 @@ export class ServerLink {
     // what is left goes at the next sync, which reads again even without a new write
     if (complete) this.version = version;
     return !complete;
+  }
+
+  // Files may take minutes to go: the health, the calls and the outcome of their commands go every second meanwhile, or the
+  // app would take a call in progress for over (CALL_FRESH_FOR) and a hang-up for failed
+  private async callsMeanwhile(upload: Promise<void>) {
+    const done = new AbortController();
+    const signal = this.signal ? AbortSignal.any([this.signal, done.signal]) : done.signal;
+    const beat = (async () => {
+      for (;;) {
+        await pause(SYNC_EVERY_MS, signal);
+        if (signal.aborted) return;
+        // a server that does not answer shows in the sync itself
+        await this.syncCalls().catch(() => undefined);
+      }
+    })();
+    try {
+      await upload;
+    } finally {
+      done.abort();
+      await beat;
+    }
+  }
+
+  async syncCalls(timeout?: number) {
+    const live = this.live();
+    const state = live.state;
+    const commands: { id: number; status: CommandStatus }[] = [];
+    for (const [local, c] of this.serverCommands()) {
+      if (!CALL_LANE.includes(c.type) || this.sent.commands.get(c.id) === c.status) continue;
+      commands.push({ id: c.id, status: c.status });
+      const why = this.o.store.getState(cmdResultKey(local));
+      if (why) state[cmdResultKey(c.id)] = why;
+    }
+    if (!commands.length && !Object.keys(state).length) return;
+    const body: SyncBody = { host: this.o.host.slice(0, HOST_LENGTH), now: Date.now(), state, commands };
+    await this.call("POST", "/api/relay/sync", { json: body, timeout });
+    live.commit();
+    for (const c of commands) this.sent.commands.set(c.id, c.status);
   }
 
   // A row the server would refuse (a field longer than it takes) stays here, logged once: it must not hold up the sync
@@ -335,7 +402,7 @@ export class ServerLink {
     }
     if (Object.keys(messages).length) body.messages = messages;
 
-    // results of the commands of the server go under their id there; the viewing by the clock of the server, once
+    // results and progress of the commands of the server go under their id there; the viewing by the clock of the server, once
     // known, and only when newer than the server's
     const commands = this.serverCommands();
     const serverIdOf = new Map([...commands].map(([local, c]) => [local, c.id]));
@@ -349,9 +416,9 @@ export class ServerLink {
         if (this.offset !== null && ts > this.viewingTs) viewing = { raw: JSON.stringify({ ...local, ts }), ts };
         continue;
       }
-      const result = CMD_RESULT_KEY.exec(k);
-      if (!result) state.set(k, v ?? "");
-      else if (serverIdOf.has(Number(result[1]))) state.set(cmdResultKey(serverIdOf.get(Number(result[1]))!), v ?? "");
+      const own = CMD_STATE_KEY.exec(k);
+      if (!own) state.set(k, v ?? "");
+      else if (serverIdOf.has(Number(own[2]))) state.set(`cmd_${own[1]}:${serverIdOf.get(Number(own[2]))}`, v ?? "");
     }
     const stateOut: Record<string, string | null> = {};
     const stateDigests = new Map<string, string | null>();
@@ -432,7 +499,7 @@ export class ServerLink {
     }
     if (readby.length) body.readby = readby;
 
-    const changed = [...commands.values()].filter((c) => this.sent.commands.get(c.id) !== c.status);
+    const changed = [...commands.values()].filter((c) => this.sent.commands.get(c.id) !== c.status).map(({ id, status }) => ({ id, status }));
     const statuses = changed.slice(0, PER_SYNC.statuses);
     if (statuses.length < changed.length) complete = false;
     if (statuses.length) body.commands = statuses;
@@ -472,21 +539,22 @@ export class ServerLink {
   }
 
   // The commands of the server queued here in the last day, of the current series: local id to the id and status there
-  private serverCommands(): Map<number, { id: number; status: CommandStatus }> {
+  private serverCommands(): Map<number, { id: number; status: CommandStatus; type: CommandType }> {
     if (!this.added) return new Map();
-    return new Map(this.series(nowSeconds() - STATUSES_FOR_S).map((c) => [c.local, { id: c.id, status: c.status }]));
+    return new Map(this.series(nowSeconds() - STATUSES_FOR_S).map((c) => [c.local, { id: c.id, status: c.status, type: c.type }]));
   }
 
-  // The commands of the current series queued here since `since` (Unix s): local id, id on the server, status
-  private series(since = 0): { local: number; id: number; status: CommandStatus }[] {
-    const rows = this.db.prepare("SELECT id, key, status FROM commands WHERE key LIKE ? AND ts >= ?").all(`srv-${this.added}-%`, since) as {
+  // The commands of the current series queued here since `since` (Unix s): local id, id on the server, status, type
+  private series(since = 0): { local: number; id: number; status: CommandStatus; type: CommandType }[] {
+    const rows = this.db.prepare("SELECT id, key, status, type FROM commands WHERE key LIKE ? AND ts >= ?").all(`srv-${this.added}-%`, since) as {
       id: number;
       key: string;
       status: CommandStatus;
+      type: CommandType;
     }[];
     return rows.flatMap((r) => {
       const m = SERVER_COMMAND_KEY.exec(r.key);
-      return m ? [{ local: r.id, id: Number(m[2]), status: r.status }] : [];
+      return m ? [{ local: r.id, id: Number(m[2]), status: r.status, type: r.type }] : [];
     });
   }
 
@@ -497,14 +565,15 @@ export class ServerLink {
   // too large, no room left for the account) is left out, logged once, and goes again when a later sync names it: the
   // server may have room by then. One that fails for the server or the network goes again at the next sync. Neither
   // holds up the sync of everything else. A file gone from its folder meanwhile (the agent removes the pictures no row
-  // names any more) goes nowhere.
+  // names any more) goes nowhere, nor does a large attachment: it goes with its download, beside the syncs (storeFile).
   private async uploadFiles(named: Named) {
     const dirOf = { media: this.o.mediaDir, files: this.o.filesDir };
     const want: HaveBody = { media: [], files: [] };
     for (const kind of ["media", "files"] as const) {
       for (const name of new Set([...named[kind], ...this.retry[kind]])) {
         if (!RELAY_FILE_NAME[kind].test(name)) continue;
-        if (fs.existsSync(path.join(dirOf[kind], name))) want[kind].push(name);
+        const size = fs.statSync(path.join(dirOf[kind], name), { throwIfNoEntry: false })?.size;
+        if (size !== undefined && size <= MAX_DOWNLOAD) want[kind].push(name);
         else this.retry[kind].delete(name);
       }
     }
@@ -520,7 +589,7 @@ export class ServerLink {
             continue;
           }
           try {
-            await this.call("PUT", `/api/relay/${kind}/${name}`, { body: new Uint8Array(fs.readFileSync(file)), timeout: 300_000 });
+            await this.put(`/api/relay/${kind}/${name}`, file);
           } catch (e) {
             if (this.signal?.aborted || (e instanceof ServerError && e.status === 401)) throw e;
             if (!(e instanceof ServerError) || e.status >= 500) {
@@ -537,6 +606,98 @@ export class ServerLink {
         this.retry[kind].delete(name);
       }
     }
+  }
+
+  // A file to the server, read from disk as it goes
+  private async put(p: string, file: string, onShare?: (share: number) => void) {
+    const { size } = await fs.promises.stat(file);
+    const still = moving();
+    const stream = fs.createReadStream(file, { highWaterMark: 256 * 1024 });
+    const body = async function* () {
+      let sent = 0;
+      for await (const chunk of stream) {
+        yield chunk as Uint8Array;
+        still.moved();
+        sent += (chunk as Uint8Array).length;
+        onShare?.(sent / size);
+      }
+    };
+    try {
+      await this.call("PUT", p, { file: { size, body: body() }, signal: still.signal });
+    } finally {
+      still.end();
+      stream.destroy();
+    }
+  }
+
+  // `step` again after a failure of the network or of the server, at most FILE_TRIES times in a row without a byte more
+  // (moved: the bytes here so far); a refusal of the server, a full disk or the stop of the relay end it at once
+  private async insist(step: () => Promise<void>, moved = () => 0) {
+    for (let tries = 1, before = 0; ; tries++) {
+      try {
+        return await step();
+      } catch (e) {
+        if (this.signal?.aborted || e instanceof NoRoom || e instanceof SaysNo) throw e;
+        if (e instanceof ServerError && e.status < 500 && e.status !== 429) throw new SaysNo(e.detail || e.message);
+        if (moved() > before) tries = 1;
+        else if (tries >= FILE_TRIES) throw e;
+        before = moved();
+      }
+      await wait(Math.min(30_000, 1000 * 2 ** (tries - 1)), undefined, { signal: this.signal });
+    }
+  }
+
+  // An upload of the app, streamed to disk; a connection that is cut goes on from the bytes already here. Written under
+  // its own name: nothing but the command that waits for it opens it, and a start of the relay drops what is left.
+  async fetchUpload(file: string, target: string, onShare: (share: number) => void) {
+    const dir = path.dirname(target);
+    fs.mkdirSync(dir, { recursive: true });
+    let at = 0;
+    await this.insist(async () => {
+      const still = moving();
+      try {
+        const r = await this.call("GET", `/api/relay/uploads/${file}`, { from: at, signal: still.signal });
+        // all of it again, from a server that knows no ranges
+        if (r.status !== 206) at = 0;
+        const size = at + Number(r.headers.get("content-length") ?? NaN);
+        if (!(size > 0) || !r.body) throw new Error("no length for this file");
+        await needRoom(dir, size - at);
+        const out = await fs.promises.open(target, at ? "r+" : "w");
+        try {
+          for await (const chunk of r.body as unknown as AsyncIterable<Uint8Array>) {
+            for (let n = 0; n < chunk.length; ) n += (await out.write(chunk, n, chunk.length - n, at + n)).bytesWritten;
+            at += chunk.length;
+            still.moved();
+            onShare(at / size);
+          }
+        } finally {
+          await out.close();
+        }
+        if (at !== size) throw new Error("the file came short");
+      } finally {
+        still.end();
+      }
+    }, () => at);
+  }
+
+  private async asked(name: string, bytes?: number): Promise<HaveAnswer> {
+    return (await (await this.call("POST", "/api/relay/have", { json: { media: [], files: [name], ...(bytes !== undefined && { bytes }) } satisfies HaveBody })).json()) as HaveAnswer;
+  }
+
+  async hasFile(name: string): Promise<boolean> {
+    return !(await this.asked(name)).files.length;
+  }
+
+  // An attachment the owner asked for, whole on the server once it returns: from the start again after a cut, and not
+  // once more when only the answer was lost. The room is asked first: a refusal in the middle of the body can come as a
+  // lost connection.
+  async storeFile(name: string, file: string, onShare: (share: number) => void) {
+    await this.insist(async () => {
+      const has = await this.asked(name, (await fs.promises.stat(file)).size);
+      if (!has.files.length) return;
+      if (has.room === false) throw new SaysNo(SERVER_FULL);
+      await this.put(`/api/relay/files/${name}`, file, onShare);
+    });
   }
 
   // The clock of the server against the one of this computer, from the Date of an answer: the times of the commands
@@ -577,35 +738,69 @@ export class ServerLink {
       const local = parseState(Viewing, this.o.store.getState(STATE.viewing));
       if (ts > local.ts) this.o.store.setState(STATE.viewing, JSON.stringify({ chat: a.viewing.chat, ts }));
     }
-    for (const c of a.commands) await this.queue(c);
+    for (const c of a.commands) this.take(c);
     return 0;
   }
 
-  // The last command of the current series queued here, from relay.db: a restart goes on from there
+  // An image takes a while to come, and the commands after it wait their turn behind it, but those of the calls and the
+  // joins: a hang-up waits for no image. The wait for commands goes on meanwhile.
+  private take(c: ServerCommand): void {
+    const { added } = this;
+    if (this.o.store.commandIdByKey(serverCommandKey(added, c.id))) {
+      this.after = Math.max(this.after, c.id);
+      return;
+    }
+    if (CALL_LANE.includes(c.type as CommandType) || (c.type !== "sendimage" && !this.behindImages)) return this.queue(c, added);
+    this.behindImages++;
+    this.images = this.images
+      .then(async () => {
+        if (c.type === "sendimage") await this.fetchImage(c);
+        if (!this.signal?.aborted) this.queue(c, added);
+      })
+      .catch((e: unknown) => log.warn("server", `command ${c.id}: ${errorText(e)}`))
+      .finally(() => this.behindImages--);
+    this.after = Math.max(this.after, c.id);
+  }
+
+  // Where a restart goes on: a little before the last command of the current series queued here, from relay.db
   private lastQueued(): number {
-    return this.series().reduce((last, c) => Math.max(last, c.id), 0);
+    return Math.max(0, this.series().reduce((last, c) => Math.max(last, c.id), 0) - ASKED_AGAIN);
+  }
+
+  // The image of a sendimage, here before its command
+  private async fetchImage(c: ServerCommand) {
+    const { file } = parseArgs(ImageArgs, c.arg2);
+    if (!MEDIA_NAME.test(file) || fs.existsSync(path.join(this.o.uploadsDir, file))) return;
+    try {
+      const data = Buffer.from(await (await this.call("GET", `/api/relay/uploads/${file}`, { timeout: 120_000 })).arrayBuffer());
+      fs.mkdirSync(this.o.uploadsDir, { recursive: true });
+      fs.writeFileSync(path.join(this.o.uploadsDir, file), data);
+    } catch (e) {
+      // the command fails on its missing upload, and the app says so
+      log.warn("server", `image of command ${c.id}: ${errorText(e)}`);
+    }
   }
 
   // A command of the app, queued here with the time the app queued it, by the clock of this computer: one that waited
-  // too long fails like any other. The image of sendimage comes first from the server.
-  private async queue(c: ServerCommand) {
-    if (c.type === "sendimage") {
-      const { file } = parseArgs(ImageArgs, c.arg2);
-      if (MEDIA_NAME.test(file) && !fs.existsSync(path.join(this.o.uploadsDir, file))) {
-        try {
-          const data = Buffer.from(await (await this.call("GET", `/api/relay/uploads/${file}`, { timeout: 120_000 })).arrayBuffer());
-          fs.mkdirSync(this.o.uploadsDir, { recursive: true });
-          fs.writeFileSync(path.join(this.o.uploadsDir, file), data);
-        } catch (e) {
-          // the command fails on its missing upload, and the app says so
-          log.warn("server", `image of command ${c.id}: ${errorText(e)}`);
-        }
-      }
-    }
+  // too long fails like any other. The files of a sendfile come once its turn comes (src/agent/light/files.ts).
+  private queue(c: ServerCommand, added: number) {
     // the sound of that call goes to the app: the bridge takes the microphone Teams asks for next
     if ((c.type === "answer" || c.type === "call") && parseArgs(WithAudio, c.arg2).audio) this.o.onCallAudio?.();
-    this.o.store.enqueue(c.type as CommandType, c.arg1, c.arg2, serverCommandKey(this.added, c.id), c.ts - (this.offset ?? 0));
-    this.after = Math.max(this.after, c.id);
+    this.o.store.enqueue(c.type as CommandType, c.arg1, c.arg2, serverCommandKey(added, c.id), c.ts - (this.offset ?? 0));
+    if (added === this.added) this.after = Math.max(this.after, c.id);
+  }
+
+  // The link of a meeting the app asked this account to join, held by the server once and for a minute at most: null when
+  // it holds none any more. It is written nowhere here either.
+  async meetingLink(input: string): Promise<string | null> {
+    try {
+      const r = await this.call("POST", "/api/relay/join-link", { json: { input }, timeout: 5_000 });
+      const { link } = (await r.json()) as { link?: unknown };
+      return typeof link === "string" ? link : null;
+    } catch (e) {
+      log.warn("server", `link of a meeting: ${errorText(e)}`);
+      return null;
+    }
   }
 
   // A notification, sent by the server to the devices of the owner, after the ones before it: devices it went to, 0

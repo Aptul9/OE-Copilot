@@ -1,9 +1,9 @@
 //! Chats, messages, the Activity feed and the commands of the app; files and images of an account; push devices.
 
-use crate::agent::files::{Reason, is_name, is_upload};
+use crate::agent::files::{is_name, is_upload};
 use crate::auth::routes::require_app_origin;
 use crate::auth::{require_session, require_slot, require_user};
-use crate::commands::{chat_name, command_route, files_refusal, idle_reason, mention_names, mention_parts, message_text, queue};
+use crate::commands::{chat_name, command_route, idle_reason, mention_names, mention_parts, message_text, queue, takes_files};
 use crate::route;
 use crate::server::{Route, take_stream};
 use crate::slotdb::{slot_dir, with_slot};
@@ -219,9 +219,7 @@ async fn sendimage(req: Req) -> Res {
 fn sends_files(req: &Req) -> Res<i64> {
     let (_, slot) = require_slot(req)?;
     require_app_origin(req)?;
-    if let Some(why) = crate::appdb::slot_row(slot)?.as_ref().map_or(Some(Reason::NoLight), files_refusal) {
-        return Err(err(409, why.sentence()));
-    }
+    takes_files(crate::appdb::slot_row(slot)?.as_ref())?;
     if let Some(why) = idle_reason(slot)? {
         return Err(err(409, why));
     }

@@ -42,7 +42,7 @@ claude mcp add --scope user --transport http teamsrelay https://<DOMAIN>/mcp --h
 | `read_chat` | Saved messages of a chat: id, author, text, quote, reactions, images, files |
 | `refresh_chat` | Opens the chat in Teams, then reads it (marks it read) |
 | `list_activity` | Activity feed |
-| `send_message` | Text, reply with quote (`reply_to`), people tagged (`mentions`), image in base64 with caption, up to 5 files (`files`: name, mime type, base64, 10 MB each; an account with its own light sign-in only, stored in the sender's OneDrive and shared with the members of the chat; waits up to 100 s; a failure answers `files-<reason>: <sentence>`). One PNG, JPEG, GIF or WebP goes inline |
+| `send_message` | Text, reply with quote (`reply_to`), people tagged (`mentions`), image in base64 with caption, up to 5 files (`files`: name, mime type, base64, 10 MB each; an account with its own light sign-in, or a relay with `RELAY_ENGINE=node`, stored in the sender's OneDrive and shared with the members of the chat; waits up to 100 s, on a relay two more for each MB; a failure answers `files-<reason>: <sentence>`). One PNG, JPEG, GIF or WebP goes inline |
 | `react_message` | `like`, `heart`, `laugh`, `surprised`, `cry`, `angry`, or an emoji already under the message; your own is taken away |
 | `edit_message`, `delete_message`, `undo_delete` | On your own messages |
 | `get_attachment` | Images of a message inline, text files as text, other files up to 8 MB as resources; SharePoint files downloaded with the Teams session |
@@ -57,13 +57,13 @@ Sending a file to a chat from an account without a browser uses the account's ow
 
 Sending a file:
 
-- File send is available for an account with its own light sign-in (no browser, not a shared account).
+- File send is available for an account with its own light sign-in (no browser, not a shared account), and for an account on another computer whose relay runs `RELAY_ENGINE=node` ("Files through the relay" below). The attach button of any other account takes images only and says why.
 - The phone app sends one file at a time, of any size: the server writes it to its disk as it arrives and refuses it only when less than 5 GB would stay free. The app shows a percentage (first half the upload to the server, second half to OneDrive) and follows the command while it moves. The relay MCP sends up to 5 files of 10 MB each and waits 100 s. The phone shows a file name with at most 150 UTF-16 units and keeps its extension.
 - One PNG, JPEG, GIF or WebP stays an inline image through the existing image path and needs no OneDrive. The picker still offers images, and an image refused as inline is not turned into a file send.
 - The account must be identified for the sign-in in use: after another sign-in of the same slot a send is refused with `binding` / `account unknown` until the next read of the chat list identifies the account again.
 - The work before the message has 80 s plus the time of the files at 1 MB/s, the message 15 s and the cleanup after a failure 20 s. A send that fails or reaches its deadline before the message removes only the items it made, within the cleanup budget, and only then reports the result. A command with no verdict 105 s after it last moved is shown as not confirmed: check the chat before sending again, nothing is retried. A message whose answer did not arrive may have been posted and its files stay in OneDrive.
 - A command that waited more than 120 s for the agent ends as failed without running, and the files staged for it are deleted. What waits behind a file going up, a text of the same chat included, does not count as waiting for the agent.
-- A file received downloads on every account but a shared one. An account without a browser fetches it from Microsoft Graph in 8 MB ranges straight to its files folder, one download after another, and the file card shows the percentage.
+- A file received, of any size, downloads on every account but a shared one. An account without a browser fetches it from Microsoft Graph in 8 MB ranges straight to its files folder, one download after another, and the file card shows the percentage.
 - A slot that stops while a command runs leaves it as unconfirmed: it is not run again and its result is never replayed. The same holds for a round of any other command that was running; the round is dropped, not completed later.
 - The automated proof of this feature is offline: the unit tests and an end-to-end run against simulated Entra, Graph and Teams chat services. It does not show the behavior of the real Graph grant or of a real Teams chat.
 
@@ -92,6 +92,32 @@ cargo build --release --locked --bin teamsrelay-light --bin teamsrelay-calling
 - `npm run relay:login` works while the relay runs: it stops its engine, waits for the sign-in and goes on with it.
 - `RELAY_CALLS=0` leaves the calls to the other devices of the account. `LIGHT_POLL`: seconds between two reads of the chat list.
 - `STATE_DIR/status.json` says what the relay is doing, with either engine: `state` is `connected`, `connecting`, `signin`, `offline` or `failed`; `busy` is true while a call rings or is in progress. It is written again at least every 30 s and removed when the relay stops.
+
+### Files through the relay
+
+A relay joined to a server sends and downloads files of any size, with `RELAY_ENGINE=node`. The other two engines send images only, and their downloads stop at 100 MB.
+
+- The files go with the relay's own Teams sign-in (`STATE_DIR/light-token.json`), redeemed for Microsoft Graph as Teams web does. There is nothing else to sign in to, and no token goes to the server.
+- The relay tells the server whether files can go (`send_files` in the state of the account), after a check of the grant against the account signed in, every half hour and after each refusal. Where Microsoft or the tenant refuses, the send is refused with `no-grant` or `policy`. No other way is tried. A relay of an earlier version says nothing and stays refused.
+- Defender for Cloud Apps: when the browser of a sign-in, a renewal or `relay:login` meets its proxy (an address or a cookie under `mcas.ms` and the like), nothing is sent or downloaded (`mcas`) until a `relay:login` that does not meet it. Until a sign-in has looked, which is within 12 hours of an update or right after `relay:login`, files are refused too.
+- Microsoft Edge can protect the session with no proxy to meet, so with `BROWSER_CHANNEL=msedge` files are off. To switch them on, open Teams with the account in Edge on that PC and click the lock icon in the address bar: a suitcase symbol means a protected session, leave them off; without it set `RELAY_FILES=1`, which overrides nothing the relay meets later and no refusal of Microsoft. `RELAY_FILES=0` switches files off with any browser.
+- A send goes from the server to a file on the relay's disk, then to the account's OneDrive in ranges, then as one message: the percentage of the app covers both halves. A download goes from SharePoint (Graph gives the address) to the disk in 8 MB ranges, then to the server. Neither is ever whole in memory, and the relay keeps 5 GB of its disk free, like the server.
+- A connection to the server that is cut goes on from the bytes already there (server to relay) or starts the file again (relay to server), up to 8 times in a row without a byte more. A file that is not moving for 105 s is shown as not confirmed, though it may still arrive.
+- Syncs and the other chats go on meanwhile. `relay:login` does not stop a file on its way: it goes on without the browser, the account is checked again before each step, and another account ends the send and takes its files back. A stop of the relay leaves the command unconfirmed, never run again.
+- The work before the message has 80 s plus the time of the files at 250 kB/s, for the upload line of a home.
+- The copies on the relay go as soon as the command is over, whatever its end, and at the next start after a crash; the one of the server goes when the relay says the command is over.
+- An attachment the owner asked for and still waits for has no size limit on the server but its free disk, and does not count in `RELAY_QUOTA_MB`. Everything else a relay sends keeps to that room: images 10 MB each, other files 100 MB each.
+
+### Calls through the relay
+
+With `RELAY_ENGINE=node`, joined to a server, the calls of the account ring in the app and are answered, placed, muted and ended there, with the sound in the app. A worker of its own does it (`calling/calling-live-host.mjs` beside `dist/`), a Node script the relay starts with its own Node.
+
+- `npm run build:relay` puts its scripts in `calling/`, and the app of `windows/` brings them with `@roamhq/wrtc`, its binary for Windows, `opusscript` and `ws`. Without one of them, or with `RELAY_CALLS=0`, the relay does the rest as before and the app offers no calls. A line `calling:` at the start of its log says which.
+- The worker also runs two pinned files of Teams. No package has them, they are Microsoft's: a relay with calls on fetches them from Microsoft into `STATE_DIR/calling` and checks their SHA-256. Until they are there calls stay off, with a line in the log, and it tries again after 1, 2, 4 minutes and so on, up to 30.
+- `node dist/relay.cjs --check-calls` says in one line of JSON whether a PC can carry calls: the sound library with a tone from one end to the other, the two files (fetched into a temporary folder), and `media`, the ms the media relays of Teams took to answer on UDP 3478 to 3481 and TCP 443, `null` for no answer. Behind the public name some ports may never answer: one that does is enough. It needs no account and no `relay.env`, touches no state and can run beside a relay.
+- The sound goes over a websocket of its own to the server (`/api/call/audio/socket`), with the token of the relay.
+- **Join a meeting** shows once the worker says that it joins meetings. The account joins muted, with sound only. The server keeps a pasted link in its memory, for a minute at most, and gives it to the relay once; it is written nowhere.
+- `npm run relay:login`, and a stop of the relay, end a call in progress. An answer, a call or a join older than 25 s, asked while the PC slept, is not run.
 
 ### Mail through the relay
 

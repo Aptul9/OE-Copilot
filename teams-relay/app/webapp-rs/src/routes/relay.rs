@@ -1,9 +1,10 @@
 //! /api/relay/*: the local relay of an account on another computer, with the token of its account.
 
+use crate::agent::files::is_upload;
 use crate::relay::{self, COMMANDS_WAIT_MS, require_relay};
 use crate::route;
 use crate::server::{Route, take_stream};
-use crate::uploads::{file_response, image_type, uploads_dir};
+use crate::uploads::{file_response_from, image_type, uploads_dir};
 use crate::web::{Req, Res, err, json, now_ms, ok};
 use serde_json::{Value, json};
 
@@ -13,6 +14,7 @@ pub fn routes() -> Vec<Route> {
         route!("GET", "/api/relay/commands", commands),
         route!("PUT", "/api/relay/files/[file]", files, stream),
         route!("POST", "/api/relay/have", have),
+        route!("POST", "/api/relay/join-link", join_link),
         route!("PUT", "/api/relay/media/[file]", media, stream),
         route!("POST", "/api/relay/push", push),
         route!("POST", "/api/relay/sync", sync),
@@ -63,6 +65,17 @@ async fn have(req: Req) -> Res {
     json(relay::missing_relay_files(caller.slot, &b))
 }
 
+/// {input}: the link of a meeting the app asked this account to join, once.
+async fn join_link(req: Req) -> Res {
+    let caller = require_relay(&req)?;
+    let b = relay::relay_json(&req, &relay::join_link_body(), 1e3)?;
+    let id = b.get("input").and_then(Value::as_str).unwrap_or_default();
+    match crate::relay_join::take(&caller, id) {
+        Some(link) => json(json!({ "link": link })),
+        None => Err(err(404, "No link is held for this join")),
+    }
+}
+
 async fn push(req: Req) -> Res {
     let caller = require_relay(&req)?;
     let b = relay::relay_json(&req, &relay::push_body(), 1e6)?;
@@ -77,10 +90,16 @@ async fn sync(req: Req) -> Res {
     ok()
 }
 
-/// The image of a sendimage command, left by the app in data/N/uploads.
+/// The image of a sendimage command or a file of a sendfile, left by the app in data/N/uploads; a Range gives the rest of
+/// one the relay has a part of.
 async fn uploads(req: Req) -> Res {
     let caller = require_relay(&req)?;
     let file = req.param("file");
-    let Some(m) = relay::media_name().captures(&file) else { return Err(err(404, "Not found")) };
-    file_response(&uploads_dir(caller.slot).join(&file), &[("content-type", image_type(&m[1]).into()), ("cache-control", "private, no-store".into())])
+    let kind = match relay::media_name().captures(&file) {
+        Some(m) => image_type(&m[1]),
+        None if is_upload(&file) => "application/octet-stream",
+        None => return Err(err(404, "Not found")),
+    };
+    let headers = [("content-type", kind.into()), ("cache-control", "private, no-store".into())];
+    file_response_from(&uploads_dir(caller.slot).join(&file), req.header("range").as_deref(), &headers)
 }

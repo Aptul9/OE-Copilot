@@ -3,12 +3,22 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { ConfigError } from "@/shared/env";
+import { callingFolder } from "@/local/calling-files";
 import { loadConfig, readToken } from "@/local/config";
+import { engineSlot } from "@/local/engine";
 import { tempDir } from "../helpers";
 
 const CWD = path.resolve("/work/relay");
 
 describe("relay configuration", () => {
+  it("opts the browser engine into headless operation and directs sign-in to the visible login command", () => {
+    expect(loadConfig({}, CWD).headless).toBe(false);
+    const env = { RELAY_HEADLESS: "1", HOST_LABEL: "mini-pc", BROWSER_CHANNEL: "chromium" };
+    expect(loadConfig(env, CWD)).toMatchObject({ headless: true, alerts: { signIn: "Run npm run relay:login on mini-pc" } });
+    expect(loadConfig({ ...env, RELAY_TRAY: "1" }, CWD).alerts.signIn).toBe("Choose Sign in from the TeamsRelay icon on mini-pc");
+    expect(() => loadConfig({ RELAY_HEADLESS: "yes" }, CWD)).toThrow(/RELAY_HEADLESS/);
+  });
+
   it("keeps everything under state/ next to the relay, API on loopback", () => {
     const c = loadConfig({}, CWD);
     const state = path.join(CWD, "state");
@@ -90,17 +100,55 @@ describe("relay configuration", () => {
 });
 
 describe("engine", () => {
-  it("is the browser unless RELAY_ENGINE=rust, on Windows only", () => {
-    expect(loadConfig({}, CWD).engine.rust).toBe(false);
+  it("defaults to browser and limits Rust to Windows", () => {
+    expect(loadConfig({}, CWD).engine.kind).toBe("browser");
     const c = loadConfig({ RELAY_ENGINE: "rust", HOST_LABEL: "mini-pc" }, CWD, path.resolve("/installed/dist"), "win32");
     const at = path.resolve("/installed/dist");
-    expect(c.engine).toEqual({ rust: true, bin: path.join(at, "teamsrelay-light.exe"), callingBin: path.join(at, "teamsrelay-calling.exe"), calls: true, pollSeconds: 15 });
+    expect(c.engine).toEqual({ kind: "rust", bin: path.join(at, "teamsrelay-light.exe"), callingBin: path.join(at, "teamsrelay-calling.exe"), calls: true, pollSeconds: 15 });
     expect(loadConfig({ RELAY_ENGINE: "rust", RELAY_ENGINE_DIR: "bin" }, CWD, at, "win32").engine.bin).toBe(path.join(CWD, "bin", "teamsrelay-light.exe"));
     expect(c.statusFile).toBe(path.join(CWD, "state", "status.json"));
     expect(c.alerts.signIn).toBe("Run npm run relay:login on mini-pc");
     expect(loadConfig({ RELAY_ENGINE: "rust", RELAY_TRAY: "1", HOST_LABEL: "mini-pc" }, CWD, at, "win32").alerts.signIn).toBe("Choose Sign in from the TeamsRelay icon on mini-pc");
     expect(() => loadConfig({ RELAY_ENGINE: "rust" }, CWD, undefined, "linux")).toThrow(/Windows only/);
-    expect(() => loadConfig({ RELAY_ENGINE: "node" }, CWD)).toThrow(/RELAY_ENGINE/);
+    expect(() => loadConfig({ RELAY_ENGINE: "unknown" }, CWD)).toThrow(/RELAY_ENGINE/);
+  });
+
+  it("uses direct Node polling with interactive sign-in on demand and no call bridge", () => {
+    const c = loadConfig({ RELAY_ENGINE: "node", HOST_LABEL: "mini-pc", SERVER_URL: "https://example.com", SERVER_TOKEN: "x".repeat(32) }, CWD);
+    expect(c.engine.kind).toBe("node");
+    expect(c.engine.calls).toBe(false);
+    expect(c.answerCalls).toBe(false);
+    expect(c.mail).toBe(true);
+    expect(c.alerts.signIn).toBe("Run npm run relay:login on mini-pc");
+  });
+
+  it("RELAY_FILES is empty, off or the word of the owner on the Edge of that computer", () => {
+    expect([undefined, "", "1", "0"].map((v) => loadConfig({ RELAY_FILES: v }, CWD).files)).toEqual([{ on: true, edgeSeen: false }, { on: true, edgeSeen: false }, { on: true, edgeSeen: true }, { on: false, edgeSeen: false }]);
+    expect(() => loadConfig({ RELAY_FILES: "yes" }, CWD)).toThrow(/RELAY_FILES/);
+  });
+
+  it("the Node engine has calls once their worker is next to the relay, joined to a server that did not turn them off", () => {
+    const app = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "teamsrelay-calling-")));
+    const env = { RELAY_ENGINE: "node", SERVER_URL: "https://example.com", SERVER_TOKEN: "x".repeat(32) };
+    const load = (more: Record<string, string> = {}) => loadConfig({ ...env, ...more }, CWD, path.join(app, "dist"));
+    const put = (file: string, text = "") => (fs.mkdirSync(path.dirname(path.join(app, file)), { recursive: true }), fs.writeFileSync(path.join(app, file), text));
+    // what is not there, one after the other
+    const packages = ["@roamhq/wrtc", `@roamhq/wrtc-${process.platform}-${process.arch}`, "opusscript", "ws"];
+    for (const name of packages) {
+      expect(load()).toMatchObject({ engine: { calls: false }, calling: { missing: name } });
+      put(`node_modules/${name}/index.js`);
+    }
+    const script = path.join(app, "calling", "calling-live-host.mjs");
+    expect(load()).toMatchObject({ engine: { calls: false }, calling: { missing: script } });
+    put("calling/calling-live-host.mjs");
+    const c = load();
+    expect(c.engine.calls).toBe(true);
+    expect(c.calling).toEqual({ script, bundles: callingFolder(path.join(CWD, "state")), library: app, missing: "" });
+    expect(engineSlot(c)).toMatchObject({ NATIVE_CALLS: "1", CALLING_HOST: c.calling!.script, HOST_BUNDLES: c.calling!.bundles, WRTC_DIR: app, CALL_AUDIO_URL: "wss://example.com/api/call/audio/socket", CALL_AUDIO_TOKEN: "x".repeat(32) });
+    expect(load({ RELAY_CALLS: "0" }).engine.calls).toBe(false);
+    expect(loadConfig({ RELAY_ENGINE: "node" }, CWD, path.join(app, "dist")).engine.calls).toBe(false);
+    expect(loadConfig({}, CWD, path.join(app, "dist")).calling).toBeNull();
+    fs.rmSync(app, { recursive: true });
   });
 });
 

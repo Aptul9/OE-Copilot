@@ -22,9 +22,18 @@ export async function startSlot(env: Record<string, string | undefined>, signal?
   const devices = new AppStore(config.appDb, config.slot);
   const sa = loadServiceAccount(config.fcmCredentials);
   const notifier = new Notifier({ store, devices, vapid, subject: config.vapid.subject, ntfy: config.ntfy, fcm: sa ? new FcmSender(sa) : null, answerable: config.nativeCalls });
+  const l = createLight(config, store, notifier);
+  l.callsWanted = () => devices.callsOn();
+  l.status = new StatusCollector({ pages: () => devices.statusPages(), file: config.statusDb, slot: config.slot, gap: 3 * config.lightPoll });
+  log.info("light", "start", { slot: config.slot, poll: config.lightPoll, push: !!vapid, fcm: !!sa, signIn: !!l.token.stored() });
+  // The host keeps the database open for worker exits and pushes still in flight.
+  await runLight(l, signal);
+}
+
+export function createLight(config: Light["config"], store: SlotStore, notifier: Light["notifier"]): Light {
   const token = new LightToken(config.lightTokenFile, Date.now, config.sharedBroker);
   const api = new LightApi(token, () => token.region());
-  const l: Light = {
+  return {
     config,
     store,
     notifier,
@@ -44,11 +53,5 @@ export async function startSlot(env: Record<string, string | undefined>, signal?
     health: null,
     startedAt: Date.now(),
     feedRead: false,
-    callsWanted: () => devices.callsOn(),
-    status: new StatusCollector({ pages: () => devices.statusPages(), file: config.statusDb, slot: config.slot, gap: 3 * config.lightPoll }),
   };
-  log.info("light", "start", { slot: config.slot, poll: config.lightPoll, push: !!vapid, fcm: !!sa, signIn: !!token.stored() });
-  // the database stays open after a stop in the light host: the calling worker's exit and pushes still in flight write
-  // to it, and a closed one would throw out of them and end every slot of the process
-  await runLight(l, signal);
 }

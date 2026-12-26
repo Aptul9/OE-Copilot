@@ -792,7 +792,8 @@ async fn files(env: &Env) {
         set_account(slot, light, relay, shared);
         for files in [two.clone(), json!([attach("a.pdf", "application/pdf", &pdf)])] {
             let text = fail_text(send(json!({"chat": "BIANCHI Luca", "files": files})).await);
-            assert_eq!(text, format!("files-{}: {}", reason.as_str(), reason.sentence()), "{light} {relay} {shared}");
+            let s = crate::appdb::slot_row(slot).unwrap().unwrap();
+            assert_eq!(text, format!("files-{}: {}", reason.as_str(), crate::commands::files_sentence(&s, reason)), "{light} {relay} {shared}");
             nothing("refused account");
         }
     }

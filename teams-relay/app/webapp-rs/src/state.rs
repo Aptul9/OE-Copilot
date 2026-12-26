@@ -18,6 +18,7 @@ pub mod key {
     pub const RELAY: &str = "relay";
     pub const DESKTOP: &str = "desktop";
     pub const CALL_AUDIO: &str = "call_audio";
+    pub const SEND_FILES: &str = "send_files";
     pub const LIGHT_TOKEN: &str = "light_token";
     pub const STATUS_NAMES: &str = "status_names";
     pub const MEETING_END: &str = "meeting_end";

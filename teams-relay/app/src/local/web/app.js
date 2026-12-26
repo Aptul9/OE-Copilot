@@ -130,7 +130,7 @@ $("token-form").addEventListener("submit", async (e) => {
 function statusLine(h, me) {
   if (!h || h.agent !== "ok") return "The relay is not reading Teams";
   if (h.browser === "down") return "The relay browser does not start";
-  if (h.teams === "login") return "Teams signed out: sign in again in the relay window";
+  if (h.teams === "login") return `Teams signed out: ${state.signInHint ?? "sign in again in the relay window"}`;
   if (h.teams === "loading") return "Teams is loading";
   if (h.watcher === "stale") return "Chat list not read for over a minute";
   return me.email || "Connected";

@@ -43,6 +43,13 @@ export const STATE = {
   // 1: the relay of an account on another computer carries the sound of a call answered or placed from the app to the
   // app (src/local/call-bridge.ts); a relay of before never writes it
   callAudio: "call_audio",
+  // 1: the relay of an account on another computer can send files now, else why not (SendFiles, src/local/relay-files.ts);
+  // a relay of before never writes it
+  sendFiles: "send_files",
+  // 1: the account can join meetings now (src/agent/light/native-calls.ts)
+  callJoin: "call_join",
+  // JSON CallEndNote: how the last meeting ended, written once (since, caller, end, seen in ms)
+  meetingEnd: "meeting_end",
   // JSON LightSignIn: the sign-in a light account (no browser of its own) runs on, never the token itself
   lightToken: "light_token",
   // Unix seconds the browser of a light account last sent Teams to a new Microsoft sign-in (src/agent/jobs/fresh-sign-in.ts)
@@ -55,10 +62,16 @@ export const STATE = {
 // JSON result of command <id>, e.g. DownloadResult
 export const cmdResultKey = (id: number) => `cmd_result:${id}`;
 export const CMD_RESULT_KEY = /^cmd_result:(\d+)$/;
+// How far a command that moves a file is, 0 to 100, with two decimals at most
+export const cmdProgressKey = (id: number) => `cmd_progress:${id}`;
+// Any state row of a command: what it says, the id
+export const CMD_STATE_KEY = /^cmd_(result|progress):(\d+)$/;
 // "1": 1:1 chat, where Teams has no "Read by" entry
 export const oneToOneKey = (chat: string) => `chat_1to1:${chat}`;
 // JSON Members of a chat, read by the agent on a members command
 export const membersKey = (chat: string) => `members:${chat}`;
+// JSON of a meeting chat as the agent observed it: ts (Unix s), live, ok (it can be joined), obs (the handle a join carries)
+export const meetingKey = (chat: string) => `meeting:${chat}`;
 // "1" once the automatic check of that half day (YYYYMMDD, am or pm) ran
 export const selfCheckKey = (day: string, half: "am" | "pm") => `hc_${day}_${half}`;
 

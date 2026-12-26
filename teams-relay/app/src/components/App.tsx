@@ -1059,6 +1059,7 @@ export function App({ user, desktopUrl }: { user: User; desktopUrl: string }) {
                   otherCalls={otherCalls}
                   onBack={() => setOpenChat(null)}
                   onCall={callable(openChat) ? () => void placeCall(acc, openChat) : undefined}
+                  noFiles={current?.noFiles}
                   callHost={current?.relay && !current.callAudio ? relayHost(current) : undefined}
                   headerJoin={headerJoin}
                 />

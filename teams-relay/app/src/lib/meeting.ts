@@ -59,47 +59,61 @@ function pairs(query: string): [string, string | null][] {
     });
 }
 
-function codeLink(code: string, query: string): boolean {
-  if (code.length < 9 || code.length > 20 || !/^[0-9]+$/.test(code)) return false;
-  let seen = false;
+// What a link aims at, as the calling worker takes it (webapp-rs, target_of): the ids of a meeting, its thread followed by
+// the post it hangs from in a channel, or its code. data: the code and the passcode a meeting chat knows.
+export type MeetingTarget = { thread: string; tenant: string; organizer: string; data?: Record<string, string> } | { code: string; passcode?: string };
+
+function codeLink(code: string, query: string): MeetingTarget | null {
+  if (code.length < 9 || code.length > 20 || !/^[0-9]+$/.test(code)) return null;
+  let passcode: string | undefined;
   for (const [name, value] of pairs(query)) {
     if (name !== "p") continue;
-    if (seen || value === null || value.length > 32 || !ASCII_ALNUM.test(value)) return false;
-    seen = true;
+    if (passcode !== undefined || value === null || value.length > 32 || !ASCII_ALNUM.test(value)) return null;
+    passcode = value;
   }
-  return true;
+  return passcode === undefined ? { code } : { code, passcode };
 }
 
-function idsLink(path: string, query: string): boolean {
+function idsLink(path: string, query: string): MeetingTarget | null {
   const segments = path.split("/");
-  if (segments.length !== 2 || !segments[0] || !segments[1]) return false;
+  if (segments.length !== 2 || !segments[0] || !segments[1]) return null;
   const thread = percentDecode(segments[0]);
-  if (thread === null) return false;
+  if (thread === null) return null;
   // the meeting of a channel hangs from a post, whose id is the second segment
-  if (!MEETING_THREAD.test(thread) && !(CHANNEL_THREAD.test(thread) && /^[0-9]{1,20}$/.test(segments[1]))) return false;
+  const inChat = MEETING_THREAD.test(thread);
+  if (!inChat && !(CHANNEL_THREAD.test(thread) && /^[0-9]{1,20}$/.test(segments[1]))) return null;
   const context = pairs(query).filter(([name]) => name === "context");
-  if (context.length !== 1) return false;
+  if (context.length !== 1) return null;
   const raw = context[0][1];
   const json = raw === null ? null : percentDecode(raw);
-  if (json === null) return false;
+  if (json === null) return null;
   let ids: unknown;
   try {
     ids = JSON.parse(json);
   } catch {
-    return false;
+    return null;
   }
-  if (typeof ids !== "object" || ids === null || Array.isArray(ids)) return false;
+  if (typeof ids !== "object" || ids === null || Array.isArray(ids)) return null;
   const o = ids as Record<string, unknown>;
-  return ["Tid", "Oid"].every((k) => {
-    const v = o[k];
-    return Object.hasOwn(o, k) && typeof v === "string" && GUID.test(v);
-  });
+  const [tenant, organizer] = ["Tid", "Oid"].map((k) => (Object.hasOwn(o, k) && typeof o[k] === "string" && GUID.test(o[k]) ? o[k].toLowerCase() : null));
+  return tenant && organizer ? { thread: inChat ? thread : `${thread};messageid=${segments[1]}`, tenant, organizer } : null;
 }
 
-// The kind of link a text is, or null for a text the web app would refuse: the grammar of the web app, walked by the
-// same rules (links.json is the contract of both), with no URL parser and nothing Unicode aware. It returns the kind and
-// never any part of the text.
+// The target a meeting chat gives: the ids of its thread, null when one of them is none
+export function chatTarget(thread: string, tenant: string, organizer: string): MeetingTarget | null {
+  return MEETING_THREAD.test(thread) && GUID.test(tenant) && GUID.test(organizer) ? { thread, tenant, organizer } : null;
+}
+
+// The kind of link a text is, or null for a text the web app would refuse. It returns the kind and never any part of the
+// text.
 export function parseMeetingLink(text: string): "code" | "ids" | null {
+  const target = meetingTarget(text);
+  return target && ("code" in target ? "code" : "ids");
+}
+
+// The target of a link, or null for a text the web app would refuse: the grammar of the web app, walked by the same rules
+// (links.json is the contract of both), with no URL parser and nothing Unicode aware
+export function meetingTarget(text: string): MeetingTarget | null {
   let from = 0;
   let to = text.length;
   while (from < to && isSpace(text.charCodeAt(from))) from++;
@@ -119,8 +133,8 @@ export function parseMeetingLink(text: string): "code" | "ids" | null {
   const q = tail.indexOf("?");
   const path = q < 0 ? tail : tail.slice(0, q);
   const query = q < 0 ? "" : tail.slice(q + 1);
-  if (path.startsWith("/meet/")) return codeLink(path.slice(6), query) ? "code" : null;
-  if (path.startsWith("/l/meetup-join/")) return idsLink(path.slice(15), query) ? "ids" : null;
+  if (path.startsWith("/meet/")) return codeLink(path.slice(6), query);
+  if (path.startsWith("/l/meetup-join/")) return idsLink(path.slice(15), query);
   return null;
 }
 
@@ -213,8 +227,9 @@ export function endNotice(end: MeetingEnd): { title: string; description: string
   return n ? { title: n[0], description: n[1] } : null;
 }
 
-// An account of the selected slot that the web app confirmed can join, with no call on it and none being placed. A
-// callJoin that is absent or false hides Join, whatever the account does with the sound of a call.
+// An account of the selected slot that the web app confirmed can join: a light one, or one on another computer whose relay
+// joins. No call on it and none being placed. A callJoin that is absent or false hides Join, whatever the account does with
+// the sound of a call.
 function accountCanJoin(o: JoinOptions): boolean {
   const a = o.account;
   return (
@@ -222,13 +237,12 @@ function accountCanJoin(o: JoinOptions): boolean {
     o.acc > 0 &&
     !!a &&
     a.slot === o.acc &&
-    a.light &&
+    (a.light || a.relay) &&
     a.callJoin === true &&
     !a.stopped &&
     !a.refreshing &&
     !a.checking &&
     !a.checkEvery &&
-    !a.relay &&
     !a.shared &&
     !o.placing &&
     !o.calls.some((c) => c.acc === o.acc)

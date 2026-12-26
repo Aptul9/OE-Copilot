@@ -4,11 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { joinChat, joinLink, type JoinEffects } from "@/lib/join-flow";
-import { askedMeeting, meetingLinkIn, noLinkText, parseMeetingLink } from "@/lib/meeting";
+import { askedMeeting, meetingLinkIn, meetingTarget, noLinkText, parseMeetingLink } from "@/lib/meeting";
 
 type Kind = "code" | "ids" | null;
 type Template = { prefix: string; pad_char: string; total_length: number; suffix?: string };
-type Links = { cases: { text: string; kind: Kind }[]; generated_cases: { kind: Kind; template: Template }[] };
+type Links = { cases: { text: string; kind: Kind; parts?: Record<string, string | null> }[]; generated_cases: { kind: Kind; template: Template }[] };
 const links = JSON.parse(fs.readFileSync(path.join(__dirname, "../webapp-rs/src/calling/meeting/links.json"), "utf8")) as Links;
 
 // a generated case is its prefix padded to total_length, then the suffix
@@ -28,6 +28,16 @@ describe("the link grammar", () => {
     expect(cases.filter((c) => c.kind === "ids")).toHaveLength(12);
     expect(cases.filter((c) => c.kind === null)).toHaveLength(76);
     cases.forEach((c, i) => expect(parseMeetingLink(c.text), `case ${i}`).toBe(c.kind));
+  });
+
+  it("gives the parts of a link as the web app reads them, for the calling worker", () => {
+    const parts = links.cases.filter((c) => c.parts);
+    expect(parts.length).toBeGreaterThan(20);
+    for (const c of parts) expect(meetingTarget(c.text), c.text).toEqual(Object.fromEntries(Object.entries(c.parts!).filter(([, v]) => v !== null)));
+    // the thread of a meeting in a channel goes with the post it hangs from
+    const channel = "https://teams.microsoft.com/l/meetup-join/19%3aGeneral%40thread.tacv2/1700000000000?context=%7b%22Tid%22%3a%2200000000-0000-4000-8000-00000000000A%22%2c%22Oid%22%3a%2200000000-0000-4000-8000-000000000002%22%7d";
+    expect(meetingTarget(channel)).toEqual({ thread: "19:General@thread.tacv2;messageid=1700000000000", tenant: "00000000-0000-4000-8000-00000000000a", organizer: "00000000-0000-4000-8000-000000000002" });
+    expect(meetingTarget("https://teams.microsoft.com/meet/123")).toBeNull();
   });
 
   it("trims the ASCII whitespace of the grammar only, counts 2048 UTF-16 units after the trim, and refuses a port or a repeated parameter", () => {

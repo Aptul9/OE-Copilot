@@ -1,6 +1,6 @@
 //! /api/call/*: answer, hang up, mute and place Teams calls from the app, and who may open the socket of their sound.
 
-use crate::accounts::{JoinTarget, join_target};
+use crate::accounts::{JoinTarget, join_confirmed, join_target};
 use crate::appdb;
 use crate::auth::{SessionUser, require_slot, require_user};
 use crate::calling::meeting::{MeetingNote, Target, parse_link};
@@ -172,7 +172,7 @@ async fn meeting(req: Req) -> Res {
     if seen.busy {
         return Err(err(409, BUSY));
     }
-    if !crate::control::join_probe(slot, &row.owner, row.epoch).await {
+    if !join_confirmed(&row).await {
         return Err(err(409, UNAVAILABLE));
     }
     let now_s = now / 1000.0;
@@ -197,7 +197,7 @@ async fn join(req: Req) -> Res {
     if let Some(id) = pending_verdict(&seen.pending, "join", &name, &args)? {
         return queued(id);
     }
-    if !crate::control::join_probe(slot, &row.owner, row.epoch).await {
+    if !join_confirmed(&row).await {
         return Err(err(409, EXPIRED));
     }
     // no await between the look at the call and the joins on their way and the queue: nobody can slip one in
@@ -227,11 +227,19 @@ fn input_refusal(e: InputError) -> crate::web::Error {
 }
 
 /// Hands the link to the host through the supervisor, and only once the host accepted it queues `joinlink` with the id of
-/// the input. When the queue fails, or a call or another join got there first, the input is revoked.
+/// the input. For an account on another computer the link stays here, for its relay to fetch. When the queue fails, or a
+/// call or another join got there first, the input is revoked.
 async fn queue_link_join(slot: i64, link: &str) -> Res<i64> {
     let target = join_target_of(slot)?.ok_or_else(|| err(409, UNAVAILABLE))?;
     let (id, req) = (crate::control::hex(16), crate::control::hex(8));
-    crate::control::join_input(slot, &id, &req, link, &target.owner, target.epoch).await.map_err(input_refusal)?;
+    if target.relay {
+        if !join_confirmed(&target).await {
+            return Err(err(409, UNAVAILABLE));
+        }
+        crate::relay_join::hold(slot, &target.owner, target.epoch, &id, link);
+    } else {
+        crate::control::join_input(slot, &id, &req, link, &target.owner, target.epoch).await.map_err(input_refusal)?;
+    }
     let queued = (|| -> Res<i64> {
         let seen = read(slot, None, now_ms() as f64)?;
         if seen.busy {
@@ -243,7 +251,11 @@ async fn queue_link_join(slot: i64, link: &str) -> Res<i64> {
         queue(slot, "joinlink", "", &crate::js::stringify(&json!({ "input": id, "owner": target.owner, "epoch": target.epoch })))
     })();
     if queued.is_err() {
-        crate::control::join_revoke(slot, &id, &req).await;
+        if target.relay {
+            crate::relay_join::revoke(slot, &id);
+        } else {
+            crate::control::join_revoke(slot, &id, &req).await;
+        }
     }
     queued
 }
@@ -631,7 +643,7 @@ mod tests {
         run(async {
             let f = fixture();
             // the cases of join_check, in order
-            let target = JoinTarget { slot: 1, owner: "u1".into(), epoch: 5 };
+            let target = JoinTarget { slot: 1, owner: "u1".into(), epoch: 5, relay: false };
             let now = 1_800_000_000.0;
             let note = |age: f64, live: bool, ok: bool, obs: &str| MeetingNote { ts: now - age, live, ok, obs: obs.into() };
             let fresh = note(5.0, true, true, OBS);
@@ -781,7 +793,7 @@ mod tests {
         let w = world("linkjoin");
         run(async {
             let f = fixture();
-            let target = JoinTarget { slot: 1, owner: "u1".into(), epoch: 5 };
+            let target = JoinTarget { slot: 1, owner: "u1".into(), epoch: 5, relay: false };
             let wrong = |id: &str| Err((row(&f, id).0, detail(&f, id)));
             let check = |row: Option<&JoinTarget>, busy: bool, pending: bool, link: &str| link_check(row, busy, pending, link).map(drop).map_err(|(s, t)| (s, t.to_string()));
             let bad = format!("https://example.invalid/{MARKER}");

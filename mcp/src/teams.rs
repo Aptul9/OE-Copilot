@@ -9,6 +9,8 @@ use std::time::Duration;
 use url::Url;
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// A send with files: the relay waits 100 seconds, and as many more for 50 MB that go through another computer.
+pub const FILES_TIMEOUT: Duration = Duration::from_secs(220);
 
 pub struct Teams {
     pub(crate) url: Url,
@@ -110,6 +112,7 @@ impl Teams {
 
     async fn request(&self, name: &str, args: Value) -> std::result::Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let timeout = if args.get("files").is_some() { FILES_TIMEOUT } else { CALL_TIMEOUT };
         let body = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
         let r = http_client()
             .post(self.url.clone())
@@ -118,7 +121,7 @@ impl Teams {
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2025-06-18")
             .body(body.to_string())
-            .timeout(CALL_TIMEOUT)
+            .timeout(timeout)
             .send()
             .await
             .map_err(|e| if e.is_timeout() { "timed out".to_string() } else { "network error".to_string() })?;
@@ -298,7 +301,8 @@ mod tests {
 
     #[test]
     fn a_call_outlasts_the_relay_files_wait() {
-        assert!(CALL_TIMEOUT >= Duration::from_secs(100 + 15));
+        // 5 files of 10 MB at the 1 MB/s the relay waits for, twice when they go through another computer
+        assert!(CALL_TIMEOUT >= Duration::from_secs(45 + 15) && FILES_TIMEOUT >= Duration::from_secs(100 + 2 * 50 + 15));
     }
 
     #[test]

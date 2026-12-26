@@ -11,6 +11,8 @@ vapid/
 # Local relay: browser profile, database, images, push keys and API token (app/state), and its settings
 /app/state/
 /app/relay.env
+# The worker of the calls of the relay, copied from scripts/ by scripts/bundles.mjs
+/app/calling/
 # Fleet control-plane inventory: hosts, VM ports and cmdapi tokens of the relay fleet
 /app/fleet.hosts.json
 # Fleet agent config on a host: its cmdapi token and ssh authorized keys

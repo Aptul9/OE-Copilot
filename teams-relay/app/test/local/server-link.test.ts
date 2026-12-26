@@ -300,6 +300,93 @@ describe("relay joined to a server", () => {
     releaseSlot(appDb(), j.slot);
   });
 
+  it("queues a call or a join at once while the image of a command before it is on its way, the rest in their order after it", async () => {
+    let release = () => {};
+    const image = new Promise<void>((r) => (release = r));
+    const j = await join("owner-image", {
+      fetch: async (input, init) => {
+        if (String(input).includes("/api/relay/uploads/")) await image;
+        return fetch(input, init);
+      },
+    });
+    const uploads = path.join(dataDir, String(j.slot), "uploads");
+    fs.mkdirSync(uploads, { recursive: true });
+    fs.writeFileSync(path.join(uploads, "aaaabbbbccccdddd.png"), PNG);
+    j.start();
+    const q = (type: string, arg2 = "") => onServerAt(j.slot, (db) => db.prepare("INSERT INTO commands(ts, type, arg1, arg2) VALUES(?, ?, 'Anna Rossi', ?)").run(Math.floor(Date.now() / 1000), type, arg2));
+    const queued = () => j.store.pendingCommands().map((c) => c.type);
+    q("sendimage", JSON.stringify({ file: "aaaabbbbccccdddd.png", text: "" }));
+    q("send", "hello");
+    q("hangup");
+    q("joinlink", JSON.stringify({ input: "x" }));
+    await until("the calls", () => queued().length === 2);
+    q("call");
+    await until("the call", () => queued().length === 3);
+    expect(queued()).toEqual(["hangup", "joinlink", "call"]);
+    release();
+    await until("the rest", () => queued().length === 5);
+    expect(queued()).toEqual(["hangup", "joinlink", "call", "sendimage", "send"]);
+    await j.stop();
+    joined.splice(joined.indexOf(j), 1);
+    releaseSlot(appDb(), j.slot);
+  });
+
+  it("sends a call and the outcome of its commands while a file is on its way, and the newest outcome after it", async () => {
+    let release = () => {};
+    let uploading = false;
+    const file = new Promise<void>((r) => (release = r));
+    const j = await join("owner-upload", {
+      fetch: async (input, init) => {
+        if (String(input).includes("/api/relay/media/")) {
+          uploading = true;
+          await file;
+        }
+        return fetch(input, init);
+      },
+    });
+    j.start();
+    await until("joined", () => syncsOf.get(j.token)?.length);
+    const now = Math.floor(Date.now() / 1000);
+    const id = onServerAt(j.slot, (db) => Number(db.prepare("INSERT INTO commands(ts, type, arg1, arg2) VALUES(?, 'hangup', 'Anna Rossi', '')").run(now).lastInsertRowid));
+    const local = await until("the hang-up in relay.db", () => j.store.commandIdByKey(serverCommandKey(j.added, id)));
+    fs.mkdirSync(path.join(j.dir, "media"), { recursive: true });
+    fs.writeFileSync(path.join(j.dir, "media", "1111222233334444.png"), PNG);
+    j.store.startCommand(local);
+    j.store.saveChats([{ name: "Anna Rossi", preview: "", time: "", unread: false, mention: false, muted: false, av: "1111222233334444.png" }]);
+    await until("the upload", () => uploading);
+    // it holds the sync of the list, not the call
+    const call = { caller: "Anna Rossi", since: 5, seen: Date.now(), active: false, ended: true };
+    j.store.setState(STATE.inCall, JSON.stringify(call));
+    j.store.setState(cmdResultKey(local), JSON.stringify({ reason: "busy" }));
+    j.store.finishCommand(local, "done");
+    await until("the outcome", () => withSlot(j.slot, (r) => r.commandStatus(id)?.status === "done"));
+    expect(withSlot(j.slot, (r) => r.commandStatus(id))?.result).toEqual({ reason: "busy" });
+    expect(JSON.parse(serverStateAt(j.slot, STATE.inCall) ?? "{}")).toMatchObject({ since: 5 });
+    expect(withSlot(j.slot, (r) => r.chats())).toEqual([]);
+    release();
+    await until("the list", () => withSlot(j.slot, (r) => r.chats().length === 1));
+    expect(withSlot(j.slot, (r) => r.commandStatus(id)?.status)).toBe("done");
+    await j.stop();
+    joined.splice(joined.indexOf(j), 1);
+    releaseSlot(appDb(), j.slot);
+  });
+
+  it("asks for the link of a meeting by its input, once, and has none when the server holds none", async () => {
+    const asked: [string, string, unknown][] = [];
+    const j = await join("owner-link", {
+      fetch: async (input, init) => {
+        asked.push([String(init?.method), String(input).slice(serverUrl.length), init?.body]);
+        return asked.length === 1 ? Response.json({ link: "https://teams.microsoft.com/meet/123456789012" }) : Response.json({ detail: "No link is held for this join" }, { status: 404 });
+      },
+    });
+    expect(await j.link.meetingLink("ab")).toBe("https://teams.microsoft.com/meet/123456789012");
+    expect(await j.link.meetingLink("ab")).toBeNull();
+    expect(asked).toEqual([["POST", "/api/relay/join-link", '{"input":"ab"}'], ["POST", "/api/relay/join-link", '{"input":"ab"}']]);
+    j.store.close();
+    joined.splice(joined.indexOf(j), 1);
+    releaseSlot(appDb(), j.slot);
+  });
+
   it("fetches the image of a sendimage command before queueing it", async () => {
     const uploads = path.join(dataDir, String(slot), "uploads");
     fs.mkdirSync(uploads, { recursive: true });
@@ -307,6 +394,40 @@ describe("relay joined to a server", () => {
     onServer((db) => db.prepare("INSERT INTO commands(ts, type, arg1, arg2) VALUES(?, 'sendimage', 'Anna Rossi', ?)").run(Math.floor(Date.now() / 1000), JSON.stringify({ file: "aaaabbbbccccdddd.png", text: "look" })));
     await until("sendimage in relay.db", () => store.pendingCommands().find((c) => c.type === "sendimage"));
     expect(fs.readFileSync(path.join(relayDir, "uploads", "aaaabbbbccccdddd.png"))).toEqual(PNG);
+  });
+
+  it("holds the commands behind an image that is slow to come, but those of a call, and loses none of them to a restart", async () => {
+    let asked = 0;
+    const stuck: typeof fetch = (input, init) => {
+      if (!String(input).includes("/api/relay/uploads/")) return fetch(input, init);
+      asked++;
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    };
+    const j = await join("owner-slow", { fetch: stuck });
+    const uploads = path.join(dataDir, String(j.slot), "uploads");
+    fs.mkdirSync(uploads, { recursive: true });
+    fs.writeFileSync(path.join(uploads, "aaaabbbbccccdddd.png"), PNG);
+    const queue = (type: string, arg2: string) => onServerAt(j.slot, (db) => db.prepare("INSERT INTO commands(ts, type, arg1, arg2) VALUES(?, ?, 'Anna Rossi', ?)").run(Math.floor(Date.now() / 1000), type, arg2));
+    j.start();
+    queue("sendimage", JSON.stringify({ file: "aaaabbbbccccdddd.png", text: "look" }));
+    queue("send", "after the image");
+    await until("the image on its way", () => asked);
+    queue("hangup", "");
+    await until("the hangup in relay.db", () => j.store.pendingCommands().length);
+    expect(j.store.pendingCommands().map((c) => c.type)).toEqual(["hangup"]);
+    await j.stop();
+    const again = SlotStore.open(path.join(j.dir, "relay.db"));
+    const stopper = new AbortController();
+    const dirs = { mediaDir: path.join(j.dir, "media"), filesDir: path.join(j.dir, "files"), uploadsDir: path.join(j.dir, "uploads") };
+    const run = new ServerLink({ url: serverUrl, token: j.token, host: "test-pc", dbPath: path.join(j.dir, "relay.db"), store: again, ...dirs }).run(stopper.signal);
+    await until("the rest in relay.db", () => again.pendingCommands().length === 3);
+    expect(again.pendingCommands().map((c) => c.type)).toEqual(["hangup", "sendimage", "send"]);
+    expect(fs.readFileSync(path.join(dirs.uploadsDir, "aaaabbbbccccdddd.png"))).toEqual(PNG);
+    stopper.abort();
+    await run;
+    again.close();
+    joined.splice(joined.indexOf(j), 1);
+    releaseSlot(appDb(), j.slot);
   });
 
   it("follows the chat the app shows, and sends the one the agent opens, without echo", async () => {
